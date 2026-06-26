@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMatrix4x4>
+#include <QString>
 #include <QVector3D>
 #include <cstdint>
 #include <vector>
@@ -11,6 +12,19 @@ struct Vertex3D {
     float x, y, z;
     float nx, ny, nz;
     float u, v;
+};
+
+struct Material3D {
+    QVector3D albedo{0.7f, 0.5f, 0.9f};
+    float     metallic{0.0f};
+    float     roughness{0.5f};
+};
+
+struct Mesh3D {
+    std::vector<Vertex3D>  vertices;
+    std::vector<uint32_t>  indices;
+    Material3D             material;
+    QString                name;
 };
 
 struct Camera3D {
@@ -31,11 +45,10 @@ struct Light3D {
 };
 
 struct Scene3D {
-    Camera3D  camera;
-    Light3D   light;
-    QVector3D mesh_albedo{0.7f, 0.5f, 0.9f};
-    float     mesh_metallic{0.1f};
-    float     mesh_roughness{0.4f};
+    Camera3D            camera;
+    Light3D             light;
+    std::vector<Mesh3D> meshes;
+    QString             source_path;
 };
 
 struct alignas(16) Scene3DUBO {
@@ -44,14 +57,13 @@ struct alignas(16) Scene3DUBO {
     float proj[16]{};
     float camera_pos[4]{};
     float light_dir[4]{};
-    float light_color[4]{};  // [3] = intensity
+    float light_color[4]{};
     float albedo[4]{};
-    float material[4]{};     // [0]=metallic, [1]=roughness, [2]=ao
-    float audio[4]{};        // [0]=rms, [1]=bass, [2]=beat, [3]=onset
+    float material[4]{};
+    float audio[4]{};
 };
 static_assert(sizeof(Scene3DUBO) == 288);
 
-void make_sphere(std::vector<Vertex3D>& verts, std::vector<uint32_t>& indices,
-                 int sectors = 48, int stacks = 24);
+Mesh3D make_sphere(int sectors = 48, int stacks = 24);
 
 } // namespace kaos::reactor

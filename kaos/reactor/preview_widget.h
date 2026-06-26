@@ -35,6 +35,7 @@ public:
 
     enum class RenderMode { k2D, k3D };
     void set_render_mode(RenderMode mode);
+    void set_scene(Scene3D scene);
 
     void begin_grab();
     void end_grab();
@@ -44,6 +45,7 @@ signals:
     void image_dropped(const QString& path);
     void audio_dropped(const QString& path);
     void video_dropped(const QString& path);
+    void asset_3d_dropped(const QString& path);
 
 protected:
     void initialize(QRhiCommandBuffer* cb) override;
@@ -66,6 +68,7 @@ private:
     void rebuild_composite_pipeline();
     void init_3d_resources(QRhiCommandBuffer* cb);
     void cleanup_3d();
+    void cleanup_gpu_meshes();
     void rebuild_3d_bindings();
     void rebuild_3d_pipeline();
     void render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, const QSize& rt_size);
@@ -104,18 +107,26 @@ private:
 
     RenderMode mode_{RenderMode::k2D};
 
-    QRhiBuffer*                 vbuf_3d_{nullptr};
-    QRhiBuffer*                 ibuf_3d_{nullptr};
+    struct GpuMesh {
+        QRhiBuffer* vbuf{nullptr};
+        QRhiBuffer* ibuf{nullptr};
+        int         index_count{0};
+        Material3D  material;
+    };
+
     QRhiBuffer*                 uniform_buffer_3d_{nullptr};
     QRhiRenderBuffer*           depth_buf_{nullptr};
     QRhiTextureRenderTarget*    scene_3d_rt_{nullptr};
     QRhiRenderPassDescriptor*   scene_3d_rp_desc_{nullptr};
     QRhiShaderResourceBindings* bindings_3d_{nullptr};
     QRhiGraphicsPipeline*       pipeline_3d_{nullptr};
-    Scene3DUBO       ubo_3d_{};
-    Scene3D          scene_3d_{};
-    int              sphere_index_count_{0};
-    CameraController camera_ctrl_{};
+    Scene3DUBO           ubo_3d_{};
+    Scene3D              scene_3d_{};
+    Scene3D              pending_scene_{};
+    bool                 scene_3d_dirty_{false};
+    std::vector<GpuMesh> gpu_meshes_;
+    quint32              ubo_stride_3d_{0};
+    CameraController     camera_ctrl_{};
 };
 
 } // namespace kaos::reactor

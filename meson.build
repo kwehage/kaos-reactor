@@ -6,6 +6,7 @@ qt6         = import('qt6')
 fs          = import('fs')
 qt6_dep     = dependency('qt6', modules : ['Core', 'Widgets', 'Gui', 'Concurrent', 'Multimedia'],
                          version : '>=6.6')
+nlohmann_json_dep = dependency('nlohmann_json')
 sndfile_dep    = dependency('sndfile')
 fftw3f_dep     = dependency('fftw3f')
 avcodec_dep    = dependency('libavcodec')
@@ -14,7 +15,8 @@ avutil_dep     = dependency('libavutil')
 swscale_dep    = dependency('libswscale')
 swresample_dep = dependency('libswresample')
 
-inc = include_directories('.')
+inc           = include_directories('.')
+third_party_inc = include_directories('third_party')
 
 # RHI headers live in a versioned subdirectory not exported by the default Qt6Gui
 # include path.  Derive it from pkg-config (distro Qt) or qmake (aqtinstall).
@@ -113,6 +115,7 @@ sources = files(
   'kaos/reactor/cinematic_target_widget.cc',
   'kaos/reactor/camera_controller.cc',
   'kaos/reactor/scene_3d.cc',
+  'kaos/reactor/scene_loader.cc',
 )
 
 
@@ -130,8 +133,8 @@ executable('kaos-reactor',
   sources,
   moc_files,
   shader_res,
-  dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep,
+  dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep,
                      avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep],
-  include_directories : [inc, rhi_inc],
+  include_directories : [inc, rhi_inc, third_party_inc],
   install         : true,
 )

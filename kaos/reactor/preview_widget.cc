@@ -51,6 +51,11 @@ static bool is_video_file(const QString& path) {
     return exts.contains(QFileInfo(path).suffix().toLower());
 }
 
+static bool is_3d_asset_file(const QString& path) {
+    static const QSet<QString> exts{"gltf", "glb", "obj"};
+    return exts.contains(QFileInfo(path).suffix().toLower());
+}
+
 PreviewWidget::PreviewWidget(QWidget* parent) : QRhiWidget(parent) {
     setMinimumSize(640, 360);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
@@ -358,7 +363,8 @@ void PreviewWidget::dragEnterEvent(QDragEnterEvent* event) {
         return;
     for (const QUrl& url : event->mimeData()->urls()) {
         const QString path = url.toLocalFile();
-        if (is_image_file(path) || is_audio_file(path) || is_video_file(path)) {
+        if (is_image_file(path) || is_audio_file(path) || is_video_file(path)
+                || (mode_ == RenderMode::k3D && is_3d_asset_file(path))) {
             event->acceptProposedAction();
             return;
         }
@@ -369,6 +375,11 @@ void PreviewWidget::dropEvent(QDropEvent* event) {
     if (exporting_) return;
     for (const QUrl& url : event->mimeData()->urls()) {
         const QString path = url.toLocalFile();
+        if (mode_ == RenderMode::k3D && is_3d_asset_file(path)) {
+            emit asset_3d_dropped(path);
+            event->acceptProposedAction();
+            return;
+        }
         if (is_image_file(path)) {
             emit image_dropped(path);
             event->acceptProposedAction();
@@ -449,6 +460,12 @@ void PreviewWidget::set_render_mode(RenderMode mode) {
     update();
 }
 
+void PreviewWidget::set_scene(Scene3D scene) {
+    pending_scene_   = std::move(scene);
+    scene_3d_dirty_  = true;
+    update();
+}
+
 void PreviewWidget::releaseResources() {
     cleanup();
     rhi_ = nullptr;
@@ -457,21 +474,12 @@ void PreviewWidget::releaseResources() {
 // ── 3D helpers ────────────────────────────────────────────────────────────────
 
 void PreviewWidget::init_3d_resources(QRhiCommandBuffer* cb) {
-    std::vector<Vertex3D>  verts;
-    std::vector<uint32_t>  indices;
-    make_sphere(verts, indices);
-    sphere_index_count_ = static_cast<int>(indices.size());
-
-    vbuf_3d_ = rhi_->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer,
-                               static_cast<quint32>(verts.size() * sizeof(Vertex3D)));
-    vbuf_3d_->create();
-
-    ibuf_3d_ = rhi_->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::IndexBuffer,
-                               static_cast<quint32>(indices.size() * sizeof(uint32_t)));
-    ibuf_3d_->create();
+    ubo_stride_3d_ = quint32(
+        (sizeof(Scene3DUBO) + rhi_->ubufAlignment() - 1)
+        / rhi_->ubufAlignment() * rhi_->ubufAlignment());
 
     uniform_buffer_3d_ = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
-                                         sizeof(Scene3DUBO));
+                                          ubo_stride_3d_);
     uniform_buffer_3d_->create();
 
     const QSize fb_size = renderTarget()->pixelSize();
@@ -489,33 +497,43 @@ void PreviewWidget::init_3d_resources(QRhiCommandBuffer* cb) {
     rebuild_3d_bindings();
     rebuild_3d_pipeline();
 
+    // Seed with placeholder sphere so the viewport isn't blank on startup.
+    pending_scene_.meshes = {make_sphere()};
+    scene_3d_dirty_ = true;
+
     auto* batch = rhi_->nextResourceUpdateBatch();
-    batch->uploadStaticBuffer(vbuf_3d_, verts.data());
-    batch->uploadStaticBuffer(ibuf_3d_, indices.data());
     batch->updateDynamicBuffer(uniform_buffer_3d_, 0, sizeof(Scene3DUBO), &ubo_3d_);
     cb->resourceUpdate(batch);
 }
 
+void PreviewWidget::cleanup_gpu_meshes() {
+    for (auto& m : gpu_meshes_) {
+        delete m.vbuf;
+        delete m.ibuf;
+    }
+    gpu_meshes_.clear();
+}
+
 void PreviewWidget::cleanup_3d() {
+    cleanup_gpu_meshes();
     delete pipeline_3d_;       pipeline_3d_        = nullptr;
     delete bindings_3d_;       bindings_3d_        = nullptr;
     delete scene_3d_rp_desc_;  scene_3d_rp_desc_   = nullptr;
     delete scene_3d_rt_;       scene_3d_rt_         = nullptr;
     delete depth_buf_;         depth_buf_           = nullptr;
     delete uniform_buffer_3d_; uniform_buffer_3d_   = nullptr;
-    delete ibuf_3d_;           ibuf_3d_             = nullptr;
-    delete vbuf_3d_;           vbuf_3d_             = nullptr;
 }
 
 void PreviewWidget::rebuild_3d_bindings() {
     delete bindings_3d_;
     bindings_3d_ = rhi_->newShaderResourceBindings();
     bindings_3d_->setBindings({
-        QRhiShaderResourceBinding::uniformBuffer(
+        QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(
             0,
             QRhiShaderResourceBinding::VertexStage |
             QRhiShaderResourceBinding::FragmentStage,
-            uniform_buffer_3d_),
+            uniform_buffer_3d_,
+            sizeof(Scene3DUBO)),
     });
     bindings_3d_->create();
 }
@@ -550,6 +568,46 @@ void PreviewWidget::rebuild_3d_pipeline() {
 }
 
 void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, const QSize& rt_size) {
+    auto* batch = rhi_->nextResourceUpdateBatch();
+
+    // Upload new scene geometry if pending.
+    if (scene_3d_dirty_) {
+        scene_3d_dirty_ = false;
+        scene_3d_ = std::move(pending_scene_);
+        pending_scene_ = {};
+
+        // Rebuild GPU mesh buffers.
+        cleanup_gpu_meshes();
+        for (const auto& mesh : scene_3d_.meshes) {
+            GpuMesh gm;
+            gm.index_count = int(mesh.indices.size());
+            gm.material    = mesh.material;
+
+            gm.vbuf = rhi_->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer,
+                                      quint32(mesh.vertices.size() * sizeof(Vertex3D)));
+            gm.vbuf->create();
+
+            gm.ibuf = rhi_->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::IndexBuffer,
+                                      quint32(mesh.indices.size() * sizeof(uint32_t)));
+            gm.ibuf->create();
+
+            batch->uploadStaticBuffer(gm.vbuf, mesh.vertices.data());
+            batch->uploadStaticBuffer(gm.ibuf, mesh.indices.data());
+
+            gpu_meshes_.push_back(std::move(gm));
+        }
+
+        // Resize the uniform buffer to hold all meshes (N * stride).
+        int n = std::max(1, int(gpu_meshes_.size()));
+        delete uniform_buffer_3d_;
+        uniform_buffer_3d_ = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
+                                              quint32(n) * ubo_stride_3d_);
+        uniform_buffer_3d_->create();
+        rebuild_3d_bindings();
+        rebuild_3d_pipeline();
+    }
+
+    // Build per-frame shared state.
     QMatrix4x4 model;
     model.setToIdentity();
     QMatrix4x4 view = scene_3d_.camera.view_matrix();
@@ -561,60 +619,77 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
 
     QVector3D cam_pos = scene_3d_.camera.position();
 
-    const float* md = model.constData();
-    std::copy(md, md + 16, ubo_3d_.model);
-    const float* vd = view.constData();
-    std::copy(vd, vd + 16, ubo_3d_.view);
-    const float* pd = proj.constData();
-    std::copy(pd, pd + 16, ubo_3d_.proj);
+    Scene3DUBO base{};
+    const float* md = model.constData(); std::copy(md, md + 16, base.model);
+    const float* vd = view.constData();  std::copy(vd, vd + 16, base.view);
+    const float* pd = proj.constData();  std::copy(pd, pd + 16, base.proj);
 
-    ubo_3d_.camera_pos[0] = cam_pos.x();
-    ubo_3d_.camera_pos[1] = cam_pos.y();
-    ubo_3d_.camera_pos[2] = cam_pos.z();
-    ubo_3d_.camera_pos[3] = 0.f;
+    base.camera_pos[0] = cam_pos.x();
+    base.camera_pos[1] = cam_pos.y();
+    base.camera_pos[2] = cam_pos.z();
+    base.camera_pos[3] = 0.f;
 
-    ubo_3d_.light_dir[0] = scene_3d_.light.direction.x();
-    ubo_3d_.light_dir[1] = scene_3d_.light.direction.y();
-    ubo_3d_.light_dir[2] = scene_3d_.light.direction.z();
-    ubo_3d_.light_dir[3] = 0.f;
+    base.light_dir[0] = scene_3d_.light.direction.x();
+    base.light_dir[1] = scene_3d_.light.direction.y();
+    base.light_dir[2] = scene_3d_.light.direction.z();
+    base.light_dir[3] = 0.f;
 
-    ubo_3d_.light_color[0] = scene_3d_.light.color.x();
-    ubo_3d_.light_color[1] = scene_3d_.light.color.y();
-    ubo_3d_.light_color[2] = scene_3d_.light.color.z();
-    ubo_3d_.light_color[3] = scene_3d_.light.intensity;
+    base.light_color[0] = scene_3d_.light.color.x();
+    base.light_color[1] = scene_3d_.light.color.y();
+    base.light_color[2] = scene_3d_.light.color.z();
+    base.light_color[3] = scene_3d_.light.intensity;
 
-    ubo_3d_.albedo[0] = scene_3d_.mesh_albedo.x();
-    ubo_3d_.albedo[1] = scene_3d_.mesh_albedo.y();
-    ubo_3d_.albedo[2] = scene_3d_.mesh_albedo.z();
-    ubo_3d_.albedo[3] = 1.f;
+    base.audio[0] = ubo_3d_.audio[0];
+    base.audio[1] = ubo_3d_.audio[1];
+    base.audio[2] = ubo_3d_.audio[2];
+    base.audio[3] = ubo_3d_.audio[3];
 
-    ubo_3d_.material[0] = scene_3d_.mesh_metallic;
-    ubo_3d_.material[1] = scene_3d_.mesh_roughness;
-    ubo_3d_.material[2] = 1.f;
-    ubo_3d_.material[3] = 0.f;
+    // Upload per-mesh UBOs (differ only in albedo/material).
+    if (!gpu_meshes_.empty()) {
+        for (int i = 0; i < int(gpu_meshes_.size()); ++i) {
+            Scene3DUBO ubo = base;
+            const Material3D& mat = gpu_meshes_[i].material;
+            ubo.albedo[0] = mat.albedo.x();
+            ubo.albedo[1] = mat.albedo.y();
+            ubo.albedo[2] = mat.albedo.z();
+            ubo.albedo[3] = 1.f;
+            ubo.material[0] = mat.metallic;
+            ubo.material[1] = mat.roughness;
+            ubo.material[2] = 1.f;
+            ubo.material[3] = 0.f;
+            batch->updateDynamicBuffer(uniform_buffer_3d_,
+                                       quint32(i) * ubo_stride_3d_,
+                                       sizeof(Scene3DUBO), &ubo);
+        }
+    } else {
+        // Placeholder UBO when there are no meshes yet.
+        batch->updateDynamicBuffer(uniform_buffer_3d_, 0, sizeof(Scene3DUBO), &base);
+    }
 
-    auto* batch = rhi_->nextResourceUpdateBatch();
-    batch->updateDynamicBuffer(uniform_buffer_3d_, 0, sizeof(Scene3DUBO), &ubo_3d_);
-
-    // Pass 1: render sphere into scene_texture_ (with depth)
+    // Pass 1: render all meshes into scene_texture_ (with depth).
     cb->beginPass(scene_3d_rt_, QColor(0, 0, 0), {1.0f, 0}, batch);
     cb->setGraphicsPipeline(pipeline_3d_);
-    cb->setViewport({0, 0, float(scene_size.width()), float(scene_size.height())});
-    cb->setShaderResources(bindings_3d_);
-    QRhiCommandBuffer::VertexInput vb{vbuf_3d_, 0};
-    cb->setVertexInput(0, 1, &vb, ibuf_3d_, 0, QRhiCommandBuffer::IndexUInt32);
-    cb->drawIndexed(sphere_index_count_);
+    cb->setViewport({0.f, 0.f, float(scene_size.width()), float(scene_size.height())});
+
+    for (int i = 0; i < int(gpu_meshes_.size()); ++i) {
+        QRhiCommandBuffer::DynamicOffset offset{0, quint32(i) * ubo_stride_3d_};
+        cb->setShaderResources(bindings_3d_, 1, &offset);
+        QRhiCommandBuffer::VertexInput vb{gpu_meshes_[i].vbuf, 0};
+        cb->setVertexInput(0, 1, &vb, gpu_meshes_[i].ibuf, 0, QRhiCommandBuffer::IndexUInt32);
+        cb->drawIndexed(gpu_meshes_[i].index_count);
+    }
+
     cb->endPass();
 
-    // Copy scene → feedback for continuity (unused in 3D but keeps the texture valid)
+    // Keep feedback_texture_ valid for when 2D mode is re-entered.
     auto* copy_batch = rhi_->nextResourceUpdateBatch();
     copy_batch->copyTexture(feedback_texture_, scene_texture_);
     cb->resourceUpdate(copy_batch);
 
-    // Pass 2: composite scene_texture_ onto the widget render target
+    // Pass 2: composite scene_texture_ onto the widget render target.
     cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
     cb->setGraphicsPipeline(composite_pipeline_);
-    cb->setViewport({0, 0, float(rt_size.width()), float(rt_size.height())});
+    cb->setViewport({0.f, 0.f, float(rt_size.width()), float(rt_size.height())});
     cb->setShaderResources(composite_bindings_);
     cb->draw(6);
     cb->endPass();

@@ -4,6 +4,7 @@
 #include "kaos/reactor/automation_lane_widget.h"
 #include "kaos/reactor/effect_params.h"
 #include "kaos/reactor/reorderable_effect_list.h"
+#include "kaos/reactor/scene_3d.h"
 
 #include <QFutureWatcher>
 #include <QMainWindow>
@@ -16,6 +17,7 @@ QT_FORWARD_DECLARE_CLASS(QButtonGroup)
 QT_FORWARD_DECLARE_CLASS(QComboBox)
 QT_FORWARD_DECLARE_CLASS(QFrame)
 QT_FORWARD_DECLARE_CLASS(QLabel)
+QT_FORWARD_DECLARE_CLASS(QListWidget)
 QT_FORWARD_DECLARE_CLASS(QMediaPlayer)
 QT_FORWARD_DECLARE_CLASS(QProgressDialog)
 QT_FORWARD_DECLARE_CLASS(QPushButton)
@@ -48,10 +50,12 @@ private slots:
     void open_audio();
     void open_image();
     void open_video();
+    void open_3d_asset();
     void export_video();
     void export_tick();
     void export_do_grab();
     void on_analysis_done();
+    void on_scene_loaded();
     void on_video_frame(const QVideoFrame& frame);
     void toggle_playback();
     void save_project();
@@ -68,6 +72,7 @@ private:
     void export_cleanup();
     void do_save_project(const QString& path);
     void do_load_project(const QString& path);
+    void load_3d_asset(const QString& path);
 
     PreviewWidget*  preview_widget_{nullptr};
     WaveformWidget* waveform_widget_{nullptr};
@@ -89,6 +94,8 @@ private:
     QLabel*       aspect_ratio_label_{nullptr};
 
     QFutureWatcher<AudioAnalysis>* analysis_watcher_{nullptr};
+    QFutureWatcher<Scene3D>*       scene_watcher_{nullptr};
+    QListWidget*                   asset_browser_{nullptr};
     AudioAnalysis analysis_;
     QString       audio_path_;
     QString       image_path_;

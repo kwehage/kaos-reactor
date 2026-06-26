@@ -5,6 +5,7 @@
 #include "kaos/reactor/audio_file.h"
 #include "kaos/reactor/audio_frame_data.h"
 #include "kaos/reactor/preview_widget.h"
+#include "kaos/reactor/scene_loader.h"
 #include "kaos/reactor/video_encoder.h"
 #include "kaos/reactor/waveform_widget.h"
 
@@ -28,6 +29,7 @@
 #include <QHBoxLayout>
 #include <QImage>
 #include <QLabel>
+#include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
 #include <QPixmap>
@@ -63,6 +65,10 @@ App::App(QWidget* parent) : QMainWindow(parent) {
     analysis_watcher_ = new QFutureWatcher<AudioAnalysis>(this);
     connect(analysis_watcher_, &QFutureWatcher<AudioAnalysis>::finished,
             this, &App::on_analysis_done);
+
+    scene_watcher_ = new QFutureWatcher<Scene3D>(this);
+    connect(scene_watcher_, &QFutureWatcher<Scene3D>::finished,
+            this, &App::on_scene_loaded);
 
     media_player_ = new QMediaPlayer(this);
     audio_output_ = new QAudioOutput(this);
@@ -127,6 +133,9 @@ void App::build_menu() {
     auto* open_video_action = file_menu->addAction("Open Video...");
     connect(open_video_action, &QAction::triggered, this, &App::open_video);
 
+    auto* open_3d_action = file_menu->addAction("Open 3D Asset...");
+    connect(open_3d_action, &QAction::triggered, this, &App::open_3d_asset);
+
     file_menu->addSeparator();
 
     auto* export_action = file_menu->addAction("Export Video...");
@@ -166,6 +175,7 @@ void App::build_layout() {
     connect(preview_widget_, &PreviewWidget::image_dropped, this, &App::load_image);
     connect(preview_widget_, &PreviewWidget::audio_dropped, this, &App::load_audio);
     connect(preview_widget_, &PreviewWidget::video_dropped, this, &App::load_video);
+    connect(preview_widget_, &PreviewWidget::asset_3d_dropped, this, &App::load_3d_asset);
 
     // Parameter panel
     auto* parameter_widget = new QWidget();
@@ -826,14 +836,41 @@ void App::build_layout() {
     {
         auto* l = new QVBoxLayout(panel_3d_widget);
         l->setContentsMargins(10, 10, 14, 10);
+        l->setSpacing(6);
         l->setAlignment(Qt::AlignTop);
-        auto* h = new QLabel("3D Effects");
+
+        auto* h = new QLabel("3D Assets");
         h->setStyleSheet("color: #888; font-size: 11px; font-weight: bold; text-transform: uppercase;");
         l->addWidget(h);
-        auto* n = new QLabel("3D effect controls coming in Phase 3.");
-        n->setWordWrap(true);
-        n->setStyleSheet("color: #555; font-size: 11px;");
-        l->addWidget(n);
+
+        asset_browser_ = new QListWidget();
+        asset_browser_->setStyleSheet(
+            "QListWidget { background: #1a1a1a; border: 1px solid #2a2a2a; color: #ccc; font-size: 11px; }"
+            "QListWidget::item:selected { background: #2e2e2e; }");
+        asset_browser_->setMaximumHeight(200);
+        l->addWidget(asset_browser_);
+
+        auto* load_btn = new QPushButton("Load Asset...");
+        load_btn->setStyleSheet(
+            "QPushButton { background: #2e2e2e; border: none; border-radius: 3px;"
+            " color: #ccc; font-size: 11px; padding: 4px 8px; }"
+            "QPushButton:hover { background: #3a3a3a; }");
+        connect(load_btn, &QPushButton::clicked, this, &App::open_3d_asset);
+        l->addWidget(load_btn);
+
+        auto* hint = new QLabel("Drop .gltf / .glb / .obj onto the viewport,\nor use Load Asset above.");
+        hint->setWordWrap(true);
+        hint->setStyleSheet("color: #444; font-size: 10px;");
+        l->addWidget(hint);
+
+        l->addSpacing(8);
+        auto* fx_h = new QLabel("3D Effects");
+        fx_h->setStyleSheet("color: #888; font-size: 11px; font-weight: bold; text-transform: uppercase;");
+        l->addWidget(fx_h);
+        auto* fx_n = new QLabel("Effect controls coming in Phase 3.");
+        fx_n->setWordWrap(true);
+        fx_n->setStyleSheet("color: #555; font-size: 11px;");
+        l->addWidget(fx_n);
     }
     auto* panel_3d_scroll = new QScrollArea();
     panel_3d_scroll->setWidget(panel_3d_widget);
@@ -1525,6 +1562,45 @@ void App::do_load_project(const QString& path) {
     statusBar()->showMessage("Opened: " + path);
 
     update_time_label(static_cast<int>(media_player_->position()));
+}
+
+void App::open_3d_asset() {
+    QString path = QFileDialog::getOpenFileName(this, "Open 3D Asset", {},
+        "3D Assets (*.gltf *.glb *.obj)",
+        nullptr, QFileDialog::DontUseNativeDialog);
+    if (!path.isEmpty())
+        load_3d_asset(path);
+}
+
+void App::load_3d_asset(const QString& path) {
+    if (scene_watcher_->isRunning()) {
+        statusBar()->showMessage("Scene load already in progress...");
+        return;
+    }
+    statusBar()->showMessage("Loading 3D asset: " + QFileInfo(path).fileName() + "...");
+    auto future = QtConcurrent::run([p = path]() -> Scene3D {
+        return SceneLoader::load(p);
+    });
+    scene_watcher_->setFuture(future);
+}
+
+void App::on_scene_loaded() {
+    Scene3D scene = scene_watcher_->result();
+    if (scene.meshes.empty()) {
+        statusBar()->showMessage("Failed to load 3D asset.");
+        return;
+    }
+
+    const QString name = QFileInfo(scene.source_path).fileName();
+    if (asset_browser_) {
+        auto* item = new QListWidgetItem(name);
+        item->setData(Qt::UserRole, scene.source_path);
+        asset_browser_->addItem(item);
+        asset_browser_->setCurrentItem(item);
+    }
+
+    preview_widget_->set_scene(std::move(scene));
+    statusBar()->showMessage("Loaded: " + name);
 }
 
 } // namespace kaos::reactor
