@@ -867,10 +867,43 @@ void App::build_layout() {
         auto* fx_h = new QLabel("3D Effects");
         fx_h->setStyleSheet("color: #888; font-size: 11px; font-weight: bold; text-transform: uppercase;");
         l->addWidget(fx_h);
-        auto* fx_n = new QLabel("Effect controls coming in Phase 3.");
-        fx_n->setWordWrap(true);
-        fx_n->setStyleSheet("color: #555; font-size: 11px;");
-        l->addWidget(fx_n);
+
+        const char* s3d_slider_style =
+            "QSlider::groove:horizontal {"
+            "  background: #2a2a2a; height: 3px; border-radius: 1px; }"
+            "QSlider::sub-page:horizontal {"
+            "  background: #777; height: 3px; border-radius: 1px; }"
+            "QSlider::handle:horizontal {"
+            "  background: #999; width: 10px; height: 10px;"
+            "  margin: -4px 0; border-radius: 5px; }"
+            "QSlider::handle:horizontal:hover { background: #bbb; }";
+
+        auto add_fx3d_row = [&](const char* name, int initial,
+                                float Effect3DParams::* field) {
+            auto* row    = new QHBoxLayout();
+            auto* label  = new QLabel(name);
+            label->setFixedWidth(90);
+            label->setStyleSheet("color: #aaa; font-size: 11px;");
+            auto* slider = new QSlider(Qt::Horizontal);
+            slider->setRange(0, 100);
+            slider->setValue(initial);
+            slider->setStyleSheet(s3d_slider_style);
+            effect_3d_params_.*field = initial / 100.f;
+            row->addWidget(label);
+            row->addWidget(slider);
+            l->addLayout(row);
+            connect(slider, &QSlider::valueChanged, this, [this, slider, field](int) {
+                effect_3d_params_.*field = slider->value() / 100.f;
+                preview_widget_->set_effect_3d_params(effect_3d_params_);
+            });
+        };
+
+        add_fx3d_row("Beat Pulse",    50, &Effect3DParams::beat_pulse_amount);
+        add_fx3d_row("Displacement",   4, &Effect3DParams::disp_scale);
+        add_fx3d_row("Camera Shake",  15, &Effect3DParams::shake_amount);
+        add_fx3d_row("Emissive",      60, &Effect3DParams::emissive_intensity);
+        add_fx3d_row("Treble Rough.", 40, &Effect3DParams::treble_roughness);
+        add_fx3d_row("Fill Light",    60, &Effect3DParams::fill_light_intensity);
     }
     auto* panel_3d_scroll = new QScrollArea();
     panel_3d_scroll->setWidget(panel_3d_widget);

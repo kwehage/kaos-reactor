@@ -2,6 +2,7 @@
 
 #include "kaos/reactor/audio_analysis.h"
 #include "kaos/reactor/automation_lane_widget.h"
+#include "kaos/reactor/effect_3d_params.h"
 #include "kaos/reactor/effect_params.h"
 #include "kaos/reactor/reorderable_effect_list.h"
 #include "kaos/reactor/scene_3d.h"
@@ -96,12 +97,13 @@ private:
     QFutureWatcher<AudioAnalysis>* analysis_watcher_{nullptr};
     QFutureWatcher<Scene3D>*       scene_watcher_{nullptr};
     QListWidget*                   asset_browser_{nullptr};
-    AudioAnalysis analysis_;
-    QString       audio_path_;
-    QString       image_path_;
-    QString       video_path_;
-    QString       project_path_;
-    EffectParams  effect_params_;
+    AudioAnalysis  analysis_;
+    QString        audio_path_;
+    QString        image_path_;
+    QString        video_path_;
+    QString        project_path_;
+    EffectParams   effect_params_;
+    Effect3DParams effect_3d_params_;
 
     CinematicTargetWidget* cinematic_target_widget_{nullptr};
     bool  cinematic_enabled_{false};

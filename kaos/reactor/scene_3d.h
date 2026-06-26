@@ -57,12 +57,17 @@ struct alignas(16) Scene3DUBO {
     float proj[16]{};
     float camera_pos[4]{};
     float light_dir[4]{};
-    float light_color[4]{};
+    float light_color[4]{};   // w = intensity
     float albedo[4]{};
-    float material[4]{};
-    float audio[4]{};
+    float material[4]{};      // x=metallic, y=roughness
+    float audio[4]{};         // x=rms, y=bass, z=beat, w=onset
+    float audio2[4]{};        // x=mid, y=treble, z=spectral_centroid, w=spectral_flux
+    float light2_dir[4]{};
+    float light2_color[4]{};  // w = intensity
+    float emissive[4]{};      // rgb = color, w = beat envelope
+    float params[4]{};        // x=beat_pulse_amount, y=disp_scale, z=emissive_amount, w=treble_roughness
 };
-static_assert(sizeof(Scene3DUBO) == 288);
+static_assert(sizeof(Scene3DUBO) == 368);
 
 Mesh3D make_sphere(int sectors = 48, int stacks = 24);
 

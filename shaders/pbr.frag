@@ -12,10 +12,15 @@ layout(std140, binding = 0) uniform Scene3DUBO {
     mat4 proj;
     vec4 camera_pos;
     vec4 light_dir;
-    vec4 light_color;  // w = intensity
+    vec4 light_color;   // w = intensity
     vec4 albedo;
-    vec4 material;     // x=metallic, y=roughness
-    vec4 audio;        // x=rms, y=bass, z=beat, w=onset
+    vec4 material;      // x=metallic, y=roughness
+    vec4 audio;         // x=rms, y=bass, z=beat, w=onset
+    vec4 audio2;        // x=mid, y=treble, z=spectral_centroid, w=spectral_flux
+    vec4 light2_dir;
+    vec4 light2_color;  // w = intensity
+    vec4 emissive;      // rgb=color, w=beat envelope
+    vec4 params;        // x=beat_pulse_amount, y=disp_scale, z=emissive_amount, w=treble_roughness
 } ubo;
 
 const float PI = 3.14159265358979;
@@ -45,33 +50,41 @@ vec3 fresnel_schlick(float cos_theta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+vec3 brdf_contrib(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic,
+                  float roughness, vec3 F0, vec3 radiance) {
+    vec3  H    = normalize(V + L);
+    float NdL  = max(dot(N, L), 0.0);
+    float NdV  = max(dot(N, V), 0.0);
+    float NDF  = distribution_ggx(N, H, roughness);
+    float G    = geometry_smith(N, V, L, roughness);
+    vec3  F    = fresnel_schlick(max(dot(H, V), 0.0), F0);
+    vec3  kD   = (1.0 - F) * (1.0 - metallic);
+    float denom = 4.0 * NdV * NdL + 0.0001;
+    vec3  spec  = (NDF * G * F) / denom;
+    return (kD * albedo / PI + spec) * radiance * NdL;
+}
+
 void main() {
-    float audio_pulse = 1.0 + ubo.audio.x * 0.6 + ubo.audio.z * 0.4;
-    vec3  albedo      = ubo.albedo.rgb * audio_pulse;
-    float metallic    = ubo.material.x;
-    float roughness   = clamp(ubo.material.y, 0.04, 1.0);
+    float beat_pulse = 1.0 + ubo.audio.z * ubo.params.x;
+    vec3  albedo     = ubo.albedo.rgb * beat_pulse;
+    float metallic   = ubo.material.x;
+    float roughness  = clamp(ubo.material.y - ubo.audio2.y * ubo.params.w, 0.04, 1.0);
 
-    vec3 N = normalize(frag_normal);
-    vec3 V = normalize(ubo.camera_pos.xyz - frag_world_pos);
-    vec3 L = normalize(-ubo.light_dir.xyz);
-    vec3 H = normalize(V + L);
-
+    vec3 N  = normalize(frag_normal);
+    vec3 V  = normalize(ubo.camera_pos.xyz - frag_world_pos);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
-    float NDF = distribution_ggx(N, H, roughness);
-    float G   = geometry_smith(N, V, L, roughness);
-    vec3  F   = fresnel_schlick(max(dot(H, V), 0.0), F0);
+    vec3 L1  = normalize(-ubo.light_dir.xyz);
+    vec3 Lo  = brdf_contrib(N, V, L1, albedo, metallic, roughness, F0,
+                             ubo.light_color.rgb * ubo.light_color.w);
 
-    vec3  kD        = (1.0 - F) * (1.0 - metallic);
-    float NdL       = max(dot(N, L), 0.0);
-    vec3  radiance  = ubo.light_color.rgb * ubo.light_color.w;
+    vec3 L2  = normalize(-ubo.light2_dir.xyz);
+    vec3 Lo2 = brdf_contrib(N, V, L2, albedo, metallic, roughness, F0,
+                             ubo.light2_color.rgb * ubo.light2_color.w);
 
-    float denom   = 4.0 * max(dot(N, V), 0.0) * NdL + 0.0001;
-    vec3  specular = (NDF * G * F) / denom;
+    vec3 emissive = ubo.emissive.rgb * ubo.emissive.w * ubo.params.z;
 
-    vec3 Lo = (kD * albedo / PI + specular) * radiance * NdL;
-
-    vec3 color = 0.03 * albedo + Lo;
+    vec3 color = 0.03 * albedo + Lo + Lo2 + emissive;
 
     color = color / (color + vec3(1.0));
     color = pow(color, vec3(1.0 / 2.2));

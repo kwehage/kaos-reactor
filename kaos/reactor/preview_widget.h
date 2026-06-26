@@ -2,6 +2,7 @@
 
 #include "kaos/reactor/audio_frame_data.h"
 #include "kaos/reactor/camera_controller.h"
+#include "kaos/reactor/effect_3d_params.h"
 #include "kaos/reactor/effect_params.h"
 #include "kaos/reactor/scene_3d.h"
 
@@ -36,6 +37,7 @@ public:
     enum class RenderMode { k2D, k3D };
     void set_render_mode(RenderMode mode);
     void set_scene(Scene3D scene);
+    void set_effect_3d_params(const Effect3DParams& p);
 
     void begin_grab();
     void end_grab();
@@ -106,6 +108,12 @@ private:
     float     time_{0.f};
 
     RenderMode mode_{RenderMode::k2D};
+
+    // 3D effect runtime state
+    Effect3DParams effect_3d_{};
+    float          beat_pulse_smooth_{0.f};
+    float          shake_x_{0.f};
+    float          shake_y_{0.f};
 
     struct GpuMesh {
         QRhiBuffer* vbuf{nullptr};

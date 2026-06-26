@@ -158,6 +158,45 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_3d_.audio[1] = frame.bass;
     ubo_3d_.audio[2] = frame.beat  ? 1.f : 0.f;
     ubo_3d_.audio[3] = frame.onset ? 1.f : 0.f;
+
+    ubo_3d_.audio2[0] = frame.mid;
+    ubo_3d_.audio2[1] = frame.treble;
+    ubo_3d_.audio2[2] = frame.spectral_centroid;
+    ubo_3d_.audio2[3] = frame.spectral_flux;
+
+    // Fill light — color shifts from cool (blue) to warm (red) with spectral centroid.
+    float h = frame.spectral_centroid;
+    ubo_3d_.light2_dir[0] = -0.577f;
+    ubo_3d_.light2_dir[1] =  0.577f;
+    ubo_3d_.light2_dir[2] = -0.577f;
+    ubo_3d_.light2_dir[3] =  0.f;
+    ubo_3d_.light2_color[0] = h;
+    ubo_3d_.light2_color[1] = 0.3f + h * 0.4f;
+    ubo_3d_.light2_color[2] = 1.0f - h;
+    ubo_3d_.light2_color[3] = effect_3d_.fill_light_intensity * frame.rms;
+
+    // Emissive — warm amber glow on beat, decays exponentially.
+    if (frame.beat) beat_pulse_smooth_ = 1.f;
+    else            beat_pulse_smooth_ *= 0.8f;
+
+    ubo_3d_.emissive[0] = 1.0f;
+    ubo_3d_.emissive[1] = 0.7f;
+    ubo_3d_.emissive[2] = 0.2f;
+    ubo_3d_.emissive[3] = beat_pulse_smooth_;
+
+    // Camera shake — jitter resets on beat, decays between beats.
+    if (frame.beat) {
+        shake_x_ = (frame.spectral_centroid * 2.f - 1.f) * effect_3d_.shake_amount;
+        shake_y_ = (frame.spectral_flux     * 2.f - 1.f) * effect_3d_.shake_amount;
+    } else {
+        shake_x_ *= 0.7f;
+        shake_y_ *= 0.7f;
+    }
+
+    ubo_3d_.params[0] = beat_pulse_smooth_ * effect_3d_.beat_pulse_amount;
+    ubo_3d_.params[1] = effect_3d_.disp_scale;
+    ubo_3d_.params[2] = effect_3d_.emissive_intensity;
+    ubo_3d_.params[3] = effect_3d_.treble_roughness;
 }
 
 // ── QRhiWidget lifecycle ──────────────────────────────────────────────────────
@@ -466,6 +505,10 @@ void PreviewWidget::set_scene(Scene3D scene) {
     update();
 }
 
+void PreviewWidget::set_effect_3d_params(const Effect3DParams& p) {
+    effect_3d_ = p;
+}
+
 void PreviewWidget::releaseResources() {
     cleanup();
     rhi_ = nullptr;
@@ -611,6 +654,12 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
     QMatrix4x4 model;
     model.setToIdentity();
     QMatrix4x4 view = scene_3d_.camera.view_matrix();
+    if (std::abs(shake_x_) > 1e-5f || std::abs(shake_y_) > 1e-5f) {
+        QMatrix4x4 shake;
+        shake.setToIdentity();
+        shake.translate(shake_x_, shake_y_, 0.f);
+        view = shake * view;
+    }
     QMatrix4x4 proj;
     proj.perspective(scene_3d_.camera.fov_y,
                      float(scene_size.width()) / float(scene_size.height()),

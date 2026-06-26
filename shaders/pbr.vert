@@ -17,11 +17,18 @@ layout(std140, binding = 0) uniform Scene3DUBO {
     vec4 light_color;
     vec4 albedo;
     vec4 material;
-    vec4 audio;
+    vec4 audio;       // x=rms, y=bass, z=beat, w=onset
+    vec4 audio2;      // x=mid, y=treble, z=spectral_centroid, w=spectral_flux
+    vec4 light2_dir;
+    vec4 light2_color;
+    vec4 emissive;
+    vec4 params;      // x=beat_pulse_amount, y=disp_scale, z=emissive_amount, w=treble_roughness
 } ubo;
 
 void main() {
-    vec4 world  = ubo.model * vec4(in_pos, 1.0);
+    float disp     = ubo.audio.y * ubo.params.y;
+    vec3  pos      = in_pos + in_normal * disp;
+    vec4  world    = ubo.model * vec4(pos, 1.0);
     frag_world_pos = world.xyz;
     frag_normal    = mat3(transpose(inverse(ubo.model))) * in_normal;
     frag_uv        = in_uv;
