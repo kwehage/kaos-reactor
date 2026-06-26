@@ -65,7 +65,7 @@ vec3 brdf_contrib(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic,
 }
 
 void main() {
-    float beat_pulse = 1.0 + ubo.audio.z * ubo.params.x;
+    float beat_pulse = 1.0 + ubo.params.x;
     vec3  albedo     = ubo.albedo.rgb * beat_pulse;
     float metallic   = ubo.material.x;
     float roughness  = clamp(ubo.material.y - ubo.audio2.y * ubo.params.w, 0.04, 1.0);

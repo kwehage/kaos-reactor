@@ -899,7 +899,7 @@ void App::build_layout() {
         };
 
         add_fx3d_row("Beat Pulse",    50, &Effect3DParams::beat_pulse_amount);
-        add_fx3d_row("Displacement",   4, &Effect3DParams::disp_scale);
+        add_fx3d_row("Displacement",  20, &Effect3DParams::disp_scale);
         add_fx3d_row("Camera Shake",  15, &Effect3DParams::shake_amount);
         add_fx3d_row("Emissive",      60, &Effect3DParams::emissive_intensity);
         add_fx3d_row("Treble Rough.", 40, &Effect3DParams::treble_roughness);

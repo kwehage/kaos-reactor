@@ -556,8 +556,11 @@ void PreviewWidget::init_3d_resources(QRhiCommandBuffer* cb) {
     rebuild_3d_bindings();
     rebuild_3d_pipeline();
 
-    // Seed with placeholder sphere so the viewport isn't blank on startup.
-    pending_scene_.meshes = {make_sphere()};
+    // Seed with placeholder sphere only on first init when no scene exists yet.
+    // On subsequent inits (window resize / context loss) preserve the existing
+    // scene and camera — just mark GPU buffers as stale.
+    if (scene_3d_.meshes.empty() && pending_scene_.meshes.empty())
+        pending_scene_.meshes = {make_sphere()};
     scene_3d_dirty_ = true;
 
     auto* batch = rhi_->nextResourceUpdateBatch();
@@ -637,8 +640,12 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
     // Upload new scene geometry if pending.
     if (scene_3d_dirty_) {
         scene_3d_dirty_ = false;
-        scene_3d_ = std::move(pending_scene_);
-        pending_scene_ = {};
+        // pending_scene_ is empty on GPU context restore (window resize) —
+        // keep the existing scene data and camera, just rebuild GPU buffers.
+        if (!pending_scene_.meshes.empty()) {
+            scene_3d_ = std::move(pending_scene_);
+            pending_scene_ = {};
+        }
 
         // Rebuild GPU mesh buffers.
         cleanup_gpu_meshes();
@@ -674,6 +681,7 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
     // Build per-frame shared state.
     QMatrix4x4 model;
     model.setToIdentity();
+    model.scale(1.f + beat_pulse_smooth_ * effect_3d_.beat_pulse_amount);
     QMatrix4x4 view = scene_3d_.camera.view_matrix();
     if (std::abs(shake_x_) > 1e-5f || std::abs(shake_y_) > 1e-5f) {
         QMatrix4x4 shake;
