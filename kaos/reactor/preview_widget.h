@@ -38,6 +38,11 @@ public:
     void set_render_mode(RenderMode mode);
     void set_scene(Scene3D scene);
     void set_effect_3d_params(const Effect3DParams& p);
+    void set_object_transform(const Transform3D& t);
+    void set_material_override(bool active, const Material3D& mat);
+    void set_key_light(const Light3D& light);
+    void set_fill_light(const Light3D& light);
+    void update_2d_params(const EffectParams& params);
 
     void begin_grab();
     void end_grab();
@@ -73,6 +78,7 @@ private:
     void cleanup_gpu_meshes();
     void rebuild_3d_bindings();
     void rebuild_3d_pipeline();
+    void rebuild_3d_fx_bindings();
     void render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, const QSize& rt_size);
 
     // Image + effect resources
@@ -124,6 +130,8 @@ private:
 
     QRhiBuffer*                 uniform_buffer_3d_{nullptr};
     QRhiBuffer*                 fft_ssbo_{nullptr};
+    QRhiTexture*                scene_3d_cap_{nullptr};
+    QRhiShaderResourceBindings* bindings_3d_fx_{nullptr};
     QRhiRenderBuffer*           depth_buf_{nullptr};
     QRhiTextureRenderTarget*    scene_3d_rt_{nullptr};
     QRhiRenderPassDescriptor*   scene_3d_rp_desc_{nullptr};
@@ -137,6 +145,11 @@ private:
     quint32              ubo_stride_3d_{0};
     std::vector<float>   fft_data_;
     CameraController     camera_ctrl_{};
+    Transform3D          object_transform_{};
+    Material3D           material_override_{};
+    bool                 use_material_override_{false};
+    Light3D              fill_light_base_{
+        QVector3D{-0.577f, 0.577f, -0.577f}, QVector3D{1.f, 1.f, 1.f}, 1.f};
 };
 
 } // namespace kaos::reactor

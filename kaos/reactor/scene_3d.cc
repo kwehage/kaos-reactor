@@ -7,16 +7,13 @@ namespace kaos::reactor {
 static constexpr float kPi = 3.14159265358979f;
 
 QVector3D Camera3D::position() const {
-    float cos_el = std::cos(elevation);
-    return target + QVector3D(
-        distance * std::sin(azimuth) * cos_el,
-        distance * std::sin(elevation),
-        distance * std::cos(azimuth) * cos_el);
+    return target + orientation.rotatedVector(QVector3D{0.f, 0.f, 1.f}) * distance;
 }
 
 QMatrix4x4 Camera3D::view_matrix() const {
+    QVector3D up = orientation.rotatedVector(QVector3D{0.f, 1.f, 0.f});
     QMatrix4x4 m;
-    m.lookAt(position(), target, {0.f, 1.f, 0.f});
+    m.lookAt(position(), target, up);
     return m;
 }
 

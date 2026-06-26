@@ -5,7 +5,18 @@
 
 namespace kaos::reactor {
 
-static constexpr float kPi = 3.14159265358979f;
+// Projects a screen pixel to a point on the arcball unit sphere.
+// Screen centre = sphere centre; Y is flipped (screen Y-down → sphere Y-up).
+static QVector3D arcball_project(QPoint p, QSize vp) {
+    float r  = float(std::min(vp.width(), vp.height())) * 0.5f;
+    float x  = (float(p.x()) - float(vp.width())  * 0.5f) / r;
+    float y  = -(float(p.y()) - float(vp.height()) * 0.5f) / r;
+    float r2 = x * x + y * y;
+    if (r2 <= 1.f)
+        return {x, y, std::sqrt(1.f - r2)};
+    float s = 1.f / std::sqrt(r2);
+    return {x * s, y * s, 0.f};
+}
 
 void CameraController::mouse_press(QPoint pos) {
     dragging_ = true;
@@ -14,12 +25,13 @@ void CameraController::mouse_press(QPoint pos) {
 
 void CameraController::mouse_move(QPoint pos, Camera3D& camera) {
     if (!dragging_) return;
-    QPoint delta = pos - last_pos_;
+    QVector3D v1 = arcball_project(last_pos_, viewport_size_);
+    QVector3D v2 = arcball_project(pos,       viewport_size_);
     last_pos_ = pos;
-
-    camera.azimuth   -= float(delta.x()) * 0.005f;
-    camera.elevation += float(delta.y()) * 0.005f;
-    camera.elevation  = std::clamp(camera.elevation, -kPi * 0.49f, kPi * 0.49f);
+    if ((v2 - v1).lengthSquared() < 1e-10f) return;
+    // q rotates v1→v2 in screen space; conjugate to orbit camera in opposite direction.
+    QQuaternion q = QQuaternion::rotationTo(v1, v2);
+    camera.orientation = (camera.orientation * q.conjugated()).normalized();
 }
 
 void CameraController::mouse_release() {
@@ -34,6 +46,27 @@ void CameraController::wheel(float steps, Camera3D& camera) {
 void CameraController::set_distance_limits(float min, float max) {
     dist_min_ = min;
     dist_max_ = max;
+}
+
+void CameraController::mouse_press_right(QPoint pos) {
+    panning_      = true;
+    last_pan_pos_ = pos;
+}
+
+void CameraController::mouse_move_right(QPoint pos, Camera3D& camera) {
+    if (!panning_) return;
+    QPoint delta  = pos - last_pan_pos_;
+    last_pan_pos_ = pos;
+    QVector3D fwd   = (camera.target - camera.position()).normalized();
+    QVector3D right = QVector3D::crossProduct(fwd, {0.f, 1.f, 0.f}).normalized();
+    QVector3D up    = QVector3D::crossProduct(right, fwd).normalized();
+    float scale = camera.distance * 0.002f;
+    camera.target -= right * float(delta.x()) * scale;
+    camera.target += up   * float(delta.y()) * scale;
+}
+
+void CameraController::mouse_release_right() {
+    panning_ = false;
 }
 
 } // namespace kaos::reactor

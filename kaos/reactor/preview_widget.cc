@@ -175,16 +175,15 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
         for (int i = n; i < kBins; ++i) fft_data_[i] = 0.f;
     }
 
-    // Fill light — color shifts from cool (blue) to warm (red) with spectral centroid.
-    float h = frame.spectral_centroid;
-    ubo_3d_.light2_dir[0] = -0.577f;
-    ubo_3d_.light2_dir[1] =  0.577f;
-    ubo_3d_.light2_dir[2] = -0.577f;
-    ubo_3d_.light2_dir[3] =  0.f;
-    ubo_3d_.light2_color[0] = h;
-    ubo_3d_.light2_color[1] = 0.3f + h * 0.4f;
-    ubo_3d_.light2_color[2] = 1.0f - h;
-    ubo_3d_.light2_color[3] = effect_3d_.fill_light_intensity * frame.rms;
+    // Fill light — direction and color from user config, intensity constant.
+    ubo_3d_.light2_dir[0] = fill_light_base_.direction.x();
+    ubo_3d_.light2_dir[1] = fill_light_base_.direction.y();
+    ubo_3d_.light2_dir[2] = fill_light_base_.direction.z();
+    ubo_3d_.light2_dir[3] = 0.f;
+    ubo_3d_.light2_color[0] = fill_light_base_.color.x();
+    ubo_3d_.light2_color[1] = fill_light_base_.color.y();
+    ubo_3d_.light2_color[2] = fill_light_base_.color.z();
+    ubo_3d_.light2_color[3] = fill_light_base_.intensity * effect_3d_.fill_light_intensity;
 
     // Emissive — warm amber glow on beat, decays exponentially.
     if (frame.beat) beat_pulse_smooth_ = 1.f;
@@ -271,15 +270,21 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
     QImage black(fb_size, QImage::Format_RGBA8888);
     black.fill(Qt::black);
 
+    scene_3d_cap_ = rhi_->newTexture(QRhiTexture::RGBA8, fb_size, 1,
+                                      QRhiTexture::UsedAsTransferSource);
+    scene_3d_cap_->create();
+
     auto* batch = rhi_->nextResourceUpdateBatch();
     batch->uploadTexture(texture_, initial);
     batch->uploadTexture(feedback_texture_, black);
+    batch->uploadTexture(scene_3d_cap_, black);
     batch->updateDynamicBuffer(uniform_buffer_, 0, sizeof(EffectUBO), &ubo_data_);
     cb->resourceUpdate(batch);
 
     image_dirty_ = false;
 
     init_3d_resources(cb);
+    rebuild_3d_fx_bindings();
 }
 
 void PreviewWidget::set_effect_order(const std::vector<int>& order) {
@@ -451,8 +456,11 @@ void PreviewWidget::dropEvent(QDropEvent* event) {
 void PreviewWidget::mousePressEvent(QMouseEvent* event) {
     if (exporting_) return;
     if (mode_ == RenderMode::k3D) {
+        camera_ctrl_.set_viewport_size(size());
         if (event->button() == Qt::LeftButton)
             camera_ctrl_.mouse_press(event->pos());
+        if (event->button() == Qt::RightButton)
+            camera_ctrl_.mouse_press_right(event->pos());
         return;
     }
     if (event->button() == Qt::LeftButton)
@@ -464,6 +472,10 @@ void PreviewWidget::mouseMoveEvent(QMouseEvent* event) {
     if (mode_ == RenderMode::k3D) {
         if (event->buttons() & Qt::LeftButton) {
             camera_ctrl_.mouse_move(event->pos(), scene_3d_.camera);
+            update();
+        }
+        if (event->buttons() & Qt::RightButton) {
+            camera_ctrl_.mouse_move_right(event->pos(), scene_3d_.camera);
             update();
         }
         return;
@@ -486,6 +498,8 @@ void PreviewWidget::mouseReleaseEvent(QMouseEvent* event) {
     if (mode_ == RenderMode::k3D) {
         if (event->button() == Qt::LeftButton)
             camera_ctrl_.mouse_release();
+        if (event->button() == Qt::RightButton)
+            camera_ctrl_.mouse_release_right();
         return;
     }
     if (event->button() == Qt::LeftButton)
@@ -520,6 +534,27 @@ void PreviewWidget::set_scene(Scene3D scene) {
 
 void PreviewWidget::set_effect_3d_params(const Effect3DParams& p) {
     effect_3d_ = p;
+}
+
+void PreviewWidget::set_object_transform(const Transform3D& t) {
+    object_transform_ = t;
+    update();
+}
+
+void PreviewWidget::set_material_override(bool active, const Material3D& mat) {
+    use_material_override_ = active;
+    material_override_     = mat;
+    update();
+}
+
+void PreviewWidget::set_key_light(const Light3D& light) {
+    scene_3d_.light = light;
+    update();
+}
+
+void PreviewWidget::set_fill_light(const Light3D& light) {
+    fill_light_base_ = light;
+    update();
 }
 
 void PreviewWidget::releaseResources() {
@@ -683,7 +718,11 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
     // Build per-frame shared state.
     QMatrix4x4 model;
     model.setToIdentity();
-    model.scale(1.f + beat_pulse_smooth_ * effect_3d_.beat_pulse_amount);
+    model.translate(object_transform_.position);
+    model.rotate(object_transform_.yaw,   0.f, 1.f, 0.f);
+    model.rotate(object_transform_.pitch, 1.f, 0.f, 0.f);
+    model.rotate(object_transform_.roll,  0.f, 0.f, 1.f);
+    model.scale(object_transform_.scale * (1.f + beat_pulse_smooth_ * effect_3d_.beat_pulse_amount));
     QMatrix4x4 view = scene_3d_.camera.view_matrix();
     if (std::abs(shake_x_) > 1e-5f || std::abs(shake_y_) > 1e-5f) {
         QMatrix4x4 shake;
@@ -729,7 +768,8 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
     if (!gpu_meshes_.empty()) {
         for (int i = 0; i < int(gpu_meshes_.size()); ++i) {
             Scene3DUBO ubo = base;
-            const Material3D& mat = gpu_meshes_[i].material;
+            const Material3D& mat = (use_material_override_ && !gpu_meshes_.empty())
+                ? material_override_ : gpu_meshes_[i].material;
             ubo.albedo[0] = mat.albedo.x();
             ubo.albedo[1] = mat.albedo.y();
             ubo.albedo[2] = mat.albedo.z();
@@ -768,12 +808,40 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
 
     cb->endPass();
 
-    // Keep feedback_texture_ valid for when 2D mode is re-entered.
+    // Pass 2: apply 2D effects on top of the 3D render.
+    // Capture the 3D output before the 2D pass overwrites scene_texture_.
+    if (bindings_3d_fx_) {
+        time_ += 1.f / 60.f;
+        ubo_data_.time = time_;
+        // The 3D scene is already rendered at the correct aspect ratio for the
+        // viewport — set image_ar == viewport_ar so the shader's aspect-ratio
+        // letterbox logic is a no-op and doesn't distort the rendered geometry.
+        const float scene_ar = float(scene_size.width()) / float(scene_size.height());
+        const float saved_image_ar   = ubo_data_.image_ar;
+        const float saved_viewport_ar = ubo_data_.viewport_ar;
+        ubo_data_.image_ar   = scene_ar;
+        ubo_data_.viewport_ar = scene_ar;
+        auto* cap_batch = rhi_->nextResourceUpdateBatch();
+        cap_batch->copyTexture(scene_3d_cap_, scene_texture_);
+        cap_batch->updateDynamicBuffer(uniform_buffer_, 0, sizeof(EffectUBO), &ubo_data_);
+        ubo_data_.image_ar   = saved_image_ar;
+        ubo_data_.viewport_ar = saved_viewport_ar;
+        cb->resourceUpdate(cap_batch);
+
+        cb->beginPass(scene_rt_, QColor(0, 0, 0), {1.0f, 0}, nullptr);
+        cb->setGraphicsPipeline(pipeline_);
+        cb->setViewport({0.f, 0.f, float(scene_size.width()), float(scene_size.height())});
+        cb->setShaderResources(bindings_3d_fx_);
+        cb->draw(6);
+        cb->endPass();
+    }
+
+    // Copy scene_texture_ → feedback_texture_ for trails/feedback next frame.
     auto* copy_batch = rhi_->nextResourceUpdateBatch();
     copy_batch->copyTexture(feedback_texture_, scene_texture_);
     cb->resourceUpdate(copy_batch);
 
-    // Pass 2: composite scene_texture_ onto the widget render target.
+    // Pass 3: composite scene_texture_ onto the widget render target.
     cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
     cb->setGraphicsPipeline(composite_pipeline_);
     cb->setViewport({0.f, 0.f, float(rt_size.width()), float(rt_size.height())});
@@ -786,6 +854,8 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
 
 void PreviewWidget::cleanup() {
     cleanup_3d();
+    delete bindings_3d_fx_;      bindings_3d_fx_      = nullptr;
+    delete scene_3d_cap_;        scene_3d_cap_        = nullptr;
     delete composite_pipeline_;  composite_pipeline_  = nullptr;
     delete composite_bindings_;  composite_bindings_  = nullptr;
     delete scene_rp_desc_;       scene_rp_desc_       = nullptr;
@@ -851,6 +921,59 @@ void PreviewWidget::rebuild_composite_pipeline() {
     composite_pipeline_->setTopology(QRhiGraphicsPipeline::Triangles);
     composite_pipeline_->setCullMode(QRhiGraphicsPipeline::None);
     composite_pipeline_->create();
+}
+
+void PreviewWidget::rebuild_3d_fx_bindings() {
+    if (!scene_3d_cap_ || !sampler_ || !uniform_buffer_ || !feedback_texture_) return;
+    delete bindings_3d_fx_;
+    bindings_3d_fx_ = rhi_->newShaderResourceBindings();
+    bindings_3d_fx_->setBindings({
+        QRhiShaderResourceBinding::sampledTexture(
+            0, QRhiShaderResourceBinding::FragmentStage, scene_3d_cap_, sampler_),
+        QRhiShaderResourceBinding::uniformBuffer(
+            1, QRhiShaderResourceBinding::FragmentStage, uniform_buffer_),
+        QRhiShaderResourceBinding::sampledTexture(
+            2, QRhiShaderResourceBinding::FragmentStage, feedback_texture_, sampler_),
+    });
+    bindings_3d_fx_->create();
+}
+
+void PreviewWidget::update_2d_params(const EffectParams& params) {
+    ubo_data_.zoom_intensity         = params.zoom_intensity;
+    ubo_data_.wave_intensity         = params.wave_intensity;
+    ubo_data_.hue_shift_intensity    = params.hue_shift_intensity;
+    ubo_data_.glitch_intensity       = params.glitch_intensity;
+    ubo_data_.glow_intensity         = params.glow_intensity;
+    ubo_data_.displacement_intensity = params.displacement_intensity;
+    ubo_data_.perlin_intensity       = params.perlin_intensity;
+    ubo_data_.warp_scale             = params.warp_scale;
+    ubo_data_.brightness_intensity   = params.brightness_intensity;
+    ubo_data_.saturation_intensity   = params.saturation_intensity;
+    ubo_data_.vignette_intensity     = params.vignette_intensity;
+    ubo_data_.chromatic_intensity    = params.chromatic_intensity;
+    ubo_data_.film_grain_intensity   = params.film_grain_intensity;
+    ubo_data_.pixelate_intensity     = params.pixelate_intensity;
+    ubo_data_.edge_glow_intensity    = params.edge_glow_intensity;
+    ubo_data_.morph_intensity        = params.morph_intensity;
+    ubo_data_.barrel_intensity       = params.barrel_intensity;
+    ubo_data_.kaleidoscope_intensity = params.kaleidoscope_intensity;
+    ubo_data_.polar_intensity        = params.polar_intensity;
+    ubo_data_.ripple_intensity       = params.ripple_intensity;
+    ubo_data_.posterize_intensity    = params.posterize_intensity;
+    ubo_data_.solarize_intensity     = params.solarize_intensity;
+    ubo_data_.channel_swap_intensity = params.channel_swap_intensity;
+    ubo_data_.duotone_intensity      = params.duotone_intensity;
+    ubo_data_.emboss_intensity       = params.emboss_intensity;
+    ubo_data_.scanline_intensity     = params.scanline_intensity;
+    ubo_data_.feedback_intensity     = params.feedback_intensity;
+    ubo_data_.julia_intensity        = params.julia_intensity;
+    ubo_data_.burning_ship_intensity = params.burning_ship_intensity;
+    ubo_data_.newton_intensity       = params.newton_intensity;
+    ubo_data_.twist_intensity        = params.twist_intensity;
+    ubo_data_.shatter_intensity      = params.shatter_intensity;
+    ubo_data_.mirror_intensity       = params.mirror_intensity;
+    ubo_data_.tunnel_intensity       = params.tunnel_intensity;
+    update();
 }
 
 } // namespace kaos::reactor

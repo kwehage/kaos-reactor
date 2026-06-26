@@ -196,8 +196,8 @@ Windows may show a SmartScreen warning ("Windows protected your PC") the first t
 ```bash
 git clone https://github.com/kwehage/kaos-reactor.git
 cd kaos-reactor
-meson setup build
-meson compile -C build
+meson setup builddir
+meson compile -C builddir
 ```
 
 The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them into the binary as Qt resources. The resulting binary is self-contained and can be copied or installed anywhere without needing any shader files alongside it.
@@ -207,7 +207,7 @@ The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them in
 ## Run
 
 ```bash
-./build/kaos_reactor
+./builddir/kaos_reactor
 ```
 
 Load audio and an image via **File → Open Audio / Open Image**, or drag and drop files directly onto the preview. Use the timeline scrubber to preview the sync, then export when ready.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMatrix4x4>
+#include <QQuaternion>
 #include <QString>
 #include <QVector3D>
 #include <cstdint>
@@ -28,11 +29,12 @@ struct Mesh3D {
 };
 
 struct Camera3D {
-    QVector3D target{0.f, 0.f, 0.f};
-    float     distance{3.f};
-    float     azimuth{0.f};
-    float     elevation{0.4f};
-    float     fov_y{45.f};
+    QVector3D   target{0.f, 0.f, 0.f};
+    float       distance{3.f};
+    float       fov_y{45.f};
+    // Initial pose: camera at (0, sin(0.4), cos(0.4))*3, looking at origin.
+    QQuaternion orientation = QQuaternion::fromAxisAndAngle(
+        1.f, 0.f, 0.f, -0.4f * (180.f / 3.14159265358979f));
 
     QVector3D  position() const;
     QMatrix4x4 view_matrix() const;
@@ -42,6 +44,14 @@ struct Light3D {
     QVector3D direction{0.577f, -0.577f, -0.577f};
     QVector3D color{1.f, 1.f, 1.f};
     float     intensity{3.f};
+};
+
+struct Transform3D {
+    QVector3D position{0.f, 0.f, 0.f};
+    float pitch{0.f};
+    float yaw{0.f};
+    float roll{0.f};
+    float scale{1.f};
 };
 
 struct Scene3D {

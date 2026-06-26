@@ -10,6 +10,7 @@
 #include <QFutureWatcher>
 #include <QMainWindow>
 #include <QString>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -26,7 +27,6 @@ QT_FORWARD_DECLARE_CLASS(QCheckBox)
 QT_FORWARD_DECLARE_CLASS(QSlider)
 QT_FORWARD_DECLARE_CLASS(QVideoFrame)
 QT_FORWARD_DECLARE_CLASS(QVideoSink)
-QT_FORWARD_DECLARE_CLASS(QStackedWidget)
 QT_FORWARD_DECLARE_CLASS(QWidget)
 
 namespace kaos::reactor {
@@ -84,8 +84,7 @@ private:
     QLabel*      time_label_{nullptr};
     QPushButton* play_button_{nullptr};
 
-    QComboBox*    render_mode_combo_{nullptr};
-    QStackedWidget* panel_stack_{nullptr};
+    bool          render_3d_mode_{false};
 
     QComboBox*    export_resolution_combo_{nullptr};
     QButtonGroup* export_fps_group_{nullptr};
@@ -93,6 +92,11 @@ private:
     QButtonGroup* export_audio_group_{nullptr};
     QFrame*       aspect_display_{nullptr};
     QLabel*       aspect_ratio_label_{nullptr};
+
+    // Unified right panel
+    QWidget*      panel_3d_sections_{nullptr};
+    QPushButton*  fx2d_section_btn_{nullptr};
+    QWidget*      fx2d_body_{nullptr};
 
     QFutureWatcher<AudioAnalysis>* analysis_watcher_{nullptr};
     QFutureWatcher<Scene3D>*       scene_watcher_{nullptr};
@@ -104,6 +108,55 @@ private:
     QString        project_path_;
     EffectParams   effect_params_;
     Effect3DParams effect_3d_params_;
+
+    // 3D panel sub-panels
+    QWidget*     asset_detail_{nullptr};
+    QWidget*     light_detail_{nullptr};
+    QListWidget* light_list_{nullptr};
+    // transform / material sliders (reset on scene load)
+    QSlider* sl_pos_x_{nullptr};
+    QSlider* sl_pos_y_{nullptr};
+    QSlider* sl_pos_z_{nullptr};
+    QSlider* sl_pitch_{nullptr};
+    QSlider* sl_yaw_{nullptr};
+    QSlider* sl_roll_{nullptr};
+    QSlider* sl_obj_scale_{nullptr};
+    QSlider* sl_mat_r_{nullptr};
+    QSlider* sl_mat_g_{nullptr};
+    QSlider* sl_mat_b_{nullptr};
+    QSlider* sl_mat_metallic_{nullptr};
+    QSlider* sl_mat_roughness_{nullptr};
+    // light sliders (repopulated on light selection)
+    QSlider* sl_light_az_{nullptr};
+    QSlider* sl_light_el_{nullptr};
+    QSlider* sl_light_r_{nullptr};
+    QSlider* sl_light_g_{nullptr};
+    QSlider* sl_light_b_{nullptr};
+    QSlider* sl_light_int_{nullptr};
+    QLabel*  light_detail_title_{nullptr};
+    // current values for both lights (index 0 = key, 1 = fill)
+    Light3D  light_configs_[2]{
+        {QVector3D{0.577f, -0.577f, -0.577f}, QVector3D{1.f, 1.f, 1.f}, 3.f},
+        {QVector3D{-0.577f, 0.577f, -0.577f}, QVector3D{1.f, 1.f, 1.f}, 1.f}
+    };
+
+    // Live values for 3D params — updated by sliders or automation, used by push helpers.
+    float live_pos_x_{0.f}, live_pos_y_{0.f}, live_pos_z_{0.f};
+    float live_pitch_{0.f}, live_yaw_{0.f},   live_roll_{0.f};
+    float live_scale_{1.f};
+    float live_mat_r_{0.8f}, live_mat_g_{0.8f}, live_mat_b_{0.8f};
+    float live_mat_metallic_{0.f}, live_mat_roughness_{0.5f};
+    // Light live values: [0]=key, [1]=fill (degrees and [0,1] colour/intensity)
+    float live_light_az_[2]{135.f,  -135.f};
+    float live_light_el_[2]{ 35.f,   -35.f};
+    float live_light_r_[2] {  1.f,     1.f};
+    float live_light_g_[2] {  1.f,     1.f};
+    float live_light_b_[2] {  1.f,     1.f};
+    float live_light_int_[2]{ 3.f,     1.f};
+
+    // Per-light automation checkboxes [param_idx 0-5][light_idx 0-1];
+    // only one light's column is visible at a time.
+    QCheckBox* light_param_auto_cb_[6][2]{};
 
     CinematicTargetWidget* cinematic_target_widget_{nullptr};
     bool  cinematic_enabled_{false};
@@ -132,6 +185,14 @@ private:
         QCheckBox*            effect_checkbox;
     };
     std::vector<AutomationEntry> automation_entries_;
+
+    struct Auto3DEntry {
+        AutomationLaneWidget*      widget;
+        QCheckBox*                 auto_cb;
+        std::function<void(float)> apply;
+    };
+    std::vector<Auto3DEntry> auto_3d_entries_;
+
     QWidget* lanes_container_{nullptr};
     ReorderableEffectList* warp_list_{nullptr};
     ReorderableEffectList* color_list_{nullptr};
