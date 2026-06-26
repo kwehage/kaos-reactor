@@ -1430,36 +1430,40 @@ void App::build_layout() {
     {
         auto* timeline_layout = new QVBoxLayout(timeline_widget);
         timeline_layout->setContentsMargins(0, 0, 0, 0);
-        timeline_layout->setSpacing(2);
+        timeline_layout->setSpacing(0);
 
-        // Waveform + automation lanes share one container so they always have
-        // identical width.  The whole thing goes into a single scroll area,
-        // giving it the same native appearance as the effects panel.
-        auto* timeline_content = new QWidget();
-        auto* timeline_content_layout = new QVBoxLayout(timeline_content);
-        timeline_content_layout->setContentsMargins(0, 0, 0, 0);
-        timeline_content_layout->setSpacing(2);
+        // The waveform is pinned above the scroll area. The scroll area uses
+        // ScrollBarAlwaysOn so its viewport width is constant, and a matching
+        // fixed spacer is added to the right of the waveform so both widgets
+        // map time→pixels over the same horizontal extent.
+        const int sb_w = qApp->style()->pixelMetric(QStyle::PM_ScrollBarExtent);
 
         waveform_widget_ = new WaveformWidget();
         waveform_widget_->setFixedHeight(48);
-        timeline_content_layout->addWidget(waveform_widget_);
 
-        lanes_container_->setParent(timeline_content);
-        timeline_content_layout->addWidget(lanes_container_);
-        timeline_content_layout->addStretch();
+        auto* waveform_row = new QHBoxLayout();
+        waveform_row->setContentsMargins(0, 0, 0, 0);
+        waveform_row->setSpacing(0);
+        waveform_row->addWidget(waveform_widget_);
+        auto* sb_spacer = new QWidget();
+        sb_spacer->setFixedWidth(sb_w);
+        waveform_row->addWidget(sb_spacer);
+        timeline_layout->addLayout(waveform_row);
+
+        // Only the lanes scroll; the waveform stays fixed above.
+        auto* lanes_scroll = new QScrollArea(timeline_widget);
+        lanes_scroll->setWidget(lanes_container_);
+        lanes_scroll->setWidgetResizable(true);
+        lanes_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        lanes_scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+        lanes_scroll->setStyleSheet("QScrollArea { border: none; }");
+        timeline_layout->addWidget(lanes_scroll, 1);
 
         connect(waveform_widget_, &WaveformWidget::seek_requested, this, [this](int ms) {
             media_player_->setPosition(static_cast<qint64>(ms));
             if (has_video_) video_player_->setPosition(static_cast<qint64>(ms));
             update_time_label(ms);
         });
-
-        auto* timeline_scroll = new QScrollArea(timeline_widget);
-        timeline_scroll->setWidget(timeline_content);
-        timeline_scroll->setWidgetResizable(true);
-        timeline_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        timeline_scroll->setStyleSheet("QScrollArea { border: none; }");
-        timeline_layout->addWidget(timeline_scroll);
 
         play_button_ = new QPushButton("▶");
         play_button_->setFixedSize(26, 26);
