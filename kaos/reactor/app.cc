@@ -35,6 +35,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QShortcut>
 #include <QSlider>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -850,15 +851,44 @@ void App::build_layout() {
         asset_browser_->setMaximumHeight(200);
         l->addWidget(asset_browser_);
 
-        auto* load_btn = new QPushButton("Load Asset...");
-        load_btn->setStyleSheet(
+        const char* btn_style =
             "QPushButton { background: #2e2e2e; border: none; border-radius: 3px;"
             " color: #ccc; font-size: 11px; padding: 4px 8px; }"
-            "QPushButton:hover { background: #3a3a3a; }");
-        connect(load_btn, &QPushButton::clicked, this, &App::open_3d_asset);
-        l->addWidget(load_btn);
+            "QPushButton:hover { background: #3a3a3a; }"
+            "QPushButton:disabled { color: #555; }";
 
-        auto* hint = new QLabel("Drop .gltf / .glb / .obj onto the viewport,\nor use Load Asset above.");
+        auto* load_btn   = new QPushButton("Load Asset...");
+        auto* remove_btn = new QPushButton("Remove");
+        load_btn->setStyleSheet(btn_style);
+        remove_btn->setStyleSheet(btn_style);
+        remove_btn->setEnabled(false);
+
+        connect(load_btn,   &QPushButton::clicked, this, &App::open_3d_asset);
+        connect(remove_btn, &QPushButton::clicked, this, [this]() {
+            delete asset_browser_->currentItem();
+        });
+        connect(asset_browser_, &QListWidget::itemSelectionChanged, this,
+                [this, remove_btn]() {
+                    remove_btn->setEnabled(asset_browser_->currentItem() != nullptr);
+                });
+        // Double-click an entry to reload that file into the viewport.
+        connect(asset_browser_, &QListWidget::itemDoubleClicked, this,
+                [this](QListWidgetItem* item) {
+                    load_3d_asset(item->data(Qt::UserRole).toString());
+                });
+        // Delete / Backspace key removes the selected entry.
+        auto* del_key = new QShortcut(QKeySequence::Delete, asset_browser_);
+        del_key->setContext(Qt::WidgetShortcut);
+        connect(del_key, &QShortcut::activated, this, [this]() {
+            delete asset_browser_->currentItem();
+        });
+
+        auto* asset_btn_row = new QHBoxLayout();
+        asset_btn_row->addWidget(load_btn);
+        asset_btn_row->addWidget(remove_btn);
+        l->addLayout(asset_btn_row);
+
+        auto* hint = new QLabel("Drop .gltf / .glb / .obj onto the viewport,\nor double-click an entry to reload.");
         hint->setWordWrap(true);
         hint->setStyleSheet("color: #444; font-size: 10px;");
         l->addWidget(hint);

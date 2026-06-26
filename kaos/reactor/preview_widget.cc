@@ -690,9 +690,10 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         view = shake * view;
     }
     QMatrix4x4 proj;
+    const float cam_dist = std::max(scene_3d_.camera.distance, 0.1f);
     proj.perspective(scene_3d_.camera.fov_y,
                      float(scene_size.width()) / float(scene_size.height()),
-                     0.1f, 100.f);
+                     cam_dist * 0.01f, cam_dist * 10.f);
     proj = rhi_->clipSpaceCorrMatrix() * proj;
 
     QVector3D cam_pos = scene_3d_.camera.position();
