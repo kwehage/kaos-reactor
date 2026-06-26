@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace kaos::reactor {
 
@@ -148,6 +149,11 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_data_.julia_scale                = params.julia_scale;
     ubo_data_.burning_ship_scale         = params.burning_ship_scale;
     ubo_data_.newton_scale               = params.newton_scale;
+
+    ubo_3d_.audio[0] = frame.rms;
+    ubo_3d_.audio[1] = frame.bass;
+    ubo_3d_.audio[2] = frame.beat  ? 1.f : 0.f;
+    ubo_3d_.audio[3] = frame.onset ? 1.f : 0.f;
 }
 
 // ── QRhiWidget lifecycle ──────────────────────────────────────────────────────
@@ -218,6 +224,8 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
     cb->resourceUpdate(batch);
 
     image_dirty_ = false;
+
+    init_3d_resources(cb);
 }
 
 void PreviewWidget::set_effect_order(const std::vector<int>& order) {
@@ -243,6 +251,14 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
     // both a compositor render and grabFramebuffer() record into the same command
     // buffer concurrently the GPU driver crashes. Only allow a full render when we
     // are explicitly inside a begin_grab()/end_grab() bracket.
+    if (mode_ == RenderMode::k3D) {
+        const QSize scene_size = scene_rt_->pixelSize();
+        const QSize rt_size    = renderTarget()->pixelSize();
+        render_3d(cb, scene_size, rt_size);
+        if (!exporting_) update();
+        return;
+    }
+
     if (exporting_ && !grab_in_progress_) {
         cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
         cb->endPass();
@@ -374,12 +390,24 @@ void PreviewWidget::dropEvent(QDropEvent* event) {
 
 void PreviewWidget::mousePressEvent(QMouseEvent* event) {
     if (exporting_) return;
+    if (mode_ == RenderMode::k3D) {
+        if (event->button() == Qt::LeftButton)
+            camera_ctrl_.mouse_press(event->pos());
+        return;
+    }
     if (event->button() == Qt::LeftButton)
         drag_last_pos_ = event->pos();
 }
 
 void PreviewWidget::mouseMoveEvent(QMouseEvent* event) {
     if (exporting_) return;
+    if (mode_ == RenderMode::k3D) {
+        if (event->buttons() & Qt::LeftButton) {
+            camera_ctrl_.mouse_move(event->pos(), scene_3d_.camera);
+            update();
+        }
+        return;
+    }
     if (!(event->buttons() & Qt::LeftButton))
         return;
     const QPoint delta = event->pos() - drag_last_pos_;
@@ -395,15 +423,30 @@ void PreviewWidget::mouseMoveEvent(QMouseEvent* event) {
 
 void PreviewWidget::mouseReleaseEvent(QMouseEvent* event) {
     if (exporting_) return;
+    if (mode_ == RenderMode::k3D) {
+        if (event->button() == Qt::LeftButton)
+            camera_ctrl_.mouse_release();
+        return;
+    }
     if (event->button() == Qt::LeftButton)
         drag_last_pos_ = {};
 }
 
 void PreviewWidget::wheelEvent(QWheelEvent* event) {
     if (exporting_) return;
+    if (mode_ == RenderMode::k3D) {
+        camera_ctrl_.wheel(float(event->angleDelta().y()) / 120.f, scene_3d_.camera);
+        update();
+        return;
+    }
     const float steps = float(event->angleDelta().y()) / 120.f;
     zoom_scale_ = std::clamp(zoom_scale_ * std::pow(1.15f, steps), 0.1f, 20.f);
     ubo_data_.zoom_scale = zoom_scale_;
+    update();
+}
+
+void PreviewWidget::set_render_mode(RenderMode mode) {
+    mode_ = mode;
     update();
 }
 
@@ -412,9 +455,176 @@ void PreviewWidget::releaseResources() {
     rhi_ = nullptr;
 }
 
+// ── 3D helpers ────────────────────────────────────────────────────────────────
+
+void PreviewWidget::init_3d_resources(QRhiCommandBuffer* cb) {
+    std::vector<Vertex3D>  verts;
+    std::vector<uint32_t>  indices;
+    make_sphere(verts, indices);
+    sphere_index_count_ = static_cast<int>(indices.size());
+
+    vbuf_3d_ = rhi_->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::VertexBuffer,
+                               static_cast<quint32>(verts.size() * sizeof(Vertex3D)));
+    vbuf_3d_->create();
+
+    ibuf_3d_ = rhi_->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::IndexBuffer,
+                               static_cast<quint32>(indices.size() * sizeof(uint32_t)));
+    ibuf_3d_->create();
+
+    uniform_buffer_3d_ = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
+                                         sizeof(Scene3DUBO));
+    uniform_buffer_3d_->create();
+
+    const QSize fb_size = renderTarget()->pixelSize();
+    depth_buf_ = rhi_->newRenderBuffer(QRhiRenderBuffer::DepthStencil, fb_size, 1);
+    depth_buf_->create();
+
+    QRhiTextureRenderTargetDescription desc;
+    desc.setColorAttachments({ QRhiColorAttachment(scene_texture_) });
+    desc.setDepthStencilBuffer(depth_buf_);
+    scene_3d_rt_ = rhi_->newTextureRenderTarget(desc);
+    scene_3d_rp_desc_ = scene_3d_rt_->newCompatibleRenderPassDescriptor();
+    scene_3d_rt_->setRenderPassDescriptor(scene_3d_rp_desc_);
+    scene_3d_rt_->create();
+
+    rebuild_3d_bindings();
+    rebuild_3d_pipeline();
+
+    auto* batch = rhi_->nextResourceUpdateBatch();
+    batch->uploadStaticBuffer(vbuf_3d_, verts.data());
+    batch->uploadStaticBuffer(ibuf_3d_, indices.data());
+    batch->updateDynamicBuffer(uniform_buffer_3d_, 0, sizeof(Scene3DUBO), &ubo_3d_);
+    cb->resourceUpdate(batch);
+}
+
+void PreviewWidget::cleanup_3d() {
+    delete pipeline_3d_;       pipeline_3d_        = nullptr;
+    delete bindings_3d_;       bindings_3d_        = nullptr;
+    delete scene_3d_rp_desc_;  scene_3d_rp_desc_   = nullptr;
+    delete scene_3d_rt_;       scene_3d_rt_         = nullptr;
+    delete depth_buf_;         depth_buf_           = nullptr;
+    delete uniform_buffer_3d_; uniform_buffer_3d_   = nullptr;
+    delete ibuf_3d_;           ibuf_3d_             = nullptr;
+    delete vbuf_3d_;           vbuf_3d_             = nullptr;
+}
+
+void PreviewWidget::rebuild_3d_bindings() {
+    delete bindings_3d_;
+    bindings_3d_ = rhi_->newShaderResourceBindings();
+    bindings_3d_->setBindings({
+        QRhiShaderResourceBinding::uniformBuffer(
+            0,
+            QRhiShaderResourceBinding::VertexStage |
+            QRhiShaderResourceBinding::FragmentStage,
+            uniform_buffer_3d_),
+    });
+    bindings_3d_->create();
+}
+
+void PreviewWidget::rebuild_3d_pipeline() {
+    delete pipeline_3d_;
+    pipeline_3d_ = rhi_->newGraphicsPipeline();
+    pipeline_3d_->setShaderStages({
+        { QRhiShaderStage::Vertex,   load_shader("pbr.vert.qsb") },
+        { QRhiShaderStage::Fragment, load_shader("pbr.frag.qsb") },
+    });
+
+    QRhiVertexInputLayout input_layout;
+    input_layout.setBindings({ QRhiVertexInputBinding(sizeof(Vertex3D)) });
+    input_layout.setAttributes({
+        QRhiVertexInputAttribute(0, 0, QRhiVertexInputAttribute::Float3,
+                                 offsetof(Vertex3D, x)),
+        QRhiVertexInputAttribute(0, 1, QRhiVertexInputAttribute::Float3,
+                                 offsetof(Vertex3D, nx)),
+        QRhiVertexInputAttribute(0, 2, QRhiVertexInputAttribute::Float2,
+                                 offsetof(Vertex3D, u)),
+    });
+    pipeline_3d_->setVertexInputLayout(input_layout);
+    pipeline_3d_->setShaderResourceBindings(bindings_3d_);
+    pipeline_3d_->setRenderPassDescriptor(scene_3d_rp_desc_);
+    pipeline_3d_->setTopology(QRhiGraphicsPipeline::Triangles);
+    pipeline_3d_->setCullMode(QRhiGraphicsPipeline::None);
+    pipeline_3d_->setDepthTest(true);
+    pipeline_3d_->setDepthWrite(true);
+    pipeline_3d_->setDepthOp(QRhiGraphicsPipeline::Less);
+    pipeline_3d_->create();
+}
+
+void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, const QSize& rt_size) {
+    QMatrix4x4 model;
+    model.setToIdentity();
+    QMatrix4x4 view = scene_3d_.camera.view_matrix();
+    QMatrix4x4 proj;
+    proj.perspective(scene_3d_.camera.fov_y,
+                     float(scene_size.width()) / float(scene_size.height()),
+                     0.1f, 100.f);
+    proj = rhi_->clipSpaceCorrMatrix() * proj;
+
+    QVector3D cam_pos = scene_3d_.camera.position();
+
+    const float* md = model.constData();
+    std::copy(md, md + 16, ubo_3d_.model);
+    const float* vd = view.constData();
+    std::copy(vd, vd + 16, ubo_3d_.view);
+    const float* pd = proj.constData();
+    std::copy(pd, pd + 16, ubo_3d_.proj);
+
+    ubo_3d_.camera_pos[0] = cam_pos.x();
+    ubo_3d_.camera_pos[1] = cam_pos.y();
+    ubo_3d_.camera_pos[2] = cam_pos.z();
+    ubo_3d_.camera_pos[3] = 0.f;
+
+    ubo_3d_.light_dir[0] = scene_3d_.light.direction.x();
+    ubo_3d_.light_dir[1] = scene_3d_.light.direction.y();
+    ubo_3d_.light_dir[2] = scene_3d_.light.direction.z();
+    ubo_3d_.light_dir[3] = 0.f;
+
+    ubo_3d_.light_color[0] = scene_3d_.light.color.x();
+    ubo_3d_.light_color[1] = scene_3d_.light.color.y();
+    ubo_3d_.light_color[2] = scene_3d_.light.color.z();
+    ubo_3d_.light_color[3] = scene_3d_.light.intensity;
+
+    ubo_3d_.albedo[0] = scene_3d_.mesh_albedo.x();
+    ubo_3d_.albedo[1] = scene_3d_.mesh_albedo.y();
+    ubo_3d_.albedo[2] = scene_3d_.mesh_albedo.z();
+    ubo_3d_.albedo[3] = 1.f;
+
+    ubo_3d_.material[0] = scene_3d_.mesh_metallic;
+    ubo_3d_.material[1] = scene_3d_.mesh_roughness;
+    ubo_3d_.material[2] = 1.f;
+    ubo_3d_.material[3] = 0.f;
+
+    auto* batch = rhi_->nextResourceUpdateBatch();
+    batch->updateDynamicBuffer(uniform_buffer_3d_, 0, sizeof(Scene3DUBO), &ubo_3d_);
+
+    // Pass 1: render sphere into scene_texture_ (with depth)
+    cb->beginPass(scene_3d_rt_, QColor(0, 0, 0), {1.0f, 0}, batch);
+    cb->setGraphicsPipeline(pipeline_3d_);
+    cb->setViewport({0, 0, float(scene_size.width()), float(scene_size.height())});
+    cb->setShaderResources(bindings_3d_);
+    QRhiCommandBuffer::VertexInput vb{vbuf_3d_, 0};
+    cb->setVertexInput(0, 1, &vb, ibuf_3d_, 0, QRhiCommandBuffer::IndexUInt32);
+    cb->drawIndexed(sphere_index_count_);
+    cb->endPass();
+
+    // Copy scene → feedback for continuity (unused in 3D but keeps the texture valid)
+    auto* copy_batch = rhi_->nextResourceUpdateBatch();
+    copy_batch->copyTexture(feedback_texture_, scene_texture_);
+    cb->resourceUpdate(copy_batch);
+
+    // Pass 2: composite scene_texture_ onto the widget render target
+    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
+    cb->setGraphicsPipeline(composite_pipeline_);
+    cb->setViewport({0, 0, float(rt_size.width()), float(rt_size.height())});
+    cb->setShaderResources(composite_bindings_);
+    cb->draw(6);
+    cb->endPass();
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 void PreviewWidget::cleanup() {
+    cleanup_3d();
     delete composite_pipeline_;  composite_pipeline_  = nullptr;
     delete composite_bindings_;  composite_bindings_  = nullptr;
     delete scene_rp_desc_;       scene_rp_desc_       = nullptr;

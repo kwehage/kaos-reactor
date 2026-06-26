@@ -23,6 +23,7 @@ QT_FORWARD_DECLARE_CLASS(QCheckBox)
 QT_FORWARD_DECLARE_CLASS(QSlider)
 QT_FORWARD_DECLARE_CLASS(QVideoFrame)
 QT_FORWARD_DECLARE_CLASS(QVideoSink)
+QT_FORWARD_DECLARE_CLASS(QStackedWidget)
 QT_FORWARD_DECLARE_CLASS(QWidget)
 
 namespace kaos::reactor {
@@ -76,6 +77,9 @@ private:
 
     QLabel*      time_label_{nullptr};
     QPushButton* play_button_{nullptr};
+
+    QComboBox*    render_mode_combo_{nullptr};
+    QStackedWidget* panel_stack_{nullptr};
 
     QComboBox*    export_resolution_combo_{nullptr};
     QButtonGroup* export_fps_group_{nullptr};

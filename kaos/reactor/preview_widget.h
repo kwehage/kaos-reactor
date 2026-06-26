@@ -1,7 +1,9 @@
 #pragma once
 
 #include "kaos/reactor/audio_frame_data.h"
+#include "kaos/reactor/camera_controller.h"
 #include "kaos/reactor/effect_params.h"
+#include "kaos/reactor/scene_3d.h"
 
 #include <QImage>
 #include <QPoint>
@@ -10,6 +12,7 @@
 
 class QRhiBuffer;
 class QRhiGraphicsPipeline;
+class QRhiRenderBuffer;
 class QRhiRenderPassDescriptor;
 class QRhiSampler;
 class QRhiShaderResourceBindings;
@@ -29,6 +32,10 @@ public:
     void set_export_resolution(QSize res);
     void set_cinematic(float zoom, float pan_x, float pan_y);
     void set_effect_order(const std::vector<int>& order);
+
+    enum class RenderMode { k2D, k3D };
+    void set_render_mode(RenderMode mode);
+
     void begin_grab();
     void end_grab();
     bool has_image() const { return !source_image_.isNull(); }
@@ -57,6 +64,11 @@ private:
     void rebuild_pipeline();
     void rebuild_composite_bindings();
     void rebuild_composite_pipeline();
+    void init_3d_resources(QRhiCommandBuffer* cb);
+    void cleanup_3d();
+    void rebuild_3d_bindings();
+    void rebuild_3d_pipeline();
+    void render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, const QSize& rt_size);
 
     // Image + effect resources
     QRhi*                       rhi_{nullptr};
@@ -89,6 +101,21 @@ private:
     bool      grab_in_progress_{false};
     EffectUBO ubo_data_{};
     float     time_{0.f};
+
+    RenderMode mode_{RenderMode::k2D};
+
+    QRhiBuffer*                 vbuf_3d_{nullptr};
+    QRhiBuffer*                 ibuf_3d_{nullptr};
+    QRhiBuffer*                 uniform_buffer_3d_{nullptr};
+    QRhiRenderBuffer*           depth_buf_{nullptr};
+    QRhiTextureRenderTarget*    scene_3d_rt_{nullptr};
+    QRhiRenderPassDescriptor*   scene_3d_rp_desc_{nullptr};
+    QRhiShaderResourceBindings* bindings_3d_{nullptr};
+    QRhiGraphicsPipeline*       pipeline_3d_{nullptr};
+    Scene3DUBO       ubo_3d_{};
+    Scene3D          scene_3d_{};
+    int              sphere_index_count_{0};
+    CameraController camera_ctrl_{};
 };
 
 } // namespace kaos::reactor

@@ -71,6 +71,18 @@ composite_qsb = custom_target('composite_frag_qsb',
   command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
 )
 
+pbr_vert_qsb = custom_target('pbr_vert_qsb',
+  input   : 'shaders/pbr.vert',
+  output  : 'pbr.vert.qsb',
+  command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
+pbr_frag_qsb = custom_target('pbr_frag_qsb',
+  input   : 'shaders/pbr.frag',
+  output  : 'pbr.frag.qsb',
+  command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
 # Copy the QRC into the build directory so rcc resolves the .qsb references
 # relative to the same directory where the generated shader bundles land.
 shader_qrc = configure_file(
@@ -83,7 +95,7 @@ shader_res = custom_target('shader_resources',
   input   : shader_qrc,
   output  : 'qrc_shaders.cpp',
   command : [rcc, '@INPUT@', '--name', 'shaders', '-o', '@OUTPUT@'],
-  depends : [vert_qsb, frag_qsb, composite_qsb],
+  depends : [vert_qsb, frag_qsb, composite_qsb, pbr_vert_qsb, pbr_frag_qsb],
 )
 
 # ── C++ sources ───────────────────────────────────────────────────────────────
@@ -99,7 +111,10 @@ sources = files(
   'kaos/reactor/video_encoder.cc',
   'kaos/reactor/waveform_widget.cc',
   'kaos/reactor/cinematic_target_widget.cc',
+  'kaos/reactor/camera_controller.cc',
+  'kaos/reactor/scene_3d.cc',
 )
+
 
 moc_files = qt6.preprocess(
   moc_headers     : ['kaos/reactor/app.h', 'kaos/reactor/preview_widget.h',

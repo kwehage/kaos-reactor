@@ -35,6 +35,8 @@
 #include <QScrollArea>
 #include <QSlider>
 #include <QSplitter>
+#include <QStackedWidget>
+#include <QToolBar>
 #include <QStatusBar>
 #include <QVBoxLayout>
 #include <QVideoFrame>
@@ -820,8 +822,32 @@ void App::build_layout() {
     parameter_scroll->setStyleSheet(
         "QScrollArea { border: none; border-left: 1px solid #2a2a2a; }");
 
+    auto* panel_3d_widget = new QWidget();
+    {
+        auto* l = new QVBoxLayout(panel_3d_widget);
+        l->setContentsMargins(10, 10, 14, 10);
+        l->setAlignment(Qt::AlignTop);
+        auto* h = new QLabel("3D Effects");
+        h->setStyleSheet("color: #888; font-size: 11px; font-weight: bold; text-transform: uppercase;");
+        l->addWidget(h);
+        auto* n = new QLabel("3D effect controls coming in Phase 3.");
+        n->setWordWrap(true);
+        n->setStyleSheet("color: #555; font-size: 11px;");
+        l->addWidget(n);
+    }
+    auto* panel_3d_scroll = new QScrollArea();
+    panel_3d_scroll->setWidget(panel_3d_widget);
+    panel_3d_scroll->setWidgetResizable(true);
+    panel_3d_scroll->setFixedWidth(260);
+    panel_3d_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    panel_3d_scroll->setStyleSheet("QScrollArea { border: none; border-left: 1px solid #2a2a2a; }");
+
+    panel_stack_ = new QStackedWidget();
+    panel_stack_->addWidget(parameter_scroll);
+    panel_stack_->addWidget(panel_3d_scroll);
+
     main_splitter->addWidget(preview_widget_);
-    main_splitter->addWidget(parameter_scroll);
+    main_splitter->addWidget(panel_stack_);
     main_splitter->setStretchFactor(0, 1);
     main_splitter->setStretchFactor(1, 0);
 
@@ -887,6 +913,23 @@ void App::build_layout() {
 
     root_splitter->addWidget(timeline_widget);
     root_splitter->setStretchFactor(1, 0);
+
+    auto* mode_toolbar = addToolBar("Mode");
+    mode_toolbar->setMovable(false);
+    mode_toolbar->setFloatable(false);
+    auto* mode_label = new QLabel("  Render Mode  ");
+    mode_label->setStyleSheet("color: #888; font-size: 11px;");
+    mode_toolbar->addWidget(mode_label);
+    render_mode_combo_ = new QComboBox();
+    render_mode_combo_->addItem("2D");
+    render_mode_combo_->addItem("3D");
+    mode_toolbar->addWidget(render_mode_combo_);
+    connect(render_mode_combo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        const auto mode = idx == 0 ? PreviewWidget::RenderMode::k2D
+                                   : PreviewWidget::RenderMode::k3D;
+        preview_widget_->set_render_mode(mode);
+        panel_stack_->setCurrentIndex(idx);
+    });
 }
 
 void App::open_audio() {
