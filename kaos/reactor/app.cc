@@ -1203,9 +1203,11 @@ void App::toggle_playback() {
 }
 
 void App::export_video() {
-    if (analysis_.empty() || !preview_widget_->has_image()) {
+    const bool is_3d = render_mode_combo_->currentIndex() == 1;
+    if (analysis_.empty() || (!is_3d && !preview_widget_->has_image())) {
         QMessageBox::warning(this, "Export",
-            "Load an image or video and an audio file before exporting.");
+            is_3d ? "Load an audio file before exporting."
+                  : "Load an image or video and an audio file before exporting.");
         return;
     }
 
@@ -1313,21 +1315,24 @@ void App::export_tick() {
 
     preview_widget_->set_frame_data(frame, faded);
 
-    if (cinematic_enabled_ && analysis_.duration > 0.f) {
-        const float t    = std::clamp(time_s / analysis_.duration, 0.f, 1.f);
-        const float zoom = 1.f + cinematic_zoom_amount_ * t;
-        const float px   = (0.5f - cinematic_target_x_) * (zoom - 1.f) / zoom;
-        const float py   = (0.5f - cinematic_target_y_) * (zoom - 1.f) / zoom;
-        preview_widget_->set_cinematic(zoom, px, py);
-    } else {
-        preview_widget_->set_cinematic(1.f, 0.f, 0.f);
-    }
+    const bool is_3d = render_mode_combo_->currentIndex() == 1;
+    if (!is_3d) {
+        if (cinematic_enabled_ && analysis_.duration > 0.f) {
+            const float t    = std::clamp(time_s / analysis_.duration, 0.f, 1.f);
+            const float zoom = 1.f + cinematic_zoom_amount_ * t;
+            const float px   = (0.5f - cinematic_target_x_) * (zoom - 1.f) / zoom;
+            const float py   = (0.5f - cinematic_target_y_) * (zoom - 1.f) / zoom;
+            preview_widget_->set_cinematic(zoom, px, py);
+        } else {
+            preview_widget_->set_cinematic(1.f, 0.f, 0.f);
+        }
 
-    if (has_video_ && video_duration_ms_ > 0) {
-        const auto seek_ms = static_cast<qint64>(time_s * 1000.) % video_duration_ms_;
-        export_waiting_for_frame_ = true;
-        video_player_->setPosition(seek_ms);
-        return;
+        if (has_video_ && video_duration_ms_ > 0) {
+            const auto seek_ms = static_cast<qint64>(time_s * 1000.) % video_duration_ms_;
+            export_waiting_for_frame_ = true;
+            video_player_->setPosition(seek_ms);
+            return;
+        }
     }
 
     export_do_grab();
