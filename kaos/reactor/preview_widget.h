@@ -123,6 +123,7 @@ private:
     };
 
     QRhiBuffer*                 uniform_buffer_3d_{nullptr};
+    QRhiBuffer*                 fft_ssbo_{nullptr};
     QRhiRenderBuffer*           depth_buf_{nullptr};
     QRhiTextureRenderTarget*    scene_3d_rt_{nullptr};
     QRhiRenderPassDescriptor*   scene_3d_rp_desc_{nullptr};
@@ -134,6 +135,7 @@ private:
     bool                 scene_3d_dirty_{false};
     std::vector<GpuMesh> gpu_meshes_;
     quint32              ubo_stride_3d_{0};
+    std::vector<float>   fft_data_;
     CameraController     camera_ctrl_{};
 };
 

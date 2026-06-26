@@ -164,6 +164,17 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_3d_.audio2[2] = frame.spectral_centroid;
     ubo_3d_.audio2[3] = frame.spectral_flux;
 
+    // Normalize spectrum into 512 bins for FFT SSBO upload.
+    {
+        static constexpr int kBins = 512;
+        fft_data_.resize(kBins, 0.f);
+        const int n = std::min(kBins, int(frame.spectrum.size()));
+        float peak = 1e-6f;
+        for (int i = 0; i < n; ++i) peak = std::max(peak, frame.spectrum[i]);
+        for (int i = 0; i < n;    ++i) fft_data_[i] = frame.spectrum[i] / peak;
+        for (int i = n; i < kBins; ++i) fft_data_[i] = 0.f;
+    }
+
     // Fill light — color shifts from cool (blue) to warm (red) with spectral centroid.
     float h = frame.spectral_centroid;
     ubo_3d_.light2_dir[0] = -0.577f;
@@ -525,6 +536,11 @@ void PreviewWidget::init_3d_resources(QRhiCommandBuffer* cb) {
                                           ubo_stride_3d_);
     uniform_buffer_3d_->create();
 
+    fft_ssbo_ = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::StorageBuffer,
+                                 512 * sizeof(float));
+    fft_ssbo_->create();
+    fft_data_.assign(512, 0.f);
+
     const QSize fb_size = renderTarget()->pixelSize();
     depth_buf_ = rhi_->newRenderBuffer(QRhiRenderBuffer::DepthStencil, fb_size, 1);
     depth_buf_->create();
@@ -564,6 +580,7 @@ void PreviewWidget::cleanup_3d() {
     delete scene_3d_rp_desc_;  scene_3d_rp_desc_   = nullptr;
     delete scene_3d_rt_;       scene_3d_rt_         = nullptr;
     delete depth_buf_;         depth_buf_           = nullptr;
+    delete fft_ssbo_;          fft_ssbo_            = nullptr;
     delete uniform_buffer_3d_; uniform_buffer_3d_   = nullptr;
 }
 
@@ -577,6 +594,10 @@ void PreviewWidget::rebuild_3d_bindings() {
             QRhiShaderResourceBinding::FragmentStage,
             uniform_buffer_3d_,
             sizeof(Scene3DUBO)),
+        QRhiShaderResourceBinding::bufferLoad(
+            1,
+            QRhiShaderResourceBinding::VertexStage,
+            fft_ssbo_),
     });
     bindings_3d_->create();
 }
@@ -714,6 +735,12 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         // Placeholder UBO when there are no meshes yet.
         batch->updateDynamicBuffer(uniform_buffer_3d_, 0, sizeof(Scene3DUBO), &base);
     }
+
+    // Upload FFT bins (normalized in set_frame_data) for per-vertex displacement.
+    if (!fft_data_.empty())
+        batch->updateDynamicBuffer(fft_ssbo_, 0,
+                                   quint32(fft_data_.size()) * sizeof(float),
+                                   fft_data_.data());
 
     // Pass 1: render all meshes into scene_texture_ (with depth).
     cb->beginPass(scene_3d_rt_, QColor(0, 0, 0), {1.0f, 0}, batch);

@@ -25,10 +25,16 @@ layout(std140, binding = 0) uniform Scene3DUBO {
     vec4 params;      // x=beat_pulse_amount, y=disp_scale, z=emissive_amount, w=treble_roughness
 } ubo;
 
+layout(std430, binding = 1) readonly buffer FftBins {
+    float bins[];
+};
+
 void main() {
-    float disp     = ubo.audio.y * ubo.params.y;
-    vec3  pos      = in_pos + in_normal * disp;
-    vec4  world    = ubo.model * vec4(pos, 1.0);
+    // Map U coordinate to an FFT bin — low U = bass, high U = treble.
+    int bin = clamp(int(in_uv.x * 512.0), 0, 511);
+    float disp  = bins[bin] * ubo.params.y;
+    vec3  pos   = in_pos + in_normal * disp;
+    vec4  world = ubo.model * vec4(pos, 1.0);
     frag_world_pos = world.xyz;
     frag_normal    = mat3(transpose(inverse(ubo.model))) * in_normal;
     frag_uv        = in_uv;

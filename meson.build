@@ -76,7 +76,7 @@ composite_qsb = custom_target('composite_frag_qsb',
 pbr_vert_qsb = custom_target('pbr_vert_qsb',
   input   : 'shaders/pbr.vert',
   output  : 'pbr.vert.qsb',
-  command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
 )
 
 pbr_frag_qsb = custom_target('pbr_frag_qsb',
