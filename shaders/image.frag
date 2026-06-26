@@ -80,10 +80,67 @@ layout(std140, binding = 1) uniform UBO {
     float duotone_feedback;
     float emboss_feedback;
     float scanline_feedback;
-    float reserved0;
-    float reserved1;
-    float reserved2;
+    float julia_intensity;
+    float julia_feedback;
+    float julia_cx;
+    float julia_cy;
+    float burning_ship_intensity;
+    float burning_ship_feedback;
+    float newton_intensity;
+    float newton_feedback;
+    float twist_intensity;
+    float twist_feedback;
+    float shatter_intensity;
+    float shatter_feedback;
+    float mirror_intensity;
+    float mirror_feedback;
+    float tunnel_intensity;
+    float tunnel_feedback;
+    float julia_scale;
+    float burning_ship_scale;
+    float newton_scale;
+    vec4 effect_order[9];
 } u;
+
+const int FX_WAVE         = 0;
+const int FX_DISPLACEMENT = 1;
+const int FX_PERLIN       = 2;
+const int FX_BARREL       = 3;
+const int FX_RIPPLE       = 4;
+const int FX_POLAR        = 5;
+const int FX_KALEIDOSCOPE = 6;
+const int FX_PIXELATE     = 7;
+const int FX_ZOOM         = 8;
+const int FX_HUE_SHIFT    = 9;
+const int FX_SATURATION   = 10;
+const int FX_BRIGHTNESS   = 11;
+const int FX_POSTERIZE    = 12;
+const int FX_SOLARIZE     = 13;
+const int FX_DUOTONE      = 14;
+const int FX_CHANNEL_SWAP = 15;
+const int FX_GLOW         = 16;
+const int FX_EDGE_GLOW    = 17;
+const int FX_EMBOSS       = 18;
+const int FX_MORPH        = 19;
+const int FX_SCANLINES    = 20;
+const int FX_VIGNETTE     = 21;
+const int FX_CHROMATIC    = 22;
+const int FX_FILM_GRAIN   = 23;
+const int FX_GLITCH       = 24;
+const int FX_TRAILS       = 25;
+const int FX_TWIST        = 26;
+const int FX_SHATTER      = 27;
+const int FX_MIRROR       = 28;
+const int FX_TUNNEL       = 29;
+const int FX_JULIA        = 30;
+const int FX_BURNING_SHIP = 31;
+const int FX_NEWTON       = 32;
+const int FX_COUNT        = 33;
+
+int fx_at(int i) {
+    int slot = i + 1;
+    return int(u.effect_order[slot / 4][slot % 4]);
+}
 
 // ── Colour helpers ────────────────────────────────────────────────────────────
 
@@ -427,21 +484,144 @@ vec4 apply_glitch(vec2 uv, vec2 uv_fb) {
     return vec4(rv, gv, bv, av);
 }
 
+// ── Music-driven UV warps ─────────────────────────────────────────────────────
+
+vec2 twist_warp(vec2 uv) {
+    vec2  c     = uv - 0.5;
+    float r     = length(c);
+    float a     = atan(c.y, c.x);
+    // Rotation per unit of radius; peaks sharply on beat.
+    float twist = u.twist_intensity * (0.5 + u.rms * 0.5 + u.beat * 0.4) * 3.14159;
+    float warped_a = a + twist * r;
+    return clamp(vec2(cos(warped_a), sin(warped_a)) * r + 0.5, 0.0, 1.0);
+}
+
+vec2 shatter_warp(vec2 uv) {
+    // Divide screen into a grid; each cell drifts in a random direction,
+    // with amplitude spiking on beats and onsets.
+    float grid    = 4.0 + u.shatter_intensity * 12.0;
+    vec2  cell_id = floor(uv * grid);
+    float h       = hash21(cell_id);
+    float amp     = u.shatter_intensity * (u.rms * 0.06 + u.beat * 0.10 + u.onset * 0.05);
+    vec2  disp    = vec2(cos(h * 6.28318 + u.time * 0.4),
+                         sin(h * 6.28318 + u.time * 0.4)) * amp;
+    return clamp(uv + disp, 0.0, 1.0);
+}
+
+vec2 mirror_warp(vec2 uv) {
+    // Reflect UV across an axis that rotates with spectral centroid.
+    // Blend strength spikes on beats, creating stroboscopic mirror flashes.
+    float drive     = u.mirror_intensity * (0.2 + u.beat * 0.5 + u.onset * 0.3);
+    float axis_ang  = u.spectral_centroid * 3.14159 + u.time * u.mirror_intensity * 0.15;
+    vec2  c         = uv - 0.5;
+    vec2  ax        = vec2(cos(axis_ang), sin(axis_ang));
+    vec2  reflected = c - 2.0 * dot(c, ax) * ax;
+    return clamp(mix(uv, reflected + 0.5, drive), 0.0, 1.0);
+}
+
+vec2 tunnel_warp(vec2 uv) {
+    // Zoom and rotate toward the center; zoom driven by RMS+beat,
+    // spin angle driven by spectral centroid.
+    vec2  c    = uv - 0.5;
+    float zoom = 1.0 + u.tunnel_intensity * (0.4 + u.rms * 1.2 + u.beat * 0.4);
+    float spin = u.tunnel_intensity * u.spectral_centroid * 1.5;
+    float cs   = cos(spin), sn = sin(spin);
+    vec2  rot  = vec2(c.x * cs - c.y * sn, c.x * sn + c.y * cs);
+    return clamp(rot / zoom + 0.5, 0.0, 1.0);
+}
+
+// ── Fractal UV warps ──────────────────────────────────────────────────────────
+
+vec2 julia_warp_uv(vec2 uv) {
+    const int MAX_ITER = 64;
+    float range = mix(0.5, 8.0, u.julia_scale);
+    vec2 z = (uv - 0.5) * vec2(u.viewport_ar, 1.0) * range;
+
+    float orbit = u.rms * 0.04;
+    vec2  c     = vec2(u.julia_cx + cos(u.time * 0.6) * orbit,
+                       u.julia_cy + sin(u.time * 0.6) * orbit);
+
+    int iter = MAX_ITER;
+    for (int i = 0; i < MAX_ITER; i++) {
+        if (dot(z, z) > 4.0) { iter = i; break; }
+        z = vec2(z.x*z.x - z.y*z.y + c.x, 2.0*z.x*z.y + c.y);
+    }
+
+    if (iter == MAX_ITER) return uv;  // interior: no displacement
+
+    float log_zn  = log(dot(z, z)) * 0.5;
+    float nu       = log(log_zn / log(2.0)) / log(2.0);
+    float smooth_t = clamp((float(iter) + 1.0 - nu) / float(MAX_ITER), 0.0, 1.0);
+
+    float angle = atan(z.y, z.x);
+    return clamp(uv + vec2(cos(angle), sin(angle)) * smooth_t * u.julia_intensity * 0.18,
+                 0.0, 1.0);
+}
+
+vec2 burning_ship_warp_uv(vec2 uv) {
+    const int MAX_ITER = 64;
+    float range = mix(0.5, 8.0, u.burning_ship_scale);
+    vec2 c = (uv - 0.5) * vec2(u.viewport_ar, 1.0) * range - vec2(0.5, 0.0);
+    c /= 1.0 + u.rms * 0.1;
+
+    vec2 z    = vec2(0.0);
+    int  iter = MAX_ITER;
+    for (int i = 0; i < MAX_ITER; i++) {
+        if (dot(z, z) > 4.0) { iter = i; break; }
+        z = abs(z);
+        z = vec2(z.x*z.x - z.y*z.y + c.x, 2.0*z.x*z.y + c.y);
+    }
+
+    if (iter == MAX_ITER) return uv;
+
+    float t     = float(iter) / float(MAX_ITER);
+    float angle = atan(z.y, z.x);
+    return clamp(uv + vec2(cos(angle), sin(angle)) * t * u.burning_ship_intensity * 0.18,
+                 0.0, 1.0);
+}
+
+vec2 newton_warp_uv(vec2 uv) {
+    const int MAX_ITER = 48;
+    float range = mix(0.5, 8.0, u.newton_scale);
+    vec2 z = (uv - 0.5) * vec2(u.viewport_ar, 1.0) * range;
+
+    int   root  = -1;
+    float speed = 0.0;
+    for (int i = 0; i < MAX_ITER; i++) {
+        vec2 z2 = vec2(z.x*z.x - z.y*z.y,         2.0*z.x*z.y);
+        vec2 f  = vec2(z2.x*z.x - z2.y*z.y - 1.0, z2.x*z.y + z2.y*z.x);
+        vec2 df = 3.0 * z2;
+        float d = dot(df, df) + 1e-10;
+        z      -= vec2(dot(f, df), df.x*f.y - df.y*f.x) / d;
+
+        float d0 = dot(z - vec2( 1.0,  0.0    ), z - vec2( 1.0,  0.0    ));
+        float d1 = dot(z - vec2(-0.5,  0.86603), z - vec2(-0.5,  0.86603));
+        float d2 = dot(z - vec2(-0.5, -0.86603), z - vec2(-0.5, -0.86603));
+        if (d0 < 1e-4) { root = 0; speed = 1.0 - float(i) / float(MAX_ITER); break; }
+        if (d1 < 1e-4) { root = 1; speed = 1.0 - float(i) / float(MAX_ITER); break; }
+        if (d2 < 1e-4) { root = 2; speed = 1.0 - float(i) / float(MAX_ITER); break; }
+    }
+
+    if (root < 0) return uv;
+
+    // The three roots are 120° apart; each basin displaces the UV toward its
+    // root's angle, pulling the image into a three-fold symmetric pattern.
+    float ang = float(root) * 2.09440;
+    return clamp(uv + vec2(cos(ang), sin(ang)) * speed * u.newton_intensity * 0.14,
+                 0.0, 1.0);
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 void main() {
     vec2 uv = frag_uv;
 
-    // Cinematic zoom in screen space so the target coordinates from the
-    // cinematic target widget (also screen space) are in the same frame.
     uv = (uv - 0.5) / u.cinematic_zoom + 0.5;
     uv -= vec2(u.cinematic_pan_x, u.cinematic_pan_y);
 
-    // User pan and zoom.
     uv = (uv - 0.5) / u.zoom_scale + 0.5;
     uv -= vec2(u.pan_x, u.pan_y);
 
-    // Cover scaling: uniform scale to fill viewport, cropping the overflow.
     if (u.image_ar > u.viewport_ar) {
         float frac = u.viewport_ar / u.image_ar;
         uv.x = (1.0 - frac) * 0.5 + uv.x * frac;
@@ -450,100 +630,157 @@ void main() {
         uv.y = (1.0 - frac) * 0.5 + uv.y * frac;
     }
 
-    // Precompute feedback UV: frag_uv mapped into scene_texture_ coordinate space.
     vec2 fb_uv = vec2(u.fb_uv_offset_x + frag_uv.x * u.fb_uv_scale_x,
                       u.fb_uv_offset_y + frag_uv.y * u.fb_uv_scale_y);
 
-    // UV warps applied to both the source image UV and the feedback UV.
-    // warp_fb tracks the maximum feedback blend requested by any active warp.
-    vec2  uv_fb  = fb_uv;
+    vec2  uv_fb   = fb_uv;
     float warp_fb = 0.0;
 
-    if (u.barrel_intensity > 0.0) {
-        uv    = barrel_warp(uv);
-        uv_fb = barrel_warp(uv_fb);
-        warp_fb = max(warp_fb, u.barrel_feedback);
-    }
-    if (u.zoom_intensity > 0.0) {
-        uv    = zoom_pulse(uv);
-        uv_fb = zoom_pulse(uv_fb);
-        warp_fb = max(warp_fb, u.zoom_feedback);
-    }
-    if (u.wave_intensity > 0.0) {
-        uv    = wave_warp(uv);
-        uv_fb = wave_warp(uv_fb);
-        warp_fb = max(warp_fb, u.wave_feedback);
-    }
-    if (u.displacement_intensity > 0.0) {
-        uv    = displacement_warp(uv);
-        uv_fb = displacement_warp(uv_fb);
-        warp_fb = max(warp_fb, u.displacement_feedback);
-    }
-    if (u.perlin_intensity > 0.0) {
-        uv    = perlin_warp(uv);
-        uv_fb = perlin_warp(uv_fb);
-        warp_fb = max(warp_fb, u.perlin_feedback);
-    }
-    if (u.ripple_intensity > 0.0) {
-        uv    = ripple_warp(uv);
-        uv_fb = ripple_warp(uv_fb);
-        warp_fb = max(warp_fb, u.ripple_feedback);
-    }
-    if (u.polar_intensity > 0.0) {
-        uv    = polar_warp(uv);
-        uv_fb = polar_warp(uv_fb);
-        warp_fb = max(warp_fb, u.polar_feedback);
+    int fx_count = int(u.effect_order[0].x);
+
+    // Phase 1: UV warps in user-specified order.
+    for (int i = 0; i < FX_COUNT; i++) {
+        if (i >= fx_count) break;
+        int fx = fx_at(i);
+
+        if (fx == FX_JULIA && u.julia_intensity > 0.0) {
+            uv = julia_warp_uv(uv); uv_fb = julia_warp_uv(uv_fb);
+            warp_fb = max(warp_fb, u.julia_feedback);
+        }
+        else if (fx == FX_BURNING_SHIP && u.burning_ship_intensity > 0.0) {
+            uv = burning_ship_warp_uv(uv); uv_fb = burning_ship_warp_uv(uv_fb);
+            warp_fb = max(warp_fb, u.burning_ship_feedback);
+        }
+        else if (fx == FX_NEWTON && u.newton_intensity > 0.0) {
+            uv = newton_warp_uv(uv); uv_fb = newton_warp_uv(uv_fb);
+            warp_fb = max(warp_fb, u.newton_feedback);
+        }
+        else if (fx == FX_BARREL && u.barrel_intensity > 0.0) {
+            uv = barrel_warp(uv); uv_fb = barrel_warp(uv_fb);
+            warp_fb = max(warp_fb, u.barrel_feedback);
+        }
+        else if (fx == FX_ZOOM && u.zoom_intensity > 0.0) {
+            uv = zoom_pulse(uv); uv_fb = zoom_pulse(uv_fb);
+            warp_fb = max(warp_fb, u.zoom_feedback);
+        }
+        else if (fx == FX_WAVE && u.wave_intensity > 0.0) {
+            uv = wave_warp(uv); uv_fb = wave_warp(uv_fb);
+            warp_fb = max(warp_fb, u.wave_feedback);
+        }
+        else if (fx == FX_DISPLACEMENT && u.displacement_intensity > 0.0) {
+            uv = displacement_warp(uv); uv_fb = displacement_warp(uv_fb);
+            warp_fb = max(warp_fb, u.displacement_feedback);
+        }
+        else if (fx == FX_PERLIN && u.perlin_intensity > 0.0) {
+            uv = perlin_warp(uv); uv_fb = perlin_warp(uv_fb);
+            warp_fb = max(warp_fb, u.perlin_feedback);
+        }
+        else if (fx == FX_RIPPLE && u.ripple_intensity > 0.0) {
+            uv = ripple_warp(uv); uv_fb = ripple_warp(uv_fb);
+            warp_fb = max(warp_fb, u.ripple_feedback);
+        }
+        else if (fx == FX_POLAR && u.polar_intensity > 0.0) {
+            uv = polar_warp(uv); uv_fb = polar_warp(uv_fb);
+            warp_fb = max(warp_fb, u.polar_feedback);
+        }
+        else if (fx == FX_TWIST && u.twist_intensity > 0.0) {
+            uv = twist_warp(uv); uv_fb = twist_warp(uv_fb);
+            warp_fb = max(warp_fb, u.twist_feedback);
+        }
+        else if (fx == FX_SHATTER && u.shatter_intensity > 0.0) {
+            uv = shatter_warp(uv); uv_fb = shatter_warp(uv_fb);
+            warp_fb = max(warp_fb, u.shatter_feedback);
+        }
+        else if (fx == FX_MIRROR && u.mirror_intensity > 0.0) {
+            uv = mirror_warp(uv); uv_fb = mirror_warp(uv_fb);
+            warp_fb = max(warp_fb, u.mirror_feedback);
+        }
+        else if (fx == FX_TUNNEL && u.tunnel_intensity > 0.0) {
+            uv = tunnel_warp(uv); uv_fb = tunnel_warp(uv_fb);
+            warp_fb = max(warp_fb, u.tunnel_feedback);
+        }
+        else if (fx == FX_PIXELATE && u.pixelate_intensity > 0.0) {
+            uv = pixelate_uv(uv); uv_fb = pixelate_uv(uv_fb);
+            warp_fb = max(warp_fb, u.pixelate_feedback);
+        }
+        else if (fx == FX_KALEIDOSCOPE && u.kaleidoscope_intensity > 0.0) {
+            uv = kaleidoscope_uv(uv); uv_fb = kaleidoscope_uv(uv_fb);
+            warp_fb = max(warp_fb, u.kaleidoscope_feedback);
+        }
     }
 
     uv    = clamp(uv,    0.0, 1.0);
     uv_fb = clamp(uv_fb, 0.0, 1.0);
 
-    if (u.pixelate_intensity > 0.0) {
-        uv    = pixelate_uv(uv);
-        uv_fb = pixelate_uv(uv_fb);
-        warp_fb = max(warp_fb, u.pixelate_feedback);
-    }
-    if (u.kaleidoscope_intensity > 0.0) {
-        uv    = kaleidoscope_uv(uv);
-        uv_fb = kaleidoscope_uv(uv_fb);
-        warp_fb = max(warp_fb, u.kaleidoscope_feedback);
-    }
-
-    // Primary texture sample. Glitch/chromatic blend using their own feedback;
-    // plain sample blends based on the composite warp feedback.
+    // Phase 2: sampling + color effects in user-specified order.
     vec4 color;
-    if (u.glitch_intensity > 0.0)
-        color = apply_glitch(uv, uv_fb);
-    else if (u.chromatic_intensity > 0.0)
-        color = apply_chromatic(uv, uv_fb);
-    else
-        color = mix(texture(u_image, uv), texture(u_feedback, uv_fb), warp_fb);
+    bool sampled = false;
 
-    // Color effects. For each effect, if its feedback > 0, blend the accumulated
-    // color toward the previous frame before applying the effect.
+#define ENSURE_SAMPLED() \
+    if (!sampled) { color = mix(texture(u_image, uv), texture(u_feedback, uv_fb), warp_fb); sampled = true; }
+
 #define FB_BLEND(fb_param) \
     if ((fb_param) > 0.0) color.rgb = mix(color.rgb, texture(u_feedback, uv_fb).rgb, (fb_param));
 
-    if (u.hue_shift_intensity    > 0.0) { FB_BLEND(u.hue_shift_feedback)    color.rgb = hue_shift(color.rgb); }
-    if (u.saturation_intensity   > 0.0) { FB_BLEND(u.saturation_feedback)   color.rgb = apply_saturation(color.rgb); }
-    if (u.brightness_intensity   > 0.0) { FB_BLEND(u.brightness_feedback)   color.rgb = apply_brightness(color.rgb); }
-    if (u.posterize_intensity    > 0.0) { FB_BLEND(u.posterize_feedback)     color.rgb = apply_posterize(color.rgb); }
-    if (u.solarize_intensity     > 0.0) { FB_BLEND(u.solarize_feedback)      color.rgb = apply_solarize(color.rgb); }
-    if (u.duotone_intensity      > 0.0) { FB_BLEND(u.duotone_feedback)       color.rgb = apply_duotone(color.rgb); }
-    if (u.channel_swap_intensity > 0.0) { FB_BLEND(u.channel_swap_feedback)  color.rgb = apply_channel_swap(color.rgb); }
-    if (u.glow_intensity         > 0.0) { FB_BLEND(u.glow_feedback)          color.rgb = apply_glow(color.rgb, uv, uv_fb); }
-    if (u.edge_glow_intensity    > 0.0) { FB_BLEND(u.edge_glow_feedback)     color.rgb = apply_edge_glow(color.rgb, uv, uv_fb); }
-    if (u.emboss_intensity       > 0.0) { FB_BLEND(u.emboss_feedback)        color.rgb = apply_emboss(color.rgb, uv, uv_fb); }
-    if (u.morph_intensity        > 0.0) { FB_BLEND(u.morph_feedback)         color.rgb = apply_morph(color.rgb, uv, uv_fb); }
-    if (u.scanline_intensity     > 0.0) { FB_BLEND(u.scanline_feedback)      color.rgb = apply_scanlines(color.rgb, uv); }
-    if (u.vignette_intensity     > 0.0) { FB_BLEND(u.vignette_feedback)      color.rgb = apply_vignette(color.rgb, uv); }
-    if (u.film_grain_intensity   > 0.0) { FB_BLEND(u.film_grain_feedback)    color.rgb = apply_film_grain(color.rgb, uv); }
+    for (int i = 0; i < FX_COUNT; i++) {
+        if (i >= fx_count) break;
+        int fx = fx_at(i);
+
+        if (fx == FX_GLITCH && u.glitch_intensity > 0.0 && !sampled) {
+            color = apply_glitch(uv, uv_fb); sampled = true;
+        }
+        else if (fx == FX_CHROMATIC && u.chromatic_intensity > 0.0 && !sampled) {
+            color = apply_chromatic(uv, uv_fb); sampled = true;
+        }
+        else if (fx == FX_HUE_SHIFT && u.hue_shift_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.hue_shift_feedback) color.rgb = hue_shift(color.rgb);
+        }
+        else if (fx == FX_SATURATION && u.saturation_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.saturation_feedback) color.rgb = apply_saturation(color.rgb);
+        }
+        else if (fx == FX_BRIGHTNESS && u.brightness_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.brightness_feedback) color.rgb = apply_brightness(color.rgb);
+        }
+        else if (fx == FX_POSTERIZE && u.posterize_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.posterize_feedback) color.rgb = apply_posterize(color.rgb);
+        }
+        else if (fx == FX_SOLARIZE && u.solarize_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.solarize_feedback) color.rgb = apply_solarize(color.rgb);
+        }
+        else if (fx == FX_DUOTONE && u.duotone_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.duotone_feedback) color.rgb = apply_duotone(color.rgb);
+        }
+        else if (fx == FX_CHANNEL_SWAP && u.channel_swap_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.channel_swap_feedback) color.rgb = apply_channel_swap(color.rgb);
+        }
+        else if (fx == FX_GLOW && u.glow_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.glow_feedback) color.rgb = apply_glow(color.rgb, uv, uv_fb);
+        }
+        else if (fx == FX_EDGE_GLOW && u.edge_glow_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.edge_glow_feedback) color.rgb = apply_edge_glow(color.rgb, uv, uv_fb);
+        }
+        else if (fx == FX_EMBOSS && u.emboss_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.emboss_feedback) color.rgb = apply_emboss(color.rgb, uv, uv_fb);
+        }
+        else if (fx == FX_MORPH && u.morph_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.morph_feedback) color.rgb = apply_morph(color.rgb, uv, uv_fb);
+        }
+        else if (fx == FX_SCANLINES && u.scanline_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.scanline_feedback) color.rgb = apply_scanlines(color.rgb, uv);
+        }
+        else if (fx == FX_VIGNETTE && u.vignette_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.vignette_feedback) color.rgb = apply_vignette(color.rgb, uv);
+        }
+        else if (fx == FX_FILM_GRAIN && u.film_grain_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.film_grain_feedback) color.rgb = apply_film_grain(color.rgb, uv);
+        }
+    }
+
+    ENSURE_SAMPLED()
 
 #undef FB_BLEND
+#undef ENSURE_SAMPLED
 
-    // Motion trails: blend current output with decayed previous frame.
-    // fb_uv maps frag_uv (viewport-local 0-1) back into the full scene_texture_
-    // coordinate space where the previous frame's content was stored.
     if (u.feedback_intensity > 0.0) {
         vec3  prev  = texture(u_feedback, fb_uv).rgb;
         float decay = 1.0 - u.feedback_intensity * (0.05 + u.rms * 0.4);

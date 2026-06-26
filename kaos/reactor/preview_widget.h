@@ -6,6 +6,7 @@
 #include <QImage>
 #include <QPoint>
 #include <QRhiWidget>
+#include <vector>
 
 class QRhiBuffer;
 class QRhiGraphicsPipeline;
@@ -27,6 +28,7 @@ public:
     void set_exporting(bool exporting);
     void set_export_resolution(QSize res);
     void set_cinematic(float zoom, float pan_x, float pan_y);
+    void set_effect_order(const std::vector<int>& order);
     void begin_grab();
     void end_grab();
     bool has_image() const { return !source_image_.isNull(); }
@@ -34,6 +36,7 @@ public:
 signals:
     void image_dropped(const QString& path);
     void audio_dropped(const QString& path);
+    void video_dropped(const QString& path);
 
 protected:
     void initialize(QRhiCommandBuffer* cb) override;

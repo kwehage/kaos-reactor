@@ -6,8 +6,13 @@ qt6         = import('qt6')
 fs          = import('fs')
 qt6_dep     = dependency('qt6', modules : ['Core', 'Widgets', 'Gui', 'Concurrent', 'Multimedia'],
                          version : '>=6.6')
-sndfile_dep = dependency('sndfile')
-fftw3f_dep  = dependency('fftw3f')
+sndfile_dep    = dependency('sndfile')
+fftw3f_dep     = dependency('fftw3f')
+avcodec_dep    = dependency('libavcodec')
+avformat_dep   = dependency('libavformat')
+avutil_dep     = dependency('libavutil')
+swscale_dep    = dependency('libswscale')
+swresample_dep = dependency('libswresample')
 
 inc = include_directories('.')
 
@@ -87,15 +92,21 @@ sources = files(
   'kaos/reactor/app.cc',
   'kaos/reactor/audio_file.cc',
   'kaos/reactor/audio_analyzer.cc',
+  'kaos/reactor/automation_lane.cc',
+  'kaos/reactor/automation_lane_widget.cc',
   'kaos/reactor/preview_widget.cc',
+  'kaos/reactor/reorderable_effect_list.cc',
+  'kaos/reactor/video_encoder.cc',
   'kaos/reactor/waveform_widget.cc',
   'kaos/reactor/cinematic_target_widget.cc',
 )
 
 moc_files = qt6.preprocess(
   moc_headers     : ['kaos/reactor/app.h', 'kaos/reactor/preview_widget.h',
+                     'kaos/reactor/reorderable_effect_list.h',
                      'kaos/reactor/waveform_widget.h',
-                     'kaos/reactor/cinematic_target_widget.h'],
+                     'kaos/reactor/cinematic_target_widget.h',
+                     'kaos/reactor/automation_lane_widget.h'],
   include_directories : inc,
   dependencies    : qt6_dep,
 )
@@ -104,7 +115,8 @@ executable('kaos-reactor',
   sources,
   moc_files,
   shader_res,
-  dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep],
+  dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep,
+                     avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep],
   include_directories : [inc, rhi_inc],
   install         : true,
 )

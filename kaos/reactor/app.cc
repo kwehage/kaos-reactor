@@ -5,9 +5,11 @@
 #include "kaos/reactor/audio_file.h"
 #include "kaos/reactor/audio_frame_data.h"
 #include "kaos/reactor/preview_widget.h"
+#include "kaos/reactor/video_encoder.h"
 #include "kaos/reactor/waveform_widget.h"
 
 #include <QAction>
+#include <QKeyEvent>
 #include <QAudioOutput>
 #include <QApplication>
 #include <QButtonGroup>
@@ -15,12 +17,10 @@
 #include <QDir>
 #include <QFrame>
 #include <QMessageBox>
-#include <QProcess>
 #include <QProgressDialog>
 #include <QRadioButton>
 #include <QStandardItem>
 #include <QStandardItemModel>
-#include <QStandardPaths>
 #include <QMediaPlayer>
 #include <QCheckBox>
 #include <QFileDialog>
@@ -37,12 +37,22 @@
 #include <QSplitter>
 #include <QStatusBar>
 #include <QVBoxLayout>
+#include <QVideoFrame>
+#include <QVideoSink>
 #include <QtConcurrent/QtConcurrent>
 
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+
 #include <algorithm>
+#include <array>
 #include <numeric>
 
 namespace kaos::reactor {
+
+App::~App() = default;
 
 App::App(QWidget* parent) : QMainWindow(parent) {
     setWindowTitle("kaos::reactor");
@@ -61,8 +71,22 @@ App::App(QWidget* parent) : QMainWindow(parent) {
                     state == QMediaPlayer::PlayingState ? "⏸" : "▶");
             });
 
+    video_player_ = new QMediaPlayer(this);
+    video_sink_ = new QVideoSink(this);
+    video_player_->setVideoSink(video_sink_);
+    connect(video_sink_, &QVideoSink::videoFrameChanged, this, &App::on_video_frame);
+    connect(video_player_, &QMediaPlayer::durationChanged, this, [this](qint64 d) {
+        video_duration_ms_ = d;
+    });
+
     build_menu();
     build_layout();
+
+    {
+        std::vector<int> order(std::begin(kDefaultWarpOrder), std::end(kDefaultWarpOrder));
+        order.insert(order.end(), std::begin(kDefaultColorOrder), std::end(kDefaultColorOrder));
+        preview_widget_->set_effect_order(order);
+    }
 
     time_label_ = new QLabel("0:00 / 0:00");
     time_label_->setStyleSheet("color: #666; font-size: 11px; padding-right: 4px;");
@@ -78,11 +102,28 @@ App::App(QWidget* parent) : QMainWindow(parent) {
 void App::build_menu() {
     auto* file_menu = menuBar()->addMenu("&File");
 
+    auto* open_project_action = file_menu->addAction("Open Project...");
+    open_project_action->setShortcut(QKeySequence::Open);
+    connect(open_project_action, &QAction::triggered, this, &App::open_project);
+
+    auto* save_action = file_menu->addAction("Save Project");
+    save_action->setShortcut(QKeySequence::Save);
+    connect(save_action, &QAction::triggered, this, &App::save_project);
+
+    auto* save_as_action = file_menu->addAction("Save Project As...");
+    save_as_action->setShortcut(QKeySequence::SaveAs);
+    connect(save_as_action, &QAction::triggered, this, &App::save_project_as);
+
+    file_menu->addSeparator();
+
     auto* open_audio_action = file_menu->addAction("Open Audio...");
     connect(open_audio_action, &QAction::triggered, this, &App::open_audio);
 
     auto* open_image_action = file_menu->addAction("Open Image...");
     connect(open_image_action, &QAction::triggered, this, &App::open_image);
+
+    auto* open_video_action = file_menu->addAction("Open Video...");
+    connect(open_video_action, &QAction::triggered, this, &App::open_video);
 
     file_menu->addSeparator();
 
@@ -101,6 +142,18 @@ void App::build_layout() {
     root_layout->setContentsMargins(0, 0, 0, 0);
     root_layout->setSpacing(0);
 
+    auto* root_splitter = new QSplitter(Qt::Vertical, central_widget);
+    root_splitter->setHandleWidth(2);
+    root_splitter->setChildrenCollapsible(false);
+    root_layout->addWidget(root_splitter);
+
+    // Created early so the effects loop can add lane widgets before the
+    // timeline section is assembled.
+    lanes_container_ = new QWidget();
+    auto* lanes_vbox = new QVBoxLayout(lanes_container_);
+    lanes_vbox->setContentsMargins(0, 0, 0, 0);
+    lanes_vbox->setSpacing(0);
+
     // ── Main area: Vulkan preview + parameter panel ───────────────────────
     auto* main_splitter = new QSplitter(Qt::Horizontal, central_widget);
     main_splitter->setHandleWidth(1);
@@ -110,6 +163,7 @@ void App::build_layout() {
     preview_widget_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     connect(preview_widget_, &PreviewWidget::image_dropped, this, &App::load_image);
     connect(preview_widget_, &PreviewWidget::audio_dropped, this, &App::load_audio);
+    connect(preview_widget_, &PreviewWidget::video_dropped, this, &App::load_video);
 
     // Parameter panel
     auto* parameter_widget = new QWidget();
@@ -127,37 +181,44 @@ void App::build_layout() {
 
         struct EffectSpec {
             const char*           name;
+            int                   effect_index;
             float EffectParams::* field;
-            float EffectParams::* feedback_field;  // null = no feedback slider
+            float EffectParams::* feedback_field;
         };
         const EffectSpec specs[] = {
-            {"Wave Warp",         &EffectParams::wave_intensity,         &EffectParams::wave_feedback},
-            {"Displacement Warp", &EffectParams::displacement_intensity, &EffectParams::displacement_feedback},
-            {"Perlin Warp",       &EffectParams::perlin_intensity,       &EffectParams::perlin_feedback},
-            {"Barrel Lens",       &EffectParams::barrel_intensity,       &EffectParams::barrel_feedback},
-            {"Ripple",            &EffectParams::ripple_intensity,       &EffectParams::ripple_feedback},
-            {"Polar Warp",        &EffectParams::polar_intensity,        &EffectParams::polar_feedback},
-            {"Kaleidoscope",      &EffectParams::kaleidoscope_intensity, &EffectParams::kaleidoscope_feedback},
-            {"Pixelate",          &EffectParams::pixelate_intensity,     &EffectParams::pixelate_feedback},
-            {"Zoom Pulse",        &EffectParams::zoom_intensity,         &EffectParams::zoom_feedback},
-            {"Hue Shift",         &EffectParams::hue_shift_intensity,    &EffectParams::hue_shift_feedback},
-            {"Saturation",        &EffectParams::saturation_intensity,   &EffectParams::saturation_feedback},
-            {"Brightness",        &EffectParams::brightness_intensity,   &EffectParams::brightness_feedback},
-            {"Posterize",         &EffectParams::posterize_intensity,    &EffectParams::posterize_feedback},
-            {"Solarize",          &EffectParams::solarize_intensity,     &EffectParams::solarize_feedback},
-            {"Duotone",           &EffectParams::duotone_intensity,      &EffectParams::duotone_feedback},
-            {"Channel Swap",      &EffectParams::channel_swap_intensity, &EffectParams::channel_swap_feedback},
-            {"Glow",              &EffectParams::glow_intensity,         &EffectParams::glow_feedback},
-            {"Edge Glow",         &EffectParams::edge_glow_intensity,    &EffectParams::edge_glow_feedback},
-            {"Emboss",            &EffectParams::emboss_intensity,       &EffectParams::emboss_feedback},
-            {"Erode / Dilate",    &EffectParams::morph_intensity,        &EffectParams::morph_feedback},
-            {"Scanlines",         &EffectParams::scanline_intensity,     &EffectParams::scanline_feedback},
-            {"Vignette",          &EffectParams::vignette_intensity,     &EffectParams::vignette_feedback},
-            {"Chroma Split",      &EffectParams::chromatic_intensity,    &EffectParams::chromatic_feedback},
-            {"Film Grain",        &EffectParams::film_grain_intensity,   &EffectParams::film_grain_feedback},
-            {"Glitch",            &EffectParams::glitch_intensity,       &EffectParams::glitch_feedback},
-            {"Trails",            &EffectParams::feedback_intensity,     nullptr},
+            {"Wave Warp",         FX_WAVE,         &EffectParams::wave_intensity,         &EffectParams::wave_feedback},
+            {"Displacement Warp", FX_DISPLACEMENT, &EffectParams::displacement_intensity, &EffectParams::displacement_feedback},
+            {"Perlin Warp",       FX_PERLIN,       &EffectParams::perlin_intensity,       &EffectParams::perlin_feedback},
+            {"Barrel Lens",       FX_BARREL,       &EffectParams::barrel_intensity,       &EffectParams::barrel_feedback},
+            {"Ripple",            FX_RIPPLE,       &EffectParams::ripple_intensity,       &EffectParams::ripple_feedback},
+            {"Polar Warp",        FX_POLAR,        &EffectParams::polar_intensity,        &EffectParams::polar_feedback},
+            {"Kaleidoscope",      FX_KALEIDOSCOPE, &EffectParams::kaleidoscope_intensity, &EffectParams::kaleidoscope_feedback},
+            {"Pixelate",          FX_PIXELATE,     &EffectParams::pixelate_intensity,     &EffectParams::pixelate_feedback},
+            {"Zoom Pulse",        FX_ZOOM,         &EffectParams::zoom_intensity,         &EffectParams::zoom_feedback},
+            {"Hue Shift",         FX_HUE_SHIFT,    &EffectParams::hue_shift_intensity,    &EffectParams::hue_shift_feedback},
+            {"Saturation",        FX_SATURATION,   &EffectParams::saturation_intensity,   &EffectParams::saturation_feedback},
+            {"Brightness",        FX_BRIGHTNESS,   &EffectParams::brightness_intensity,   &EffectParams::brightness_feedback},
+            {"Posterize",         FX_POSTERIZE,     &EffectParams::posterize_intensity,    &EffectParams::posterize_feedback},
+            {"Solarize",          FX_SOLARIZE,     &EffectParams::solarize_intensity,     &EffectParams::solarize_feedback},
+            {"Duotone",           FX_DUOTONE,      &EffectParams::duotone_intensity,      &EffectParams::duotone_feedback},
+            {"Channel Swap",      FX_CHANNEL_SWAP, &EffectParams::channel_swap_intensity, &EffectParams::channel_swap_feedback},
+            {"Glow",              FX_GLOW,         &EffectParams::glow_intensity,         &EffectParams::glow_feedback},
+            {"Edge Glow",         FX_EDGE_GLOW,    &EffectParams::edge_glow_intensity,    &EffectParams::edge_glow_feedback},
+            {"Emboss",            FX_EMBOSS,       &EffectParams::emboss_intensity,       &EffectParams::emboss_feedback},
+            {"Erode / Dilate",    FX_MORPH,        &EffectParams::morph_intensity,        &EffectParams::morph_feedback},
+            {"Scanlines",         FX_SCANLINES,    &EffectParams::scanline_intensity,     &EffectParams::scanline_feedback},
+            {"Vignette",          FX_VIGNETTE,     &EffectParams::vignette_intensity,     &EffectParams::vignette_feedback},
+            {"Chroma Split",      FX_CHROMATIC,    &EffectParams::chromatic_intensity,    &EffectParams::chromatic_feedback},
+            {"Film Grain",        FX_FILM_GRAIN,   &EffectParams::film_grain_intensity,   &EffectParams::film_grain_feedback},
+            {"Glitch",            FX_GLITCH,       &EffectParams::glitch_intensity,       &EffectParams::glitch_feedback},
+            {"Trails",            FX_TRAILS,       &EffectParams::feedback_intensity,     nullptr},
+            {"Twist",             FX_TWIST,        &EffectParams::twist_intensity,        &EffectParams::twist_feedback},
+            {"Shatter",           FX_SHATTER,      &EffectParams::shatter_intensity,      &EffectParams::shatter_feedback},
+            {"Mirror",            FX_MIRROR,       &EffectParams::mirror_intensity,       &EffectParams::mirror_feedback},
+            {"Tunnel",            FX_TUNNEL,       &EffectParams::tunnel_intensity,       &EffectParams::tunnel_feedback},
         };
+
+        std::array<QWidget*, FX_COUNT> effect_panels{};
 
         const char* slider_style =
             "QSlider::groove:horizontal {"
@@ -178,6 +239,7 @@ void App::build_layout() {
             slider->setRange(10, 400);
             slider->setValue(100);
             slider->setStyleSheet(slider_style);
+            warp_scale_slider_ = slider;
             row->addWidget(label);
             row->addWidget(slider);
             parameter_layout->addLayout(row);
@@ -186,6 +248,17 @@ void App::build_layout() {
                 update_time_label(static_cast<int>(media_player_->position()));
             });
         }
+
+        auto make_lane = [&](const QString& lbl, float EffectParams::* fld, QCheckBox* eff_cb) {
+            auto* lane = new AutomationLaneWidget(lbl, lanes_container_);
+            lane->setVisible(false);
+            static_cast<QVBoxLayout*>(lanes_container_->layout())->addWidget(lane);
+            automation_entries_.push_back({lane, fld, eff_cb});
+            connect(lane, &AutomationLaneWidget::lane_changed, this, [this]() {
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            return lane;
+        };
 
         for (const auto& spec : specs) {
             // A plain QCheckBox header + collapsible QWidget avoids the empty
@@ -202,34 +275,57 @@ void App::build_layout() {
             rows_layout->setContentsMargins(8, 2, 4, 4);
             rows_layout->setSpacing(4);
 
-            auto add_row = [&](const char* label_text, int default_value) -> QSlider* {
+            struct RowResult { QSlider* slider; QCheckBox* auto_cb; };
+            auto add_row = [&](const char* label_text, int default_value) -> RowResult {
                 auto* row_layout = new QHBoxLayout();
                 auto* label = new QLabel(label_text);
-                label->setFixedWidth(70);
+                label->setFixedWidth(60);
                 label->setStyleSheet("color: #aaa; font-size: 11px;");
                 auto* slider = new QSlider(Qt::Horizontal);
                 slider->setRange(0, 100);
                 slider->setValue(default_value);
                 slider->setStyleSheet(slider_style);
+                auto* auto_cb = new QCheckBox("Auto");
+                auto_cb->setStyleSheet(
+                    "QCheckBox { color: #555; font-size: 9px; }"
+                    "QCheckBox::indicator { width: 10px; height: 10px; }");
+                auto_cb->setFixedWidth(46);
                 row_layout->addWidget(label);
                 row_layout->addWidget(slider);
+                row_layout->addWidget(auto_cb);
                 rows_layout->addLayout(row_layout);
-                return slider;
+                return {slider, auto_cb};
             };
 
-            auto* intensity_slider = add_row("Intensity", 50);
-            QSlider* feedback_slider = nullptr;
-            if (spec.feedback_field)
-                feedback_slider = add_row("Feedback", 0);
+            auto [intensity_slider, intensity_auto_cb] = add_row("Intensity", 50);
+            QSlider*   feedback_slider  = nullptr;
+            QCheckBox* feedback_auto_cb = nullptr;
+            if (spec.feedback_field) {
+                auto [fs, fac] = add_row("Feedback", 0);
+                feedback_slider  = fs;
+                feedback_auto_cb = fac;
+            }
+
+            auto* intensity_lane = make_lane(QString(spec.name), spec.field, checkbox);
+            AutomationLaneWidget* feedback_lane = nullptr;
+            if (spec.feedback_field && feedback_slider)
+                feedback_lane = make_lane(
+                    QString("%1 Feedback").arg(spec.name), spec.feedback_field, checkbox);
 
             connect(checkbox, &QCheckBox::toggled, rows_widget, &QWidget::setVisible);
 
             auto field = spec.field;
             if (field) {
                 connect(checkbox, &QCheckBox::toggled, this,
-                        [this, intensity_slider, field](bool checked) {
-                            effect_params_.*field = checked
-                                ? intensity_slider->value() / 100.f : 0.f;
+                        [this, intensity_slider, intensity_auto_cb, intensity_lane,
+                         feedback_lane, feedback_auto_cb, field](bool checked) {
+                            intensity_lane->setVisible(checked && intensity_auto_cb->isChecked());
+                            if (feedback_lane && feedback_auto_cb)
+                                feedback_lane->setVisible(checked && feedback_auto_cb->isChecked());
+                            if (!checked)
+                                effect_params_.*field = 0.f;
+                            else if (!intensity_auto_cb->isChecked())
+                                effect_params_.*field = intensity_slider->value() / 100.f;
                             update_time_label(static_cast<int>(media_player_->position()));
                         });
                 connect(intensity_slider, &QSlider::valueChanged, this,
@@ -243,19 +339,257 @@ void App::build_layout() {
             auto fb_field = spec.feedback_field;
             if (fb_field && feedback_slider) {
                 connect(feedback_slider, &QSlider::valueChanged, this,
-                        [this, feedback_slider, fb_field](int) {
-                            effect_params_.*fb_field = feedback_slider->value() / 100.f;
+                        [this, feedback_slider, feedback_auto_cb, fb_field](int) {
+                            if (!feedback_auto_cb || !feedback_auto_cb->isChecked()) {
+                                effect_params_.*fb_field = feedback_slider->value() / 100.f;
+                                update_time_label(static_cast<int>(media_player_->position()));
+                            }
+                        });
+            }
+
+            // Automation checkbox connections
+            connect(intensity_auto_cb, &QCheckBox::toggled, this,
+                    [this, intensity_lane, intensity_slider, checkbox, field](bool checked) {
+                        intensity_lane->setVisible(checked && checkbox->isChecked());
+                        intensity_slider->setEnabled(!checked);
+                        if (!checked)
+                            effect_params_.*field = intensity_slider->value() / 100.f;
+                        update_time_label(static_cast<int>(media_player_->position()));
+                    });
+            if (feedback_auto_cb && feedback_lane) {
+                connect(feedback_auto_cb, &QCheckBox::toggled, this,
+                        [this, feedback_lane, feedback_slider, checkbox, fb_field](bool checked) {
+                            feedback_lane->setVisible(checked && checkbox->isChecked());
+                            feedback_slider->setEnabled(!checked);
+                            if (!checked)
+                                effect_params_.*fb_field = feedback_slider->value() / 100.f;
                             update_time_label(static_cast<int>(media_player_->position()));
                         });
             }
 
-            parameter_layout->addWidget(checkbox);
-            parameter_layout->addWidget(rows_widget);
+            effect_widgets_[spec.effect_index] = {
+                checkbox,
+                intensity_slider, intensity_auto_cb, intensity_lane,
+                feedback_slider, feedback_auto_cb, feedback_lane,
+                nullptr, nullptr, nullptr
+            };
+
+            auto* panel = new QWidget();
+            auto* panel_layout = new QVBoxLayout(panel);
+            panel_layout->setContentsMargins(0, 0, 0, 0);
+            panel_layout->setSpacing(0);
+            panel_layout->addWidget(checkbox);
+            panel_layout->addWidget(rows_widget);
+            effect_panels[spec.effect_index] = panel;
         }
+
+        struct FractalRow { QSlider* slider; QCheckBox* auto_cb; AutomationLaneWidget* lane; };
+        auto make_fractal_section = [&](int effect_index, const char* name,
+            float EffectParams::* int_fld,
+            float EffectParams::* fb_fld,
+            float EffectParams::* sc_fld,
+            auto extra_rows_fn)
+            -> QWidget* {
+
+            auto* cb = new QCheckBox(name);
+            cb->setChecked(false);
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+
+            auto* rows_w  = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l  = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+
+            auto add_row3 = [&](const char* lbl, int def) -> FractalRow {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel(lbl);
+                label->setFixedWidth(60);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* slider = new QSlider(Qt::Horizontal);
+                slider->setRange(0, 100);
+                slider->setValue(def);
+                slider->setStyleSheet(slider_style);
+                auto* auto_cb = new QCheckBox("Auto");
+                auto_cb->setStyleSheet(
+                    "QCheckBox { color: #555; font-size: 9px; }"
+                    "QCheckBox::indicator { width: 10px; height: 10px; }");
+                auto_cb->setFixedWidth(46);
+                row->addWidget(label);
+                row->addWidget(slider);
+                row->addWidget(auto_cb);
+                rows_l->addLayout(row);
+                return {slider, auto_cb, nullptr};  // lane set below
+            };
+
+            auto [int_sl,  int_au,  int_lane_placeholder]  = add_row3("Intensity", 50);
+            auto [fb_sl,   fb_au,   fb_lane_placeholder]   = add_row3("Feedback",  0);
+            auto [sc_sl,   sc_au,   sc_lane_placeholder]   = add_row3("Scale",     50);
+
+            extra_rows_fn(rows_l, cb);
+
+            auto* int_lane = make_lane(QString(name),                   int_fld, cb);
+            auto* fb_lane  = make_lane(QString("%1 Feedback").arg(name), fb_fld, cb);
+            auto* sc_lane  = make_lane(QString("%1 Scale").arg(name),    sc_fld, cb);
+
+            effect_widgets_[effect_index] = {
+                cb,
+                int_sl, int_au, int_lane,
+                fb_sl, fb_au, fb_lane,
+                sc_sl, sc_au, sc_lane
+            };
+
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+            connect(cb, &QCheckBox::toggled, this,
+                [this, int_sl, int_au, int_lane, fb_sl, fb_au, fb_lane,
+                 sc_sl, sc_au, sc_lane, int_fld, fb_fld, sc_fld](bool checked) {
+                    int_lane->setVisible(checked && int_au->isChecked());
+                    fb_lane->setVisible(checked && fb_au->isChecked());
+                    sc_lane->setVisible(checked && sc_au->isChecked());
+                    if (!checked) {
+                        effect_params_.*int_fld = 0.f;
+                        effect_params_.*fb_fld  = 0.f;
+                    } else {
+                        if (!int_au->isChecked()) effect_params_.*int_fld = int_sl->value() / 100.f;
+                        if (!fb_au->isChecked())  effect_params_.*fb_fld  = fb_sl->value()  / 100.f;
+                        if (!sc_au->isChecked())  effect_params_.*sc_fld  = sc_sl->value()  / 100.f;
+                    }
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+            connect(int_sl, &QSlider::valueChanged, this,
+                [this, cb, int_sl, int_au, int_fld](int) {
+                    if (cb->isChecked() && !int_au->isChecked()) {
+                        effect_params_.*int_fld = int_sl->value() / 100.f;
+                        update_time_label(static_cast<int>(media_player_->position()));
+                    }
+                });
+            connect(fb_sl, &QSlider::valueChanged, this,
+                [this, fb_sl, fb_au, fb_fld](int) {
+                    if (!fb_au->isChecked()) {
+                        effect_params_.*fb_fld = fb_sl->value() / 100.f;
+                        update_time_label(static_cast<int>(media_player_->position()));
+                    }
+                });
+            connect(sc_sl, &QSlider::valueChanged, this,
+                [this, cb, sc_sl, sc_au, sc_fld](int) {
+                    if (cb->isChecked() && !sc_au->isChecked()) {
+                        effect_params_.*sc_fld = sc_sl->value() / 100.f;
+                        update_time_label(static_cast<int>(media_player_->position()));
+                    }
+                });
+            connect(int_au, &QCheckBox::toggled, this,
+                [this, int_lane, int_sl, cb, int_fld](bool checked) {
+                    int_lane->setVisible(checked && cb->isChecked());
+                    int_sl->setEnabled(!checked);
+                    if (!checked) effect_params_.*int_fld = int_sl->value() / 100.f;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+            connect(fb_au, &QCheckBox::toggled, this,
+                [this, fb_lane, fb_sl, cb, fb_fld](bool checked) {
+                    fb_lane->setVisible(checked && cb->isChecked());
+                    fb_sl->setEnabled(!checked);
+                    if (!checked) effect_params_.*fb_fld = fb_sl->value() / 100.f;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+            connect(sc_au, &QCheckBox::toggled, this,
+                [this, sc_lane, sc_sl, cb, sc_fld](bool checked) {
+                    sc_lane->setVisible(checked && cb->isChecked());
+                    sc_sl->setEnabled(!checked);
+                    if (!checked) effect_params_.*sc_fld = sc_sl->value() / 100.f;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            return panel;
+        };
+
+        effect_panels[FX_JULIA] = make_fractal_section(FX_JULIA, "Julia Set",
+            &EffectParams::julia_intensity,
+            &EffectParams::julia_feedback,
+            &EffectParams::julia_scale,
+            [&](QVBoxLayout* rows_l, QCheckBox* /*cb*/) {
+                auto add_cx_row = [&](const char* lbl, int imin, int imax, int idef,
+                                      float EffectParams::* fld) -> QSlider* {
+                    auto* row = new QHBoxLayout();
+                    auto* label = new QLabel(lbl);
+                    label->setFixedWidth(60);
+                    label->setStyleSheet("color: #aaa; font-size: 11px;");
+                    auto* slider = new QSlider(Qt::Horizontal);
+                    slider->setRange(imin, imax);
+                    slider->setValue(idef);
+                    slider->setStyleSheet(slider_style);
+                    row->addWidget(label);
+                    row->addWidget(slider);
+                    rows_l->addLayout(row);
+                    connect(slider, &QSlider::valueChanged, this,
+                            [this, slider, fld](int) {
+                                effect_params_.*fld = slider->value() / 100.f;
+                                update_time_label(static_cast<int>(media_player_->position()));
+                            });
+                    effect_params_.*fld = idef / 100.f;
+                    return slider;
+                };
+                julia_cx_slider_ = add_cx_row("C Real", -150, 150, -70, &EffectParams::julia_cx);
+                julia_cy_slider_ = add_cx_row("C Imag", -150, 150,  27, &EffectParams::julia_cy);
+            });
+
+        effect_panels[FX_BURNING_SHIP] = make_fractal_section(FX_BURNING_SHIP, "Burning Ship",
+            &EffectParams::burning_ship_intensity,
+            &EffectParams::burning_ship_feedback,
+            &EffectParams::burning_ship_scale,
+            [](QVBoxLayout*, QCheckBox*) {});
+
+        effect_panels[FX_NEWTON] = make_fractal_section(FX_NEWTON, "Newton Fractal",
+            &EffectParams::newton_intensity,
+            &EffectParams::newton_feedback,
+            &EffectParams::newton_scale,
+            [](QVBoxLayout*, QCheckBox*) {});
+
+        auto* warp_heading = new QLabel("Warps");
+        warp_heading->setStyleSheet(
+            "color: #666; font-size: 10px; font-weight: bold; text-transform: uppercase; padding-top: 4px;");
+        parameter_layout->addWidget(warp_heading);
+
+        warp_list_ = new ReorderableEffectList();
+        for (int fx : kDefaultWarpOrder) {
+            if (effect_panels[fx])
+                warp_list_->add_panel(effect_panels[fx], fx);
+        }
+        parameter_layout->addWidget(warp_list_);
+
+        auto* color_heading = new QLabel("Color");
+        color_heading->setStyleSheet(
+            "color: #666; font-size: 10px; font-weight: bold; text-transform: uppercase; padding-top: 4px;");
+        parameter_layout->addWidget(color_heading);
+
+        color_list_ = new ReorderableEffectList();
+        for (int fx : kDefaultColorOrder) {
+            if (effect_panels[fx])
+                color_list_->add_panel(effect_panels[fx], fx);
+        }
+        parameter_layout->addWidget(color_list_);
+
+        auto sync_effect_order = [this]() {
+            auto combined = warp_list_->order();
+            auto colors = color_list_->order();
+            combined.insert(combined.end(), colors.begin(), colors.end());
+            preview_widget_->set_effect_order(combined);
+            update_time_label(static_cast<int>(media_player_->position()));
+        };
+        connect(warp_list_, &ReorderableEffectList::order_changed, this, sync_effect_order);
+        connect(color_list_, &ReorderableEffectList::order_changed, this, sync_effect_order);
 
         // ── Cinematic Zoom ────────────────────────────────────────────────────
         {
             auto* cin_checkbox = new QCheckBox("Cinematic Zoom");
+            cinematic_checkbox_ = cin_checkbox;
             cin_checkbox->setChecked(false);
             cin_checkbox->setStyleSheet(
                 "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
@@ -275,6 +609,7 @@ void App::build_layout() {
             zoom_label->setFixedWidth(70);
             zoom_label->setStyleSheet("color: #aaa; font-size: 11px;");
             auto* zoom_slider = new QSlider(Qt::Horizontal);
+            cinematic_zoom_slider_ = zoom_slider;
             zoom_slider->setRange(0, 100);
             zoom_slider->setValue(50);
             zoom_slider->setStyleSheet(slider_style);
@@ -284,6 +619,7 @@ void App::build_layout() {
 
             connect(cin_checkbox, &QCheckBox::toggled, cin_rows, &QWidget::setVisible);
             auto* reverse_checkbox = new QCheckBox("Reverse");
+            cinematic_reverse_checkbox_ = reverse_checkbox;
             reverse_checkbox->setChecked(false);
             reverse_checkbox->setStyleSheet(
                 "QCheckBox { color: #aaa; font-size: 11px; padding: 2px 0; }"
@@ -489,25 +825,51 @@ void App::build_layout() {
     main_splitter->setStretchFactor(0, 1);
     main_splitter->setStretchFactor(1, 0);
 
-    root_layout->addWidget(main_splitter, 1);
+    root_splitter->addWidget(main_splitter);
+    root_splitter->setStretchFactor(0, 1);
 
     // ── Timeline ──────────────────────────────────────────────────────────
     auto* timeline_widget = new QWidget(central_widget);
-    timeline_widget->setFixedHeight(90);
-    timeline_widget->setStyleSheet("background-color: #161616;");
+    timeline_widget->setMinimumHeight(90);
+    timeline_widget->setAutoFillBackground(true);
+    {
+        QPalette pal = timeline_widget->palette();
+        pal.setColor(QPalette::Window, QColor(0x16, 0x16, 0x16));
+        timeline_widget->setPalette(pal);
+    }
     {
         auto* timeline_layout = new QVBoxLayout(timeline_widget);
-        timeline_layout->setContentsMargins(8, 4, 8, 4);
-        timeline_layout->setSpacing(4);
+        timeline_layout->setContentsMargins(0, 0, 0, 0);
+        timeline_layout->setSpacing(2);
+
+        // Waveform + automation lanes share one container so they always have
+        // identical width.  The whole thing goes into a single scroll area,
+        // giving it the same native appearance as the effects panel.
+        auto* timeline_content = new QWidget();
+        auto* timeline_content_layout = new QVBoxLayout(timeline_content);
+        timeline_content_layout->setContentsMargins(0, 0, 0, 0);
+        timeline_content_layout->setSpacing(2);
 
         waveform_widget_ = new WaveformWidget();
-        waveform_widget_->setFixedHeight(52);
-        timeline_layout->addWidget(waveform_widget_);
+        waveform_widget_->setFixedHeight(48);
+        timeline_content_layout->addWidget(waveform_widget_);
+
+        lanes_container_->setParent(timeline_content);
+        timeline_content_layout->addWidget(lanes_container_);
+        timeline_content_layout->addStretch();
 
         connect(waveform_widget_, &WaveformWidget::seek_requested, this, [this](int ms) {
             media_player_->setPosition(static_cast<qint64>(ms));
+            if (has_video_) video_player_->setPosition(static_cast<qint64>(ms));
             update_time_label(ms);
         });
+
+        auto* timeline_scroll = new QScrollArea(timeline_widget);
+        timeline_scroll->setWidget(timeline_content);
+        timeline_scroll->setWidgetResizable(true);
+        timeline_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        timeline_scroll->setStyleSheet("QScrollArea { border: none; }");
+        timeline_layout->addWidget(timeline_scroll);
 
         play_button_ = new QPushButton("▶");
         play_button_->setFixedSize(26, 26);
@@ -523,7 +885,8 @@ void App::build_layout() {
         timeline_layout->addLayout(play_row);
     }
 
-    root_layout->addWidget(timeline_widget, 0);
+    root_splitter->addWidget(timeline_widget);
+    root_splitter->setStretchFactor(1, 0);
 }
 
 void App::open_audio() {
@@ -587,6 +950,13 @@ void App::update_time_label(int ms) {
     time_label_->setText(format_time(ms) + " / " + format_time(total_ms));
 
     if (!analysis_.empty()) {
+        const float pos_t = float(ms) / (analysis_.duration * 1000.f);
+        for (auto& entry : automation_entries_) {
+            entry.widget->set_position(pos_t);
+            if (entry.widget->isVisible() && entry.effect_checkbox->isChecked())
+                effect_params_.*entry.field = entry.widget->value_at(pos_t);
+        }
+
         const float fade_duration_ms = 500.f;
         const float total_ms_f       = float(total_ms);
         float fade = 1.0f;
@@ -607,7 +977,7 @@ void App::update_time_label(int ms) {
 
         preview_widget_->set_frame_data(
             analysis_.frames[analysis_.frame_for_time(ms / 1000.f)], faded);
-        waveform_widget_->set_position(float(ms) / (analysis_.duration * 1000.f));
+        waveform_widget_->set_position(pos_t);
     } else {
         preview_widget_->set_frame_data(FrameData{}, effect_params_);
     }
@@ -658,29 +1028,71 @@ void App::open_image() {
 }
 
 void App::load_image(const QString& path) {
+    if (has_video_) {
+        video_player_->stop();
+        has_video_ = false;
+    }
     QImage image(path);
-    if (!image.isNull())
+    if (!image.isNull()) {
         preview_widget_->set_image(image);
+        image_path_ = path;
+        video_path_.clear();
+    }
+}
+
+void App::open_video() {
+    QString path = QFileDialog::getOpenFileName(this, "Open Video", {},
+        "Video Files (*.mp4 *.mkv *.avi *.mov *.webm *.wmv)",
+        nullptr, QFileDialog::DontUseNativeDialog);
+    if (!path.isEmpty())
+        load_video(path);
+}
+
+void App::load_video(const QString& path) {
+    has_video_ = true;
+    video_player_->setLoops(QMediaPlayer::Infinite);
+    video_player_->setSource(QUrl::fromLocalFile(path));
+    video_player_->pause();
+    video_path_ = path;
+    image_path_.clear();
+    statusBar()->showMessage("Loaded video: " + QFileInfo(path).fileName());
+}
+
+void App::on_video_frame(const QVideoFrame& frame) {
+    QImage img = frame.toImage();
+    if (img.isNull()) return;
+    preview_widget_->set_image(img);
+
+    if (export_waiting_for_frame_) {
+        export_waiting_for_frame_ = false;
+        QTimer::singleShot(0, this, &App::export_do_grab);
+    }
+}
+
+void App::keyPressEvent(QKeyEvent* event) {
+    if (event->key() == Qt::Key_Space && !event->isAutoRepeat())
+        toggle_playback();
+    else
+        QMainWindow::keyPressEvent(event);
 }
 
 void App::toggle_playback() {
-    if (media_player_->playbackState() == QMediaPlayer::PlayingState)
+    if (media_player_->playbackState() == QMediaPlayer::PlayingState) {
         media_player_->pause();
-    else
+        if (has_video_) video_player_->pause();
+    } else {
+        if (has_video_) {
+            video_player_->setPosition(media_player_->position());
+            video_player_->play();
+        }
         media_player_->play();
+    }
 }
 
 void App::export_video() {
     if (analysis_.empty() || !preview_widget_->has_image()) {
         QMessageBox::warning(this, "Export",
-            "Load both an image and an audio file before exporting.");
-        return;
-    }
-
-    const QString ffmpeg_bin = QStandardPaths::findExecutable("ffmpeg");
-    if (ffmpeg_bin.isEmpty()) {
-        QMessageBox::critical(this, "Export",
-            "ffmpeg was not found in PATH. Install it to enable export.");
+            "Load an image or video and an audio file before exporting.");
         return;
     }
 
@@ -703,8 +1115,10 @@ void App::export_video() {
         output_path += ".mp4";
 
     export_was_playing_ = media_player_->playbackState() == QMediaPlayer::PlayingState;
-    if (export_was_playing_)
+    if (export_was_playing_) {
         media_player_->pause();
+        if (has_video_) video_player_->pause();
+    }
 
     export_frame_        = 0;
     export_total_frames_ = static_cast<int>(analysis_.duration * fps);
@@ -714,32 +1128,15 @@ void App::export_video() {
     preview_widget_->set_exporting(true);
     preview_widget_->setFixedColorBufferSize(res);
 
-    export_ffmpeg_ = new QProcess(this);
-    export_ffmpeg_->start(ffmpeg_bin, {
-        "-y",
-        "-f",           "rawvideo",
-        "-pixel_format","rgba",
-        "-video_size",  QString("%1x%2").arg(res.width()).arg(res.height()),
-        "-framerate",   QString::number(fps),
-        "-i",           "pipe:0",
-        "-i",           audio_path_,
-        "-map",         "0:v:0",
-        "-map",         "1:a:0",
-        "-vcodec",      "libx264",
-        "-preset",      "slow",
-        "-crf",         QString::number(crf),
-        "-tune",        "animation",
-        "-acodec",      "aac",
-        "-b:a",         QString("%1k").arg(audio_k),
-        "-pix_fmt",     "yuv420p",
-        "-shortest",
-        output_path,
-    });
+    QString enc_error;
+    export_encoder_ = VideoEncoder::create({
+        output_path, audio_path_,
+        res.width(), res.height(),
+        fps, crf, audio_k
+    }, enc_error);
 
-    if (!export_ffmpeg_->waitForStarted(5000)) {
-        QMessageBox::critical(this, "Export", "Failed to start ffmpeg.");
-        export_ffmpeg_->deleteLater();
-        export_ffmpeg_ = nullptr;
+    if (!export_encoder_) {
+        QMessageBox::critical(this, "Export", "Failed to initialize encoder:\n" + enc_error);
         preview_widget_->set_exporting(false);
         preview_widget_->setFixedColorBufferSize(QSize());
         if (export_was_playing_)
@@ -757,8 +1154,6 @@ void App::export_video() {
 
 void App::export_tick() {
     if (export_progress_->wasCanceled()) {
-        export_ffmpeg_->kill();
-        export_ffmpeg_->waitForFinished(5000);
         export_cleanup();
         return;
     }
@@ -766,27 +1161,27 @@ void App::export_tick() {
     if (export_frame_ >= export_total_frames_) {
         export_progress_->setLabelText("Finalizing…");
         export_progress_->setMaximum(0);
-        export_ffmpeg_->closeWriteChannel();
-        connect(export_ffmpeg_, &QProcess::finished, this,
-            [this](int exit_code, QProcess::ExitStatus) {
-                const bool cancelled = export_progress_->wasCanceled();
-                const QByteArray err = (!cancelled && exit_code != 0)
-                    ? export_ffmpeg_->readAllStandardError() : QByteArray{};
-                export_cleanup();
-                if (!cancelled && exit_code == 0)
-                    statusBar()->showMessage("Export complete: " + export_output_path_);
-                else if (!cancelled)
-                    QMessageBox::warning(this, "Export",
-                        "ffmpeg exited with errors:\n" + err);
-            }, Qt::SingleShotConnection);
+
+        QString err;
+        bool ok = export_encoder_->finish(err);
+        export_cleanup();
+
+        if (ok)
+            statusBar()->showMessage("Export complete: " + export_output_path_);
+        else
+            QMessageBox::warning(this, "Export", "Encoding error:\n" + err);
         return;
     }
 
     const float time_s = float(export_frame_) / float(export_fps_);
     const auto& frame  = analysis_.frames[analysis_.frame_for_time(time_s)];
 
-    // Fade effects in/out over the first and last 0.5s to mask the anomalous
-    // spectral features produced by the zero-padded FFT windows at both ends.
+    const float pos_t = time_s / analysis_.duration;
+    for (auto& entry : automation_entries_) {
+        if (entry.widget->isVisible() && entry.effect_checkbox->isChecked())
+            effect_params_.*entry.field = entry.widget->value_at(pos_t);
+    }
+
     const int fade_frames = export_fps_ / 2;
     float fade = 1.0f;
     if (export_frame_ < fade_frames)
@@ -805,7 +1200,6 @@ void App::export_tick() {
 
     preview_widget_->set_frame_data(frame, faded);
 
-    // Cinematic zoom for this export frame — time-based, independent of audio.
     if (cinematic_enabled_ && analysis_.duration > 0.f) {
         const float t    = std::clamp(time_s / analysis_.duration, 0.f, 1.f);
         const float zoom = 1.f + cinematic_zoom_amount_ * t;
@@ -816,30 +1210,278 @@ void App::export_tick() {
         preview_widget_->set_cinematic(1.f, 0.f, 0.f);
     }
 
+    if (has_video_ && video_duration_ms_ > 0) {
+        const auto seek_ms = static_cast<qint64>(time_s * 1000.) % video_duration_ms_;
+        export_waiting_for_frame_ = true;
+        video_player_->setPosition(seek_ms);
+        return;
+    }
+
+    export_do_grab();
+}
+
+void App::export_do_grab() {
     preview_widget_->begin_grab();
     const QImage img = preview_widget_->grabFramebuffer();
     preview_widget_->end_grab();
-    if (!img.isNull())
-        export_ffmpeg_->write(reinterpret_cast<const char*>(img.constBits()),
-                              static_cast<qint64>(img.sizeInBytes()));
+
+    if (!img.isNull()) {
+        QString err;
+        if (!export_encoder_->write_frame(img, err)) {
+            export_cleanup();
+            QMessageBox::warning(this, "Export", "Frame encode error:\n" + err);
+            return;
+        }
+    }
 
     export_progress_->setValue(++export_frame_);
-    QTimer::singleShot(0, this, &App::export_tick);
+    // Small delay between frames to avoid saturating the GPU command queue.
+    // Without this, the render loop can overwhelm the driver and freeze the
+    // compositor on long exports at high resolution.
+    QTimer::singleShot(2, this, &App::export_tick);
 }
 
 void App::export_cleanup() {
+    export_waiting_for_frame_ = false;
     preview_widget_->set_exporting(false);
     preview_widget_->setFixedColorBufferSize(QSize());
 
-    if (export_was_playing_)
+    if (export_was_playing_) {
         media_player_->play();
+        if (has_video_) video_player_->play();
+    }
 
-    export_ffmpeg_->deleteLater();
-    export_ffmpeg_ = nullptr;
+    export_encoder_.reset();
 
     export_progress_->close();
     export_progress_->deleteLater();
     export_progress_ = nullptr;
+}
+
+void App::save_project() {
+    if (project_path_.isEmpty())
+        save_project_as();
+    else
+        do_save_project(project_path_);
+}
+
+void App::save_project_as() {
+    QString path = QFileDialog::getSaveFileName(this, "Save Project",
+        QDir::homePath() + "/untitled.json",
+        "Project Files (*.json)",
+        nullptr, QFileDialog::DontUseNativeDialog);
+    if (path.isEmpty()) return;
+    if (!path.endsWith(".json", Qt::CaseInsensitive))
+        path += ".json";
+    do_save_project(path);
+}
+
+void App::open_project() {
+    QString path = QFileDialog::getOpenFileName(this, "Open Project", {},
+        "Project Files (*.json)",
+        nullptr, QFileDialog::DontUseNativeDialog);
+    if (!path.isEmpty())
+        do_load_project(path);
+}
+
+void App::do_save_project(const QString& path) {
+    auto points_to_json = [](const AutomationLaneWidget* lane) -> QJsonArray {
+        QJsonArray arr;
+        if (!lane) return arr;
+        for (const auto& cp : lane->points()) {
+            QJsonObject pt;
+            pt["time"] = double(cp.t);
+            pt["position"] = double(cp.v);
+            arr.append(pt);
+        }
+        return arr;
+    };
+
+    QJsonObject root;
+    root["version"] = 1;
+    root["audio_path"] = audio_path_;
+    root["image_path"] = image_path_;
+    root["video_path"] = video_path_;
+    root["warp_scale"] = warp_scale_slider_->value();
+
+    QJsonArray warp;
+    for (int fx : warp_list_->order()) warp.append(fx);
+    root["warp_order"] = warp;
+
+    QJsonArray color;
+    for (int fx : color_list_->order()) color.append(fx);
+    root["color_order"] = color;
+
+    QJsonObject cin;
+    cin["enabled"] = cinematic_checkbox_->isChecked();
+    cin["reversed"] = cinematic_reverse_checkbox_->isChecked();
+    cin["target_x"] = double(cinematic_target_x_);
+    cin["target_y"] = double(cinematic_target_y_);
+    cin["zoom"] = cinematic_zoom_slider_->value();
+    root["cinematic"] = cin;
+
+    QJsonArray effects;
+    for (int i = 0; i < FX_COUNT; i++) {
+        const auto& ew = effect_widgets_[i];
+        if (!ew.enabled_cb) continue;
+
+        QJsonObject fx;
+        fx["index"] = i;
+        fx["enabled"] = ew.enabled_cb->isChecked();
+        fx["intensity"] = ew.intensity_slider ? ew.intensity_slider->value() : 0;
+        fx["intensity_auto"] = ew.intensity_auto_cb && ew.intensity_auto_cb->isChecked();
+        fx["intensity_points"] = points_to_json(ew.intensity_lane);
+
+        if (ew.feedback_slider) {
+            fx["feedback"] = ew.feedback_slider->value();
+            fx["feedback_auto"] = ew.feedback_auto_cb && ew.feedback_auto_cb->isChecked();
+            fx["feedback_points"] = points_to_json(ew.feedback_lane);
+        }
+
+        if (ew.scale_slider) {
+            fx["scale"] = ew.scale_slider->value();
+            fx["scale_auto"] = ew.scale_auto_cb && ew.scale_auto_cb->isChecked();
+            fx["scale_points"] = points_to_json(ew.scale_lane);
+        }
+
+        if (i == FX_JULIA && julia_cx_slider_ && julia_cy_slider_) {
+            fx["julia_cx"] = julia_cx_slider_->value();
+            fx["julia_cy"] = julia_cy_slider_->value();
+        }
+
+        effects.append(fx);
+    }
+    root["effects"] = effects;
+
+    QJsonDocument doc(root);
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        QMessageBox::warning(this, "Save", "Could not write to:\n" + path);
+        return;
+    }
+    file.write(doc.toJson(QJsonDocument::Indented));
+    project_path_ = path;
+    setWindowTitle("kaos::reactor - " + QFileInfo(path).baseName());
+    statusBar()->showMessage("Saved: " + path);
+}
+
+void App::do_load_project(const QString& path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        QMessageBox::warning(this, "Open", "Could not read:\n" + path);
+        return;
+    }
+
+    QJsonParseError err;
+    auto doc = QJsonDocument::fromJson(file.readAll(), &err);
+    if (doc.isNull()) {
+        QMessageBox::warning(this, "Open", "Invalid JSON:\n" + err.errorString());
+        return;
+    }
+
+    auto root = doc.object();
+
+    for (int i = 0; i < FX_COUNT; i++) {
+        auto& ew = effect_widgets_[i];
+        if (!ew.enabled_cb) continue;
+        if (ew.enabled_cb->isChecked()) ew.enabled_cb->setChecked(false);
+        if (ew.intensity_auto_cb) ew.intensity_auto_cb->setChecked(false);
+        if (ew.feedback_auto_cb) ew.feedback_auto_cb->setChecked(false);
+        if (ew.scale_auto_cb) ew.scale_auto_cb->setChecked(false);
+        if (ew.intensity_lane) ew.intensity_lane->set_points({});
+        if (ew.feedback_lane) ew.feedback_lane->set_points({});
+        if (ew.scale_lane) ew.scale_lane->set_points({});
+        if (ew.intensity_slider) ew.intensity_slider->setValue(50);
+        if (ew.feedback_slider) ew.feedback_slider->setValue(0);
+        if (ew.scale_slider) ew.scale_slider->setValue(50);
+    }
+
+    QString image = root["image_path"].toString();
+    QString video = root["video_path"].toString();
+    QString audio = root["audio_path"].toString();
+
+    if (!video.isEmpty())
+        load_video(video);
+    else if (!image.isEmpty())
+        load_image(image);
+
+    if (!audio.isEmpty())
+        load_audio(audio);
+
+    warp_scale_slider_->setValue(root["warp_scale"].toInt(100));
+
+    auto json_to_points = [](const QJsonArray& arr) -> std::vector<ControlPoint> {
+        std::vector<ControlPoint> pts;
+        for (const auto& v : arr) {
+            auto pt = v.toObject();
+            pts.push_back({float(pt["time"].toDouble()), float(pt["position"].toDouble())});
+        }
+        return pts;
+    };
+
+    auto effects_arr = root["effects"].toArray();
+    for (const auto& val : effects_arr) {
+        auto fx = val.toObject();
+        int idx = fx["index"].toInt(-1);
+        if (idx < 0 || idx >= FX_COUNT) continue;
+        auto& ew = effect_widgets_[idx];
+        if (!ew.enabled_cb) continue;
+
+        if (ew.intensity_lane && fx.contains("intensity_points"))
+            ew.intensity_lane->set_points(json_to_points(fx["intensity_points"].toArray()));
+        if (ew.feedback_lane && fx.contains("feedback_points"))
+            ew.feedback_lane->set_points(json_to_points(fx["feedback_points"].toArray()));
+        if (ew.scale_lane && fx.contains("scale_points"))
+            ew.scale_lane->set_points(json_to_points(fx["scale_points"].toArray()));
+
+        if (ew.intensity_slider && fx.contains("intensity"))
+            ew.intensity_slider->setValue(fx["intensity"].toInt(50));
+        if (ew.feedback_slider && fx.contains("feedback"))
+            ew.feedback_slider->setValue(fx["feedback"].toInt(0));
+        if (ew.scale_slider && fx.contains("scale"))
+            ew.scale_slider->setValue(fx["scale"].toInt(50));
+        if (idx == FX_JULIA) {
+            if (julia_cx_slider_ && fx.contains("julia_cx"))
+                julia_cx_slider_->setValue(fx["julia_cx"].toInt(-70));
+            if (julia_cy_slider_ && fx.contains("julia_cy"))
+                julia_cy_slider_->setValue(fx["julia_cy"].toInt(27));
+        }
+
+        if (ew.intensity_auto_cb && fx.contains("intensity_auto"))
+            ew.intensity_auto_cb->setChecked(fx["intensity_auto"].toBool());
+        if (ew.feedback_auto_cb && fx.contains("feedback_auto"))
+            ew.feedback_auto_cb->setChecked(fx["feedback_auto"].toBool());
+        if (ew.scale_auto_cb && fx.contains("scale_auto"))
+            ew.scale_auto_cb->setChecked(fx["scale_auto"].toBool());
+
+        ew.enabled_cb->setChecked(fx["enabled"].toBool());
+    }
+
+    auto load_order = [](const QJsonArray& arr) -> std::vector<int> {
+        std::vector<int> order;
+        for (const auto& v : arr) order.push_back(v.toInt());
+        return order;
+    };
+
+    if (root.contains("warp_order"))
+        warp_list_->set_order(load_order(root["warp_order"].toArray()));
+    if (root.contains("color_order"))
+        color_list_->set_order(load_order(root["color_order"].toArray()));
+
+    if (root.contains("cinematic")) {
+        auto cin = root["cinematic"].toObject();
+        cinematic_zoom_slider_->setValue(cin["zoom"].toInt(50));
+        cinematic_target_widget_->set_target(
+            QPointF(cin["target_x"].toDouble(0.5), cin["target_y"].toDouble(0.5)));
+        cinematic_reverse_checkbox_->setChecked(cin["reversed"].toBool());
+        cinematic_checkbox_->setChecked(cin["enabled"].toBool());
+    }
+
+    project_path_ = path;
+    setWindowTitle("kaos::reactor - " + QFileInfo(path).baseName());
+    statusBar()->showMessage("Opened: " + path);
+
+    update_time_label(static_cast<int>(media_player_->position()));
 }
 
 } // namespace kaos::reactor

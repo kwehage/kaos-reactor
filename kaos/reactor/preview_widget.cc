@@ -45,6 +45,12 @@ static bool is_audio_file(const QString& path) {
     return exts.contains(QFileInfo(path).suffix().toLower());
 }
 
+static bool is_video_file(const QString& path) {
+    static const QSet<QString> exts{
+        "mp4", "mkv", "avi", "mov", "webm", "wmv"};
+    return exts.contains(QFileInfo(path).suffix().toLower());
+}
+
 PreviewWidget::PreviewWidget(QWidget* parent) : QRhiWidget(parent) {
     setMinimumSize(640, 360);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
@@ -122,7 +128,26 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_data_.channel_swap_feedback  = params.channel_swap_feedback;
     ubo_data_.duotone_feedback       = params.duotone_feedback;
     ubo_data_.emboss_feedback        = params.emboss_feedback;
-    ubo_data_.scanline_feedback      = params.scanline_feedback;
+    ubo_data_.scanline_feedback          = params.scanline_feedback;
+    ubo_data_.julia_intensity            = params.julia_intensity;
+    ubo_data_.julia_feedback             = params.julia_feedback;
+    ubo_data_.julia_cx                   = params.julia_cx;
+    ubo_data_.julia_cy                   = params.julia_cy;
+    ubo_data_.burning_ship_intensity     = params.burning_ship_intensity;
+    ubo_data_.burning_ship_feedback      = params.burning_ship_feedback;
+    ubo_data_.newton_intensity           = params.newton_intensity;
+    ubo_data_.newton_feedback            = params.newton_feedback;
+    ubo_data_.twist_intensity            = params.twist_intensity;
+    ubo_data_.twist_feedback             = params.twist_feedback;
+    ubo_data_.shatter_intensity          = params.shatter_intensity;
+    ubo_data_.shatter_feedback           = params.shatter_feedback;
+    ubo_data_.mirror_intensity           = params.mirror_intensity;
+    ubo_data_.mirror_feedback            = params.mirror_feedback;
+    ubo_data_.tunnel_intensity           = params.tunnel_intensity;
+    ubo_data_.tunnel_feedback            = params.tunnel_feedback;
+    ubo_data_.julia_scale                = params.julia_scale;
+    ubo_data_.burning_ship_scale         = params.burning_ship_scale;
+    ubo_data_.newton_scale               = params.newton_scale;
 }
 
 // ── QRhiWidget lifecycle ──────────────────────────────────────────────────────
@@ -193,6 +218,13 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
     cb->resourceUpdate(batch);
 
     image_dirty_ = false;
+}
+
+void PreviewWidget::set_effect_order(const std::vector<int>& order) {
+    auto n = static_cast<int>(order.size());
+    ubo_data_.effect_order[0] = static_cast<float>(n);
+    for (int i = 0; i < n && i + 1 < 36; i++)
+        ubo_data_.effect_order[i + 1] = static_cast<float>(order[i]);
 }
 
 void PreviewWidget::set_cinematic(float zoom, float pan_x, float pan_y) {
@@ -311,7 +343,7 @@ void PreviewWidget::dragEnterEvent(QDragEnterEvent* event) {
         return;
     for (const QUrl& url : event->mimeData()->urls()) {
         const QString path = url.toLocalFile();
-        if (is_image_file(path) || is_audio_file(path)) {
+        if (is_image_file(path) || is_audio_file(path) || is_video_file(path)) {
             event->acceptProposedAction();
             return;
         }
@@ -329,6 +361,11 @@ void PreviewWidget::dropEvent(QDropEvent* event) {
         }
         if (is_audio_file(path)) {
             emit audio_dropped(path);
+            event->acceptProposedAction();
+            return;
+        }
+        if (is_video_file(path)) {
+            emit video_dropped(path);
             event->acceptProposedAction();
             return;
         }
