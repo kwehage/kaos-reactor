@@ -28,7 +28,12 @@ void CameraController::mouse_release() {
 
 void CameraController::wheel(float steps, Camera3D& camera) {
     camera.distance *= std::pow(0.88f, steps);
-    camera.distance  = std::clamp(camera.distance, 0.2f, 50.f);
+    camera.distance  = std::clamp(camera.distance, dist_min_, dist_max_);
+}
+
+void CameraController::set_distance_limits(float min, float max) {
+    dist_min_ = min;
+    dist_max_ = max;
 }
 
 } // namespace kaos::reactor

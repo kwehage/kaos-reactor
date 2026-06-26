@@ -864,8 +864,16 @@ void App::build_layout() {
         remove_btn->setEnabled(false);
 
         connect(load_btn,   &QPushButton::clicked, this, &App::open_3d_asset);
-        connect(remove_btn, &QPushButton::clicked, this, [this]() {
+
+        auto revert_to_sphere = [this]() {
+            Scene3D s;
+            s.meshes = {make_sphere()};
+            preview_widget_->set_scene(std::move(s));
+        };
+        connect(remove_btn, &QPushButton::clicked, this, [this, revert_to_sphere]() {
             delete asset_browser_->currentItem();
+            if (asset_browser_->count() == 0)
+                revert_to_sphere();
         });
         connect(asset_browser_, &QListWidget::itemSelectionChanged, this,
                 [this, remove_btn]() {
@@ -879,19 +887,16 @@ void App::build_layout() {
         // Delete / Backspace key removes the selected entry.
         auto* del_key = new QShortcut(QKeySequence::Delete, asset_browser_);
         del_key->setContext(Qt::WidgetShortcut);
-        connect(del_key, &QShortcut::activated, this, [this]() {
+        connect(del_key, &QShortcut::activated, this, [this, revert_to_sphere]() {
             delete asset_browser_->currentItem();
+            if (asset_browser_->count() == 0)
+                revert_to_sphere();
         });
 
         auto* asset_btn_row = new QHBoxLayout();
         asset_btn_row->addWidget(load_btn);
         asset_btn_row->addWidget(remove_btn);
         l->addLayout(asset_btn_row);
-
-        auto* hint = new QLabel("Drop .gltf / .glb / .obj onto the viewport,\nor double-click an entry to reload.");
-        hint->setWordWrap(true);
-        hint->setStyleSheet("color: #444; font-size: 10px;");
-        l->addWidget(hint);
 
         l->addSpacing(8);
         auto* fx_h = new QLabel("3D Effects");

@@ -511,8 +511,10 @@ void PreviewWidget::set_render_mode(RenderMode mode) {
 }
 
 void PreviewWidget::set_scene(Scene3D scene) {
-    pending_scene_   = std::move(scene);
-    scene_3d_dirty_  = true;
+    const float d = std::max(scene.camera.distance, 0.1f);
+    camera_ctrl_.set_distance_limits(d * 0.01f, d * 20.f);
+    pending_scene_  = std::move(scene);
+    scene_3d_dirty_ = true;
     update();
 }
 
