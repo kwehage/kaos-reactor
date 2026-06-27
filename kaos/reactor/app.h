@@ -112,6 +112,7 @@ private:
     // 3D panel sub-panels
     QWidget*     asset_detail_{nullptr};
     QWidget*     light_detail_{nullptr};
+    QWidget*     ambient_detail_{nullptr};
     QListWidget* light_list_{nullptr};
     // transform / material sliders (reset on scene load)
     QSlider* sl_pos_x_{nullptr};

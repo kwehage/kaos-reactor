@@ -549,9 +549,10 @@ void App::build_layout() {
             "QListWidget { background: #1a1a1a; border: 1px solid #2a2a2a;"
             " color: #ccc; font-size: 11px; }"
             "QListWidget::item:selected { background: #2e2e2e; }");
-        light_list_->setMaximumHeight(60);
+        light_list_->setMaximumHeight(76);
         light_list_->addItem("Directional Light 1");
         light_list_->addItem("Directional Light 2");
+        light_list_->addItem("Ambient Light");
         lights_bl->addWidget(light_list_);
 
         light_detail_ = new QWidget();
@@ -682,12 +683,74 @@ void App::build_layout() {
             }
         }
 
+        // Ambient light detail panel — shown when "Ambient Light" is selected.
+        ambient_detail_ = new QWidget();
+        lights_bl->addWidget(ambient_detail_);
+        ambient_detail_->setVisible(false);
+        {
+            auto* dl = new QVBoxLayout(ambient_detail_);
+            dl->setContentsMargins(0, 4, 0, 0);
+            dl->setSpacing(4);
+
+            auto* title = new QLabel("Ambient Light");
+            title->setStyleSheet(
+                "color: #888; font-size: 10px; font-weight: bold; padding: 2px 0;");
+            dl->addWidget(title);
+
+            auto push_ambient = [this]() {
+                preview_widget_->set_ambient_light(
+                    QVector3D{live_ambient_r_, live_ambient_g_, live_ambient_b_},
+                    live_ambient_int_);
+            };
+
+            sub_hdr(dl, "COLOR");
+            {
+                auto [s, _] = add_auto_row(dl, "Red", 0, 255, 255,
+                    "Ambient: Red",
+                    [this, push_ambient](float v) { live_ambient_r_ = v; push_ambient(); });
+                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
+                    live_ambient_r_ = s->value() / 255.f; push_ambient();
+                });
+            }
+            {
+                auto [s, _] = add_auto_row(dl, "Green", 0, 255, 255,
+                    "Ambient: Green",
+                    [this, push_ambient](float v) { live_ambient_g_ = v; push_ambient(); });
+                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
+                    live_ambient_g_ = s->value() / 255.f; push_ambient();
+                });
+            }
+            {
+                auto [s, _] = add_auto_row(dl, "Blue", 0, 255, 255,
+                    "Ambient: Blue",
+                    [this, push_ambient](float v) { live_ambient_b_ = v; push_ambient(); });
+                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
+                    live_ambient_b_ = s->value() / 255.f; push_ambient();
+                });
+            }
+            sub_hdr(dl, "INTENSITY");
+            {
+                auto [s, _] = add_auto_row(dl, "Intensity", 0, 100, 3,
+                    "Ambient: Intensity",
+                    [this, push_ambient](float v) { live_ambient_int_ = v; push_ambient(); });
+                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
+                    live_ambient_int_ = s->value() / 100.f; push_ambient();
+                });
+            }
+            push_ambient();
+        }
+
         connect(light_list_, &QListWidget::currentRowChanged, this,
                 [this](int idx) {
-                    if (idx < 0 || idx > 1) {
-                        light_detail_->setVisible(false);
+                    light_detail_->setVisible(false);
+                    ambient_detail_->setVisible(false);
+
+                    if (idx == 2) {
+                        ambient_detail_->setVisible(true);
                         return;
                     }
+                    if (idx < 0 || idx > 1) return;
+
                     const Light3D& lc = light_configs_[idx];
                     light_detail_title_->setText(
                         idx == 0 ? "Directional Light 1" : "Directional Light 2");
@@ -708,62 +771,12 @@ void App::build_layout() {
                     for (QSlider* s : {sl_light_az_, sl_light_el_,
                                        sl_light_r_, sl_light_g_, sl_light_b_, sl_light_int_})
                         s->blockSignals(false);
-                    // Swap auto_cb visibility: show current light's cb, hide the other.
                     for (int pi = 0; pi < 6; ++pi) {
                         light_param_auto_cb_[pi][0]->setVisible(idx == 0);
                         light_param_auto_cb_[pi][1]->setVisible(idx == 1);
                     }
                     light_detail_->setVisible(true);
                 });
-
-        // ── AMBIENT LIGHT ────────────────────────────────────────────────────
-        {
-            auto* amb_hdr = new QLabel("AMBIENT");
-            amb_hdr->setStyleSheet(
-                "color: #555; font-size: 10px; font-weight: bold;"
-                " padding: 6px 0 2px 0;");
-            lights_bl->addWidget(amb_hdr);
-
-            auto push_ambient = [this]() {
-                preview_widget_->set_ambient_light(
-                    QVector3D{live_ambient_r_, live_ambient_g_, live_ambient_b_},
-                    live_ambient_int_);
-            };
-
-            {
-                auto [s, _] = add_auto_row(lights_bl, "Red", 0, 255, 255,
-                    "Ambient: Red",
-                    [this, push_ambient](float v) { live_ambient_r_ = v; push_ambient(); });
-                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
-                    live_ambient_r_ = s->value() / 255.f; push_ambient();
-                });
-            }
-            {
-                auto [s, _] = add_auto_row(lights_bl, "Green", 0, 255, 255,
-                    "Ambient: Green",
-                    [this, push_ambient](float v) { live_ambient_g_ = v; push_ambient(); });
-                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
-                    live_ambient_g_ = s->value() / 255.f; push_ambient();
-                });
-            }
-            {
-                auto [s, _] = add_auto_row(lights_bl, "Blue", 0, 255, 255,
-                    "Ambient: Blue",
-                    [this, push_ambient](float v) { live_ambient_b_ = v; push_ambient(); });
-                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
-                    live_ambient_b_ = s->value() / 255.f; push_ambient();
-                });
-            }
-            {
-                auto [s, _] = add_auto_row(lights_bl, "Intensity", 0, 100, 3,
-                    "Ambient: Intensity",
-                    [this, push_ambient](float v) { live_ambient_int_ = v; push_ambient(); });
-                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
-                    live_ambient_int_ = s->value() / 100.f; push_ambient();
-                });
-            }
-            push_ambient();
-        }
 
         // ── 3D EFFECTS ───────────────────────────────────────────────────────
         auto* fx3d_bl = make_section(sl, "3D EFFECTS", false);
