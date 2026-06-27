@@ -183,7 +183,7 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_3d_.light2_color[0] = fill_light_base_.color.x();
     ubo_3d_.light2_color[1] = fill_light_base_.color.y();
     ubo_3d_.light2_color[2] = fill_light_base_.color.z();
-    ubo_3d_.light2_color[3] = fill_light_base_.intensity * effect_3d_.fill_light_intensity;
+    ubo_3d_.light2_color[3] = fill_light_base_.intensity * (1.f + effect_3d_.fill_light_intensity);
 
     // Emissive — warm amber glow on beat, decays exponentially.
     if (frame.beat) beat_pulse_smooth_ = 1.f;
@@ -561,7 +561,7 @@ void PreviewWidget::set_fill_light(const Light3D& light) {
     ubo_3d_.light2_color[0] = light.color.x();
     ubo_3d_.light2_color[1] = light.color.y();
     ubo_3d_.light2_color[2] = light.color.z();
-    ubo_3d_.light2_color[3] = light.intensity * effect_3d_.fill_light_intensity;
+    ubo_3d_.light2_color[3] = light.intensity * (1.f + effect_3d_.fill_light_intensity);
     update();
 }
 
@@ -780,7 +780,7 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
 
     // Recompute fill light intensity in case effect params changed since last
     // set_frame_data call (e.g. slider moved while not playing).
-    base.light2_color[3] = fill_light_base_.intensity * effect_3d_.fill_light_intensity;
+    base.light2_color[3] = fill_light_base_.intensity * (1.f + effect_3d_.fill_light_intensity);
 
     // Recompute effect params so slider changes take effect without audio.
     base.params[0] = beat_pulse_smooth_ * effect_3d_.beat_pulse_amount;

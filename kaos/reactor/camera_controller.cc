@@ -29,9 +29,12 @@ void CameraController::mouse_move(QPoint pos, Camera3D& camera) {
     QVector3D v2 = arcball_project(pos,       viewport_size_);
     last_pos_ = pos;
     if ((v2 - v1).lengthSquared() < 1e-10f) return;
-    // q rotates v1→v2 in screen space; conjugate to orbit camera in opposite direction.
-    QQuaternion q = QQuaternion::rotationTo(v1, v2);
-    camera.orientation = (camera.orientation * q.conjugated()).normalized();
+    // Convert screen-space arcball vectors to world space so the rotation
+    // axes are always world-aligned regardless of current camera orientation.
+    QVector3D v1w = camera.orientation.rotatedVector(v1);
+    QVector3D v2w = camera.orientation.rotatedVector(v2);
+    QQuaternion q = QQuaternion::rotationTo(v1w, v2w);
+    camera.orientation = (q.conjugated() * camera.orientation).normalized();
 }
 
 void CameraController::mouse_release() {
@@ -57,9 +60,10 @@ void CameraController::mouse_move_right(QPoint pos, Camera3D& camera) {
     if (!panning_) return;
     QPoint delta  = pos - last_pan_pos_;
     last_pan_pos_ = pos;
-    QVector3D fwd   = (camera.target - camera.position()).normalized();
-    QVector3D right = QVector3D::crossProduct(fwd, {0.f, 1.f, 0.f}).normalized();
-    QVector3D up    = QVector3D::crossProduct(right, fwd).normalized();
+    // Derive right/up directly from orientation so pan axes are always
+    // screen-aligned regardless of how the camera has been orbited.
+    QVector3D right = camera.orientation.rotatedVector({1.f, 0.f, 0.f});
+    QVector3D up    = camera.orientation.rotatedVector({0.f, 1.f, 0.f});
     float scale = camera.distance * 0.002f;
     camera.target -= right * float(delta.x()) * scale;
     camera.target += up   * float(delta.y()) * scale;
