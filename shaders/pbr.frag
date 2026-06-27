@@ -21,6 +21,7 @@ layout(std140, binding = 0) uniform Scene3DUBO {
     vec4 light2_color;  // w = intensity
     vec4 emissive;      // rgb=color, w=beat envelope
     vec4 params;        // x=beat_pulse_amount, y=disp_scale, z=emissive_amount, w=treble_roughness
+    vec4 ambient;       // rgb=color, w=intensity
 } ubo;
 
 const float PI = 3.14159265358979;
@@ -84,7 +85,7 @@ void main() {
 
     vec3 emissive = ubo.emissive.rgb * ubo.emissive.w * ubo.params.z;
 
-    vec3 color = 0.03 * albedo + Lo + Lo2 + emissive;
+    vec3 color = ubo.ambient.rgb * ubo.ambient.w * albedo + Lo + Lo2 + emissive;
 
     color = color / (color + vec3(1.0));
     color = pow(color, vec3(1.0 / 2.2));

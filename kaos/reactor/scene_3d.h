@@ -76,8 +76,9 @@ struct alignas(16) Scene3DUBO {
     float light2_color[4]{};  // w = intensity
     float emissive[4]{};      // rgb = color, w = beat envelope
     float params[4]{};        // x=beat_pulse_amount, y=disp_scale, z=emissive_amount, w=treble_roughness
+    float ambient[4]{};       // rgb = color, w = intensity
 };
-static_assert(sizeof(Scene3DUBO) == 368);
+static_assert(sizeof(Scene3DUBO) == 384);
 
 Mesh3D make_sphere(int sectors = 48, int stacks = 24);
 

@@ -23,6 +23,7 @@ layout(std140, binding = 0) uniform Scene3DUBO {
     vec4 light2_color;
     vec4 emissive;
     vec4 params;      // x=beat_pulse_amount, y=disp_scale, z=emissive_amount, w=treble_roughness
+    vec4 ambient;     // rgb=color, w=intensity
 } ubo;
 
 layout(std430, binding = 1) readonly buffer FftBins {

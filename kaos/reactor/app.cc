@@ -550,8 +550,8 @@ void App::build_layout() {
             " color: #ccc; font-size: 11px; }"
             "QListWidget::item:selected { background: #2e2e2e; }");
         light_list_->setMaximumHeight(60);
-        light_list_->addItem("Key Light");
-        light_list_->addItem("Fill Light");
+        light_list_->addItem("Directional Light 1");
+        light_list_->addItem("Directional Light 2");
         lights_bl->addWidget(light_list_);
 
         light_detail_ = new QWidget();
@@ -562,7 +562,7 @@ void App::build_layout() {
             dl->setContentsMargins(0, 4, 0, 0);
             dl->setSpacing(4);
 
-            light_detail_title_ = new QLabel("Key Light");
+            light_detail_title_ = new QLabel("Directional Light 1");
             light_detail_title_->setStyleSheet(
                 "color: #888; font-size: 10px; font-weight: bold; padding: 2px 0;");
             dl->addWidget(light_detail_title_);
@@ -634,7 +634,7 @@ void App::build_layout() {
                 row_lyt->addWidget(slider);
 
                 // One auto_cb per light; only the selected light's cb is shown.
-                const QString prefixes[2] = {"Key Light: ", "Fill Light: "};
+                const QString prefixes[2] = {"Directional Light 1: ", "Directional Light 2: "};
                 for (int li = 0; li < 2; ++li) {
                     auto* auto_cb = new QCheckBox("Auto");
                     auto_cb->setStyleSheet(auto_style);
@@ -689,7 +689,8 @@ void App::build_layout() {
                         return;
                     }
                     const Light3D& lc = light_configs_[idx];
-                    light_detail_title_->setText(idx == 0 ? "Key Light" : "Fill Light");
+                    light_detail_title_->setText(
+                        idx == 0 ? "Directional Light 1" : "Directional Light 2");
                     static constexpr float kPi = 3.14159265358979f;
                     float el_rad = -std::asin(std::clamp(lc.direction.y(), -1.f, 1.f));
                     float az_rad =  std::atan2(lc.direction.x(), lc.direction.z());
@@ -714,6 +715,55 @@ void App::build_layout() {
                     }
                     light_detail_->setVisible(true);
                 });
+
+        // ── AMBIENT LIGHT ────────────────────────────────────────────────────
+        {
+            auto* amb_hdr = new QLabel("AMBIENT");
+            amb_hdr->setStyleSheet(
+                "color: #555; font-size: 10px; font-weight: bold;"
+                " padding: 6px 0 2px 0;");
+            lights_bl->addWidget(amb_hdr);
+
+            auto push_ambient = [this]() {
+                preview_widget_->set_ambient_light(
+                    QVector3D{live_ambient_r_, live_ambient_g_, live_ambient_b_},
+                    live_ambient_int_);
+            };
+
+            {
+                auto [s, _] = add_auto_row(lights_bl, "Red", 0, 255, 255,
+                    "Ambient: Red",
+                    [this, push_ambient](float v) { live_ambient_r_ = v; push_ambient(); });
+                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
+                    live_ambient_r_ = s->value() / 255.f; push_ambient();
+                });
+            }
+            {
+                auto [s, _] = add_auto_row(lights_bl, "Green", 0, 255, 255,
+                    "Ambient: Green",
+                    [this, push_ambient](float v) { live_ambient_g_ = v; push_ambient(); });
+                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
+                    live_ambient_g_ = s->value() / 255.f; push_ambient();
+                });
+            }
+            {
+                auto [s, _] = add_auto_row(lights_bl, "Blue", 0, 255, 255,
+                    "Ambient: Blue",
+                    [this, push_ambient](float v) { live_ambient_b_ = v; push_ambient(); });
+                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
+                    live_ambient_b_ = s->value() / 255.f; push_ambient();
+                });
+            }
+            {
+                auto [s, _] = add_auto_row(lights_bl, "Intensity", 0, 100, 3,
+                    "Ambient: Intensity",
+                    [this, push_ambient](float v) { live_ambient_int_ = v; push_ambient(); });
+                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
+                    live_ambient_int_ = s->value() / 100.f; push_ambient();
+                });
+            }
+            push_ambient();
+        }
 
         // ── 3D EFFECTS ───────────────────────────────────────────────────────
         auto* fx3d_bl = make_section(sl, "3D EFFECTS", false);
@@ -1481,6 +1531,10 @@ void App::build_layout() {
 
     root_splitter->addWidget(timeline_widget);
     root_splitter->setStretchFactor(1, 0);
+
+    // Push all lanes to the top; the stretch absorbs extra height when the
+    // scroll area's viewport is taller than the combined lane heights.
+    static_cast<QVBoxLayout*>(lanes_container_->layout())->addStretch(1);
 
 }
 

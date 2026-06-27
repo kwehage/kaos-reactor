@@ -554,6 +554,22 @@ void PreviewWidget::set_key_light(const Light3D& light) {
 
 void PreviewWidget::set_fill_light(const Light3D& light) {
     fill_light_base_ = light;
+    ubo_3d_.light2_dir[0] = light.direction.x();
+    ubo_3d_.light2_dir[1] = light.direction.y();
+    ubo_3d_.light2_dir[2] = light.direction.z();
+    ubo_3d_.light2_dir[3] = 0.f;
+    ubo_3d_.light2_color[0] = light.color.x();
+    ubo_3d_.light2_color[1] = light.color.y();
+    ubo_3d_.light2_color[2] = light.color.z();
+    ubo_3d_.light2_color[3] = light.intensity * effect_3d_.fill_light_intensity;
+    update();
+}
+
+void PreviewWidget::set_ambient_light(QVector3D color, float intensity) {
+    ubo_3d_.ambient[0] = color.x();
+    ubo_3d_.ambient[1] = color.y();
+    ubo_3d_.ambient[2] = color.z();
+    ubo_3d_.ambient[3] = intensity;
     update();
 }
 
@@ -739,7 +755,10 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
 
     QVector3D cam_pos = scene_3d_.camera.position();
 
-    Scene3DUBO base{};
+    // Start from ubo_3d_ so audio, audio2, fill light, emissive, params, and
+    // ambient are all current (set by set_frame_data / set_fill_light /
+    // set_ambient_light). Override only the per-frame computed fields below.
+    Scene3DUBO base = ubo_3d_;
     const float* md = model.constData(); std::copy(md, md + 16, base.model);
     const float* vd = view.constData();  std::copy(vd, vd + 16, base.view);
     const float* pd = proj.constData();  std::copy(pd, pd + 16, base.proj);
@@ -759,10 +778,15 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
     base.light_color[2] = scene_3d_.light.color.z();
     base.light_color[3] = scene_3d_.light.intensity;
 
-    base.audio[0] = ubo_3d_.audio[0];
-    base.audio[1] = ubo_3d_.audio[1];
-    base.audio[2] = ubo_3d_.audio[2];
-    base.audio[3] = ubo_3d_.audio[3];
+    // Recompute fill light intensity in case effect params changed since last
+    // set_frame_data call (e.g. slider moved while not playing).
+    base.light2_color[3] = fill_light_base_.intensity * effect_3d_.fill_light_intensity;
+
+    // Recompute effect params so slider changes take effect without audio.
+    base.params[0] = beat_pulse_smooth_ * effect_3d_.beat_pulse_amount;
+    base.params[1] = effect_3d_.disp_scale;
+    base.params[2] = effect_3d_.emissive_intensity;
+    base.params[3] = effect_3d_.treble_roughness;
 
     // Upload per-mesh UBOs (differ only in albedo/material).
     if (!gpu_meshes_.empty()) {

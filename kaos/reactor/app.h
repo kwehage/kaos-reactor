@@ -146,7 +146,11 @@ private:
     float live_scale_{1.f};
     float live_mat_r_{0.8f}, live_mat_g_{0.8f}, live_mat_b_{0.8f};
     float live_mat_metallic_{0.f}, live_mat_roughness_{0.5f};
-    // Light live values: [0]=key, [1]=fill (degrees and [0,1] colour/intensity)
+    // Ambient light live values
+    float live_ambient_r_{1.f}, live_ambient_g_{1.f}, live_ambient_b_{1.f};
+    float live_ambient_int_{0.03f};
+
+    // Light live values: [0]=directional 1, [1]=directional 2 (degrees and [0,1] colour/intensity)
     float live_light_az_[2]{135.f,  -135.f};
     float live_light_el_[2]{ 35.f,   -35.f};
     float live_light_r_[2] {  1.f,     1.f};

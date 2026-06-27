@@ -42,6 +42,7 @@ public:
     void set_material_override(bool active, const Material3D& mat);
     void set_key_light(const Light3D& light);
     void set_fill_light(const Light3D& light);
+    void set_ambient_light(QVector3D color, float intensity);
     void update_2d_params(const EffectParams& params);
 
     void begin_grab();
