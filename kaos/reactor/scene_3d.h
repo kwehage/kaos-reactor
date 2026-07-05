@@ -81,5 +81,6 @@ struct alignas(16) Scene3DUBO {
 static_assert(sizeof(Scene3DUBO) == 384);
 
 Mesh3D make_sphere(int sectors = 48, int stacks = 24);
+Mesh3D make_cube();
 
 } // namespace kaos::reactor

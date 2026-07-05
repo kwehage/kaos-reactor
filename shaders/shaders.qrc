@@ -6,5 +6,26 @@
         <file>composite.frag.qsb</file>
         <file>pbr.vert.qsb</file>
         <file>pbr.frag.qsb</file>
+        <file>particle_update.comp.qsb</file>
+        <file>particle.vert.qsb</file>
+        <file>particle.frag.qsb</file>
+        <file>fluid_predict.comp.qsb</file>
+        <file>fluid_grid_clear.comp.qsb</file>
+        <file>fluid_grid_insert.comp.qsb</file>
+        <file>fluid_density.comp.qsb</file>
+        <file>fluid_correct.comp.qsb</file>
+        <file>fluid_apply.comp.qsb</file>
+        <file>fluid_finalize.comp.qsb</file>
+        <file>fluid_depth.vert.qsb</file>
+        <file>fluid_depth.frag.qsb</file>
+        <file>fluid_blur.frag.qsb</file>
+        <file>fluid_surface.frag.qsb</file>
+        <file>fluid_billboard.frag.qsb</file>
+        <file>frustum_line.vert.qsb</file>
+        <file>frustum_line.frag.qsb</file>
+        <file>frustum_image.vert.qsb</file>
+        <file>frustum_image.frag.qsb</file>
+        <file>raytrace.comp.qsb</file>
+        <file>rt_blit.frag.qsb</file>
     </qresource>
 </RCC>

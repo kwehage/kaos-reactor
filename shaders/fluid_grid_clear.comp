@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 3) buffer GridCount { uint cell_count[]; };
+const uint GRID = 32u; const uint NCELLS = GRID*GRID*GRID;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= NCELLS) return;
+    cell_count[c] = 0u;
+}

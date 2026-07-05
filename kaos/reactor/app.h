@@ -2,8 +2,10 @@
 
 #include "kaos/reactor/audio_analysis.h"
 #include "kaos/reactor/automation_lane_widget.h"
+#include "kaos/reactor/color_auto_lane_widget.h"
 #include "kaos/reactor/effect_3d_params.h"
 #include "kaos/reactor/effect_params.h"
+#include "kaos/reactor/particle_params.h"
 #include "kaos/reactor/reorderable_effect_list.h"
 #include "kaos/reactor/scene_3d.h"
 
@@ -11,6 +13,7 @@
 #include <QMainWindow>
 #include <QString>
 #include <functional>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -20,10 +23,12 @@ QT_FORWARD_DECLARE_CLASS(QComboBox)
 QT_FORWARD_DECLARE_CLASS(QFrame)
 QT_FORWARD_DECLARE_CLASS(QLabel)
 QT_FORWARD_DECLARE_CLASS(QListWidget)
+QT_FORWARD_DECLARE_CLASS(QListWidgetItem)
 QT_FORWARD_DECLARE_CLASS(QMediaPlayer)
 QT_FORWARD_DECLARE_CLASS(QProgressDialog)
 QT_FORWARD_DECLARE_CLASS(QPushButton)
 QT_FORWARD_DECLARE_CLASS(QCheckBox)
+QT_FORWARD_DECLARE_CLASS(QColor)
 QT_FORWARD_DECLARE_CLASS(QSlider)
 QT_FORWARD_DECLARE_CLASS(QVideoFrame)
 QT_FORWARD_DECLARE_CLASS(QVideoSink)
@@ -32,6 +37,7 @@ QT_FORWARD_DECLARE_CLASS(QWidget)
 namespace kaos::reactor {
 
 class CinematicTargetWidget;
+class ImageOffsetWidget;
 class PreviewWidget;
 class VideoEncoder;
 class WaveformWidget;
@@ -46,6 +52,8 @@ public:
     void load_image(const QString& path);
     void load_audio(const QString& path);
     void load_video(const QString& path);
+
+    enum class ShadingMode { Raster, Raytraced };
 
 private slots:
     void open_audio();
@@ -84,7 +92,9 @@ private:
     QLabel*      time_label_{nullptr};
     QPushButton* play_button_{nullptr};
 
-    bool          render_3d_mode_{false};
+    bool          has_custom_scene_{false};
+    int           next_object_id_{1};
+    int           selected_object_id_{-1};
 
     QComboBox*    export_resolution_combo_{nullptr};
     QButtonGroup* export_fps_group_{nullptr};
@@ -93,14 +103,20 @@ private:
     QFrame*       aspect_display_{nullptr};
     QLabel*       aspect_ratio_label_{nullptr};
 
-    // Unified right panel
-    QWidget*      panel_3d_sections_{nullptr};
-    QPushButton*  fx2d_section_btn_{nullptr};
-    QWidget*      fx2d_body_{nullptr};
+    // Media staging area (IMAGES / VIDEO panel)
+    QListWidget*       media_browser_{nullptr};
+    QPushButton*       media_remove_btn_{nullptr};
+    ImageOffsetWidget* image_offset_widget_{nullptr};
+    QWidget*           image_pos_section_{nullptr};
 
     QFutureWatcher<AudioAnalysis>* analysis_watcher_{nullptr};
     QFutureWatcher<Scene3D>*       scene_watcher_{nullptr};
     QListWidget*                   asset_browser_{nullptr};
+    QListWidget*                   mesh_list_{nullptr};
+    QComboBox*                     mesh_shading_combo_{nullptr};
+    std::vector<Material3D>        mesh_materials_;
+    std::map<int, std::vector<Material3D>> object_materials_;
+    std::map<int, QStringList>             object_mesh_names_;
     AudioAnalysis  analysis_;
     QString        audio_path_;
     QString        image_path_;
@@ -122,17 +138,11 @@ private:
     QSlider* sl_yaw_{nullptr};
     QSlider* sl_roll_{nullptr};
     QSlider* sl_obj_scale_{nullptr};
-    QSlider* sl_mat_r_{nullptr};
-    QSlider* sl_mat_g_{nullptr};
-    QSlider* sl_mat_b_{nullptr};
     QSlider* sl_mat_metallic_{nullptr};
     QSlider* sl_mat_roughness_{nullptr};
     // light sliders (repopulated on light selection)
     QSlider* sl_light_az_{nullptr};
     QSlider* sl_light_el_{nullptr};
-    QSlider* sl_light_r_{nullptr};
-    QSlider* sl_light_g_{nullptr};
-    QSlider* sl_light_b_{nullptr};
     QSlider* sl_light_int_{nullptr};
     QLabel*  light_detail_title_{nullptr};
     // current values for both lights (index 0 = key, 1 = fill)
@@ -140,6 +150,13 @@ private:
         {QVector3D{0.577f, -0.577f, -0.577f}, QVector3D{1.f, 1.f, 1.f}, 3.f},
         {QVector3D{-0.577f, 0.577f, -0.577f}, QVector3D{1.f, 1.f, 1.f}, 1.f}
     };
+    // Color swatch buttons (show current color; click to pick)
+    QPushButton* mat_color_swatch_{nullptr};
+    QPushButton* light_color_swatch_{nullptr};
+    QPushButton* ambient_color_swatch_{nullptr};
+    // Per-light color automation
+    QCheckBox*           light_color_auto_cb_[2]{};
+    ColorAutoLaneWidget* light_color_lane_[2]{};
 
     // Live values for 3D params — updated by sliders or automation, used by push helpers.
     float live_pos_x_{0.f}, live_pos_y_{0.f}, live_pos_z_{0.f};
@@ -159,9 +176,9 @@ private:
     float live_light_b_[2] {  1.f,     1.f};
     float live_light_int_[2]{ 3.f,     1.f};
 
-    // Per-light automation checkboxes [param_idx 0-5][light_idx 0-1];
-    // only one light's column is visible at a time.
-    QCheckBox* light_param_auto_cb_[6][2]{};
+    // Per-light scalar automation checkboxes [param_idx 0-2][light_idx 0-1]:
+    // 0=azimuth, 1=elevation, 2=intensity. Color is handled separately.
+    QCheckBox* light_param_auto_cb_[3][2]{};
 
     CinematicTargetWidget* cinematic_target_widget_{nullptr};
     bool  cinematic_enabled_{false};
@@ -195,8 +212,18 @@ private:
         AutomationLaneWidget*      widget;
         QCheckBox*                 auto_cb;
         std::function<void(float)> apply;
+        bool is_mesh{false};  // true = mesh/primitive asset lanes (cleaned up on delete)
     };
     std::vector<Auto3DEntry> auto_3d_entries_;
+
+    struct ColorAutoEntry {
+        ColorAutoLaneWidget*               lane;
+        QCheckBox*                         auto_cb;
+        std::function<void(const QColor&)> apply;
+        bool is_ptl{false};   // true = particle-specific, cleaned up by build_ptl_body
+        bool is_mesh{false};  // true = mesh/primitive asset lane (cleaned up on delete)
+    };
+    std::vector<ColorAutoEntry> color_auto_entries_;
 
     QWidget* lanes_container_{nullptr};
     ReorderableEffectList* warp_list_{nullptr};
@@ -221,6 +248,34 @@ private:
     QCheckBox* cinematic_checkbox_{nullptr};
     QCheckBox* cinematic_reverse_checkbox_{nullptr};
     QSlider* cinematic_zoom_slider_{nullptr};
+
+    // Particle effects (multi-instance; pushed to preview_widget_ on any change)
+    static constexpr int kMaxParticleEffects = 10;
+    std::vector<ParticleParams> particle_effects_;
+    int  particle_selected_idx_{-1};
+
+    // Per-effect settings panel (rebuilt on selection change)
+    QWidget*     ptl_detail_{nullptr};
+    QWidget*     ptl_body_{nullptr};
+
+    // Global particle controls (live in 3D ASSETS section)
+    QComboBox*   particle_budget_combo_{nullptr};
+    QPushButton* load_ptl_btn_{nullptr};
+    QPushButton* load_prim_btn_{nullptr};
+
+    void build_ptl_body(int idx);
+    void push_particle_effects();
+    void apply_shading();
+    void show_preferences();
+
+    ShadingMode shading_mode_{ShadingMode::Raytraced};
+    bool        world_view_active_{false};
+
+    // Creates an item widget with type-icon + name + eye-toggle button.
+    // Stores visibility in item->data(Qt::UserRole+2); calls on_toggle(bool) on change.
+    QWidget* make_asset_eye_item(const QString& icon_txt, const QString& icon_style,
+                                 const QString& name_txt, QListWidgetItem* item,
+                                 std::function<void(bool)> on_toggle);
 };
 
 } // namespace kaos::reactor

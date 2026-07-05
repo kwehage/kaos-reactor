@@ -48,4 +48,35 @@ Mesh3D make_sphere(int sectors, int stacks) {
     return mesh;
 }
 
+Mesh3D make_cube() {
+    Mesh3D mesh;
+    mesh.name = "Cube";
+
+    // 6 faces: normal, right, up, corner at (0,0)
+    struct FaceDef { float nx, ny, nz, rx, ry, rz, ux, uy, uz, bx, by, bz; };
+    static const FaceDef kFaces[6] = {
+        { 0, 0, 1,  1, 0, 0,  0, 1, 0,  -0.5f,-0.5f, 0.5f}, // +Z front
+        { 0, 0,-1, -1, 0, 0,  0, 1, 0,   0.5f,-0.5f,-0.5f}, // -Z back
+        { 1, 0, 0,  0, 0,-1,  0, 1, 0,   0.5f,-0.5f, 0.5f}, // +X right
+        {-1, 0, 0,  0, 0, 1,  0, 1, 0,  -0.5f,-0.5f,-0.5f}, // -X left
+        { 0, 1, 0,  1, 0, 0,  0, 0,-1,  -0.5f, 0.5f, 0.5f}, // +Y top
+        { 0,-1, 0,  1, 0, 0,  0, 0, 1,  -0.5f,-0.5f,-0.5f}, // -Y bottom
+    };
+
+    for (const auto& f : kFaces) {
+        const uint32_t base = uint32_t(mesh.vertices.size());
+        for (int j = 0; j < 4; ++j) {
+            float s = (j & 1) ? 1.f : 0.f;
+            float t = (j & 2) ? 1.f : 0.f;
+            float px = f.bx + f.rx*s + f.ux*t;
+            float py = f.by + f.ry*s + f.uy*t;
+            float pz = f.bz + f.rz*s + f.uz*t;
+            mesh.vertices.push_back({px, py, pz, f.nx, f.ny, f.nz, s, t});
+        }
+        mesh.indices.insert(mesh.indices.end(),
+            {base, base+2, base+1, base+1, base+2, base+3});
+    }
+    return mesh;
+}
+
 } // namespace kaos::reactor

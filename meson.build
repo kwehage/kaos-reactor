@@ -85,6 +85,101 @@ pbr_frag_qsb = custom_target('pbr_frag_qsb',
   command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
 )
 
+particle_comp_qsb = custom_target('particle_comp_qsb',
+  input   : 'shaders/particle_update.comp',
+  output  : 'particle_update.comp.qsb',
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
+particle_vert_qsb = custom_target('particle_vert_qsb',
+  input   : 'shaders/particle.vert',
+  output  : 'particle.vert.qsb',
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
+particle_frag_qsb = custom_target('particle_frag_qsb',
+  input   : 'shaders/particle.frag',
+  output  : 'particle.frag.qsb',
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
+# ── PBF liquid solver compute passes ────────────────────────────────────────
+fluid_comp_targets = []
+foreach _name : ['fluid_predict', 'fluid_grid_clear', 'fluid_grid_insert',
+                 'fluid_density', 'fluid_correct', 'fluid_apply', 'fluid_finalize']
+  fluid_comp_targets += custom_target(_name + '_qsb',
+    input   : 'shaders' / (_name + '.comp'),
+    output  : _name + '.comp.qsb',
+    command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+
+# ── Screen-space fluid surface shaders ──────────────────────────────────────
+fluid_srf_depth_vert_qsb = custom_target('fluid_depth_vert_qsb',
+  input   : 'shaders/fluid_depth.vert',
+  output  : 'fluid_depth.vert.qsb',
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+fluid_srf_depth_frag_qsb = custom_target('fluid_depth_frag_qsb',
+  input   : 'shaders/fluid_depth.frag',
+  output  : 'fluid_depth.frag.qsb',
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+fluid_srf_blur_frag_qsb = custom_target('fluid_blur_frag_qsb',
+  input   : 'shaders/fluid_blur.frag',
+  output  : 'fluid_blur.frag.qsb',
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+fluid_srf_surface_frag_qsb = custom_target('fluid_surface_frag_qsb',
+  input   : 'shaders/fluid_surface.frag',
+  output  : 'fluid_surface.frag.qsb',
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+fluid_srf_billboard_frag_qsb = custom_target('fluid_billboard_frag_qsb',
+  input   : 'shaders/fluid_billboard.frag',
+  output  : 'fluid_billboard.frag.qsb',
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+fluid_srf_targets = [fluid_srf_depth_vert_qsb, fluid_srf_depth_frag_qsb,
+                     fluid_srf_blur_frag_qsb, fluid_srf_surface_frag_qsb,
+                     fluid_srf_billboard_frag_qsb]
+
+# ── Frustum wireframe + back-image shaders ───────────────────────────────────
+frustum_line_vert_qsb = custom_target('frustum_line_vert_qsb',
+  input   : 'shaders/frustum_line.vert',
+  output  : 'frustum_line.vert.qsb',
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+frustum_line_frag_qsb = custom_target('frustum_line_frag_qsb',
+  input   : 'shaders/frustum_line.frag',
+  output  : 'frustum_line.frag.qsb',
+  command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+)
+frustum_image_vert_qsb = custom_target('frustum_image_vert_qsb',
+  input   : 'shaders/frustum_image.vert',
+  output  : 'frustum_image.vert.qsb',
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+frustum_image_frag_qsb = custom_target('frustum_image_frag_qsb',
+  input   : 'shaders/frustum_image.frag',
+  output  : 'frustum_image.frag.qsb',
+  command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+)
+frustum_targets = [frustum_line_vert_qsb, frustum_line_frag_qsb,
+                   frustum_image_vert_qsb, frustum_image_frag_qsb]
+
+raytrace_comp_qsb = custom_target('raytrace_comp_qsb',
+  input   : 'shaders/raytrace.comp',
+  output  : 'raytrace.comp.qsb',
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
+rt_blit_frag_qsb = custom_target('rt_blit_frag_qsb',
+  input   : 'shaders/rt_blit.frag',
+  output  : 'rt_blit.frag.qsb',
+  command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
 # Copy the QRC into the build directory so rcc resolves the .qsb references
 # relative to the same directory where the generated shader bundles land.
 shader_qrc = configure_file(
@@ -97,7 +192,10 @@ shader_res = custom_target('shader_resources',
   input   : shader_qrc,
   output  : 'qrc_shaders.cpp',
   command : [rcc, '@INPUT@', '--name', 'shaders', '-o', '@OUTPUT@'],
-  depends : [vert_qsb, frag_qsb, composite_qsb, pbr_vert_qsb, pbr_frag_qsb],
+  depends : [vert_qsb, frag_qsb, composite_qsb, pbr_vert_qsb, pbr_frag_qsb,
+             particle_comp_qsb, particle_vert_qsb, particle_frag_qsb,
+             raytrace_comp_qsb, rt_blit_frag_qsb]
+            + fluid_comp_targets + fluid_srf_targets + frustum_targets,
 )
 
 # ── C++ sources ───────────────────────────────────────────────────────────────
@@ -108,11 +206,13 @@ sources = files(
   'kaos/reactor/audio_analyzer.cc',
   'kaos/reactor/automation_lane.cc',
   'kaos/reactor/automation_lane_widget.cc',
+  'kaos/reactor/color_auto_lane_widget.cc',
   'kaos/reactor/preview_widget.cc',
   'kaos/reactor/reorderable_effect_list.cc',
   'kaos/reactor/video_encoder.cc',
   'kaos/reactor/waveform_widget.cc',
   'kaos/reactor/cinematic_target_widget.cc',
+  'kaos/reactor/image_offset_widget.cc',
   'kaos/reactor/camera_controller.cc',
   'kaos/reactor/scene_3d.cc',
   'kaos/reactor/scene_loader.cc',
@@ -124,7 +224,9 @@ moc_files = qt6.preprocess(
                      'kaos/reactor/reorderable_effect_list.h',
                      'kaos/reactor/waveform_widget.h',
                      'kaos/reactor/cinematic_target_widget.h',
-                     'kaos/reactor/automation_lane_widget.h'],
+                     'kaos/reactor/image_offset_widget.h',
+                     'kaos/reactor/automation_lane_widget.h',
+                     'kaos/reactor/color_auto_lane_widget.h'],
   include_directories : inc,
   dependencies    : qt6_dep,
 )

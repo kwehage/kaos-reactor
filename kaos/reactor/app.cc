@@ -1,6 +1,7 @@
 #include "kaos/reactor/app.h"
 
 #include "kaos/reactor/cinematic_target_widget.h"
+#include "kaos/reactor/image_offset_widget.h"
 #include "kaos/reactor/audio_analyzer.h"
 #include "kaos/reactor/audio_file.h"
 #include "kaos/reactor/audio_frame_data.h"
@@ -45,15 +46,106 @@
 #include <QVideoSink>
 #include <QtConcurrent/QtConcurrent>
 
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QMimeData>
+
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+
+#include <QColorDialog>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QGroupBox>
+#include <QLineEdit>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <numeric>
+
+namespace {
+// Item type tags stored in Qt::UserRole on QListWidgetItem entries in asset_browser_.
+constexpr int kAssetMesh     = 0;   // loaded .gltf/.glb/.obj
+constexpr int kAssetPrim     = 1;   // built-in primitive (sphere)
+constexpr int kAssetParticle = 2;   // particle effect instance
+
+constexpr std::array<const char*, 28> kParticleModeNames = {
+    "Dust", "Lorenz", "Plasma", "Gravity Wells",
+    "Rössler", "Aizawa", "Thomas", "Halvorsen", "Dadras", "Chen-Lee",
+    "Wave Surface", "Magnetic Dipole", "Nebula", "Cloud/Fog",
+    "Fire", "Smoke", "Rain", "Snow", "Lightning", "Plasma Arc",
+    "Wormhole", "Black Hole", "Ice Plumes", "Galaxy", "Aurora",
+    "Electron", "Solar Plasma", "Liquid"
+};
+} // namespace
+
+// Container that constrains a single child widget to a fixed aspect ratio,
+// centering it and leaving black bars when the container's own AR differs.
+class AspectContainer : public QWidget {
+public:
+    AspectContainer(QWidget* child, float ar, QWidget* parent = nullptr)
+        : QWidget(parent), child_(child), ar_(ar) {
+        child_->setParent(this);
+        QPalette pal = palette();
+        pal.setColor(QPalette::Window, Qt::black);
+        setPalette(pal);
+        setAutoFillBackground(true);
+    }
+    void set_ar(float ar) { ar_ = ar; relayout(); }
+protected:
+    void resizeEvent(QResizeEvent*) override { relayout(); }
+private:
+    void relayout() {
+        if (ar_ <= 0.f || !child_) return;
+        const float cw = float(width()), ch = float(height());
+        float fw, fh;
+        if (cw / ch > ar_) { fh = ch; fw = fh * ar_; }
+        else                { fw = cw; fh = fw / ar_; }
+        child_->setGeometry(int((cw - fw) * .5f), int((ch - fh) * .5f),
+                            int(fw), int(fh));
+    }
+    QWidget* child_;
+    float    ar_;
+};
+
+// Event filter that accepts image/video drops on any widget.
+class MediaDropFilter : public QObject {
+public:
+    using Handler = std::function<void(const QString&)>;
+
+    MediaDropFilter(QObject* parent, Handler handler)
+        : QObject(parent), handler_(std::move(handler)) {}
+
+    bool eventFilter(QObject* /*obj*/, QEvent* event) override {
+        if (event->type() == QEvent::DragEnter
+                || event->type() == QEvent::DragMove) {
+            auto* e = static_cast<QDragMoveEvent*>(event);
+            if (e->mimeData()->hasUrls()) {
+                e->acceptProposedAction();
+                return true;
+            }
+        } else if (event->type() == QEvent::Drop) {
+            auto* e = static_cast<QDropEvent*>(event);
+            if (e->mimeData()->hasUrls()) {
+                for (const auto& url : e->mimeData()->urls()) {
+                    if (!url.isLocalFile()) continue;
+                    handler_(url.toLocalFile());
+                    break;
+                }
+                e->acceptProposedAction();
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    Handler handler_;
+};
 
 namespace kaos::reactor {
 
@@ -108,6 +200,64 @@ App::App(QWidget* parent) : QMainWindow(parent) {
     statusBar()->showMessage("Ready");
 }
 
+void App::apply_shading() {
+    using RM = PreviewWidget::RenderMode;
+    // World view keeps rasterization — the frustum wireframe overlay is rasterized.
+    if (!world_view_active_ && shading_mode_ == ShadingMode::Raytraced)
+        preview_widget_->set_render_mode(RM::kRaytraced);
+    else
+        preview_widget_->set_render_mode(RM::k3D);
+}
+
+void App::show_preferences() {
+    auto* dlg = new QDialog(this);
+    dlg->setWindowTitle("Preferences");
+    dlg->setFixedSize(340, 160);
+    dlg->setStyleSheet(
+        "QDialog { background: #1e1e1e; }"
+        "QGroupBox { color: #aaa; border: 1px solid #333; border-radius: 4px;"
+        "            margin-top: 8px; padding: 8px 12px 8px 12px; }"
+        "QGroupBox::title { subcontrol-origin: margin; left: 8px;"
+        "                   color: #888; font-size: 11px; }"
+        "QRadioButton { color: #ccc; spacing: 6px; }"
+        "QRadioButton::indicator { width: 14px; height: 14px; }"
+        "QPushButton { background: #2a2a2a; color: #ccc; border: 1px solid #444;"
+        "              border-radius: 3px; padding: 4px 16px; }"
+        "QPushButton:hover { background: #333; }"
+        "QPushButton:pressed { background: #1a1a1a; }");
+
+    auto* layout = new QVBoxLayout(dlg);
+    layout->setContentsMargins(16, 12, 16, 12);
+    layout->setSpacing(10);
+
+    auto* shading_group = new QGroupBox("Shading", dlg);
+    auto* g_layout      = new QVBoxLayout(shading_group);
+    g_layout->setSpacing(6);
+
+    auto* raster_rb = new QRadioButton("Rasterized", shading_group);
+    auto* rt_rb     = new QRadioButton("Ray-traced  —  path tracing with shadows & reflections",
+                                       shading_group);
+    raster_rb->setChecked(shading_mode_ == ShadingMode::Raster);
+    rt_rb->setChecked(shading_mode_ == ShadingMode::Raytraced);
+
+    g_layout->addWidget(raster_rb);
+    g_layout->addWidget(rt_rb);
+    layout->addWidget(shading_group);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
+    buttons->setStyleSheet("QPushButton { min-width: 64px; }");
+    layout->addWidget(buttons);
+
+    connect(buttons, &QDialogButtonBox::accepted, dlg, [this, dlg, rt_rb]() {
+        shading_mode_ = rt_rb->isChecked() ? ShadingMode::Raytraced : ShadingMode::Raster;
+        apply_shading();
+        dlg->accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+
+    dlg->exec();
+}
+
 void App::build_menu() {
     auto* file_menu = menuBar()->addMenu("&File");
 
@@ -145,33 +295,9 @@ void App::build_menu() {
     file_menu->addSeparator();
     file_menu->addAction("Quit", qApp, &QApplication::quit);
 
-    auto* edit_menu = menuBar()->addMenu("&Edit");
-    auto* mode_menu = edit_menu->addMenu("Render Mode");
-    auto* mode_2d   = mode_menu->addAction("2D");
-    auto* mode_3d   = mode_menu->addAction("3D");
-    mode_2d->setCheckable(true);
-    mode_3d->setCheckable(true);
-    mode_2d->setChecked(true);
-    mode_2d->setShortcut(QKeySequence("Ctrl+1"));
-    mode_3d->setShortcut(QKeySequence("Ctrl+2"));
-    connect(mode_2d, &QAction::triggered, this, [this, mode_2d, mode_3d]() {
-        render_3d_mode_ = false;
-        mode_2d->setChecked(true);
-        mode_3d->setChecked(false);
-        preview_widget_->set_render_mode(PreviewWidget::RenderMode::k2D);
-        panel_3d_sections_->setVisible(false);
-        fx2d_section_btn_->setVisible(false);
-        fx2d_body_->setVisible(true);
-    });
-    connect(mode_3d, &QAction::triggered, this, [this, mode_2d, mode_3d]() {
-        render_3d_mode_ = true;
-        mode_2d->setChecked(false);
-        mode_3d->setChecked(true);
-        preview_widget_->set_render_mode(PreviewWidget::RenderMode::k3D);
-        panel_3d_sections_->setVisible(true);
-        fx2d_section_btn_->setVisible(true);
-        fx2d_body_->setVisible(fx2d_section_btn_->isChecked());
-    });
+    auto* edit_menu    = menuBar()->addMenu("&Edit");
+    auto* prefs_action = edit_menu->addAction("Preferences...");
+    connect(prefs_action, &QAction::triggered, this, &App::show_preferences);
 }
 
 void App::build_layout() {
@@ -198,12 +324,12 @@ void App::build_layout() {
     auto* main_splitter = new QSplitter(Qt::Horizontal, central_widget);
     main_splitter->setHandleWidth(1);
 
-    preview_widget_ = new PreviewWidget(main_splitter);
-    preview_widget_->setMinimumSize(640, 360);
+    preview_widget_ = new PreviewWidget();
     preview_widget_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    connect(preview_widget_, &PreviewWidget::image_dropped, this, &App::load_image);
+    auto* preview_container = new AspectContainer(preview_widget_, 16.f / 9.f);
+    preview_container->setMinimumSize(640, 360);
+    preview_container->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     connect(preview_widget_, &PreviewWidget::audio_dropped, this, &App::load_audio);
-    connect(preview_widget_, &PreviewWidget::video_dropped, this, &App::load_video);
     connect(preview_widget_, &PreviewWidget::asset_3d_dropped, this, &App::load_3d_asset);
 
     // ── Shared panel styles and helpers ─────────────────────────────────
@@ -231,7 +357,7 @@ void App::build_layout() {
         "QPushButton:checked { color: #ccc; }";
 
     auto make_section = [&](QVBoxLayout* parent, const char* title, bool expanded) -> QVBoxLayout* {
-        auto* btn = new QPushButton(title);
+        auto* btn = new QPushButton(expanded ? QString("▾ ") + title : QString("▸ ") + title);
         btn->setCheckable(true);
         btn->setChecked(expanded);
         btn->setFlat(true);
@@ -244,6 +370,10 @@ void App::build_layout() {
         body->setVisible(expanded);
         parent->addWidget(body);
         connect(btn, &QPushButton::toggled, body, &QWidget::setVisible);
+        connect(btn, &QPushButton::toggled, btn,
+                [btn, t = QString(title)](bool checked) {
+                    btn->setText(checked ? "▾ " + t : "▸ " + t);
+                });
         return bl;
     };
 
@@ -255,21 +385,45 @@ void App::build_layout() {
         bl->addWidget(lbl);
     };
 
-    // ── 3D Panel Sections ─────────────────────────────────────────────────
-    panel_3d_sections_ = new QWidget();
-    panel_3d_sections_->setVisible(false);
+    // ── Right panel: unified 2D + 3D sections ────────────────────────────
+    auto* right_panel = new QWidget();
+    auto* panel_vbox  = new QVBoxLayout(right_panel);
+    panel_vbox->setContentsMargins(0, 0, 0, 0);
+    panel_vbox->setSpacing(0);
     {
-        auto* sl = new QVBoxLayout(panel_3d_sections_);
-        sl->setContentsMargins(0, 0, 0, 0);
-        sl->setSpacing(0);
+        auto* sl = panel_vbox;
 
         const char* auto_style =
             "QCheckBox { color: #555; font-size: 9px; }"
             "QCheckBox::indicator { width: 10px; height: 10px; }";
 
         // Creates a lane in the timeline and registers it in auto_3d_entries_.
+        // Paints a swatch button with the given RGB color.
+        auto set_swatch_color = [](QPushButton* sw, float r, float g, float b) {
+            const QString hex = QColor::fromRgbF(r, g, b).name();
+            sw->setStyleSheet(
+                QString("background: %1; border: 1px solid #555; border-radius: 3px;")
+                    .arg(hex));
+        };
+
+        // Creates a ColorAutoLaneWidget in the timeline panel.
+        auto make_color_lane = [&](const QString& lbl, QCheckBox* auto_cb,
+                                   std::function<void(const QColor&)> apply_fn,
+                                   bool is_ptl = false,
+                                   bool is_mesh = false) -> ColorAutoLaneWidget* {
+            auto* lane = new ColorAutoLaneWidget(lbl, lanes_container_);
+            lane->setVisible(false);
+            static_cast<QVBoxLayout*>(lanes_container_->layout())->addWidget(lane);
+            connect(lane, &ColorAutoLaneWidget::lane_changed, this, [this]() {
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            color_auto_entries_.push_back({lane, auto_cb, std::move(apply_fn), is_ptl, is_mesh});
+            return lane;
+        };
+
         auto make_3d_lane = [&](const QString& lbl, QCheckBox* auto_cb,
-                                std::function<void(float)> apply_fn)
+                                std::function<void(float)> apply_fn,
+                                bool is_mesh = false)
                                 -> AutomationLaneWidget* {
             auto* lane = new AutomationLaneWidget(lbl, lanes_container_);
             lane->setVisible(false);
@@ -277,46 +431,175 @@ void App::build_layout() {
             connect(lane, &AutomationLaneWidget::lane_changed, this, [this]() {
                 update_time_label(static_cast<int>(media_player_->position()));
             });
-            auto_3d_entries_.push_back({lane, auto_cb, std::move(apply_fn)});
+            auto_3d_entries_.push_back({lane, auto_cb, std::move(apply_fn), is_mesh});
             return lane;
         };
 
         // Adds label | slider | auto_cb row; wires auto_cb to disable slider and
         // show lane; returns {slider, auto_cb}.
+        // disp_scale: multiplied by the raw integer slider value for display.
+        // disp_dec:   decimal places shown in the text box.
         auto add_auto_row = [&](QVBoxLayout* bl, const char* name,
                                 int min_v, int max_v, int def_v,
                                 const QString& lane_lbl,
-                                std::function<void(float)> apply_fn)
+                                std::function<void(float)> apply_fn,
+                                double disp_scale = 1.0, int disp_dec = 0,
+                                bool is_mesh = false)
                                 -> std::pair<QSlider*, QCheckBox*> {
             auto* row_layout = new QHBoxLayout();
+            row_layout->setContentsMargins(0, 0, 0, 0);
+            row_layout->setSpacing(3);
             auto* label = new QLabel(name);
-            label->setFixedWidth(84);
+            label->setFixedWidth(70);
             label->setStyleSheet("color: #aaa; font-size: 11px;");
             auto* slider = new QSlider(Qt::Horizontal);
             slider->setRange(min_v, max_v);
             slider->setValue(def_v);
             slider->setStyleSheet(slider_style);
+            auto* edit = new QLineEdit();
+            edit->setFixedWidth(44);
+            edit->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            edit->setStyleSheet(
+                "QLineEdit { background: #181818; color: #ccc; border: 1px solid #333;"
+                " font-size: 10px; padding: 1px 2px; }"
+                "QLineEdit:disabled { color: #555; border-color: #222; }");
+            auto fmt_val = [disp_scale, disp_dec](int v) -> QString {
+                return disp_dec > 0
+                    ? QString::number(v * disp_scale, 'f', disp_dec)
+                    : QString::number(int(v * disp_scale));
+            };
+            edit->setText(fmt_val(def_v));
             auto* auto_cb = new QCheckBox("Auto");
             auto_cb->setStyleSheet(auto_style);
-            auto_cb->setFixedWidth(46);
+            auto_cb->setFixedWidth(40);
             row_layout->addWidget(label);
-            row_layout->addWidget(slider);
+            row_layout->addWidget(slider, 1);
+            row_layout->addWidget(edit);
             row_layout->addWidget(auto_cb);
             bl->addLayout(row_layout);
 
-            auto* lane = make_3d_lane(lane_lbl, auto_cb, std::move(apply_fn));
+            // Slider → text box (skip update while user is typing).
+            connect(slider, &QSlider::valueChanged, edit,
+                    [edit, fmt_val](int v) {
+                        if (!edit->hasFocus()) edit->setText(fmt_val(v));
+                    });
+            // Text box → slider on commit.
+            connect(edit, &QLineEdit::editingFinished, slider,
+                    [edit, slider, min_v, max_v, disp_scale, fmt_val]() {
+                        bool ok;
+                        double fv = edit->text().toDouble(&ok);
+                        if (!ok) { edit->setText(fmt_val(slider->value())); return; }
+                        int iv = std::clamp(int(std::round(fv / disp_scale)), min_v, max_v);
+                        slider->setValue(iv);   // fires valueChanged → updates edit
+                    });
+
+            auto* lane = make_3d_lane(lane_lbl, auto_cb, std::move(apply_fn), is_mesh);
 
             connect(auto_cb, &QCheckBox::toggled, this,
-                    [this, slider, lane](bool checked) {
+                    [this, slider, edit, lane](bool checked) {
                         slider->setEnabled(!checked);
+                        edit->setEnabled(!checked);
                         lane->setVisible(checked);
                         update_time_label(static_cast<int>(media_player_->position()));
                     });
             return {slider, auto_cb};
         };
 
-        // ── ASSETS ──────────────────────────────────────────────────────────
-        auto* assets_bl = make_section(sl, "ASSETS", true);
+        // ── IMAGES / VIDEO ──────────────────────────────────────────────────
+        {
+            auto* media_bl = make_section(sl, "IMAGES / VIDEO", false);
+
+            media_browser_ = new QListWidget();
+            media_browser_->setStyleSheet(
+                "QListWidget { background: #1a1a1a; border: 1px solid #2a2a2a;"
+                " color: #ccc; font-size: 11px; }"
+                "QListWidget::item:selected { background: #2e2e2e; }");
+            media_browser_->setMaximumHeight(80);
+            media_browser_->setAcceptDrops(true);  // propagates to viewport via QAbstractScrollArea
+            media_bl->addWidget(media_browser_);
+
+            auto* drop_filter = new MediaDropFilter(media_browser_,
+                [this](const QString& path) {
+                    static const QSet<QString> vid_exts{
+                        "mp4", "mkv", "avi", "mov", "webm", "wmv"};
+                    if (vid_exts.contains(QFileInfo(path).suffix().toLower()))
+                        load_video(path);
+                    else
+                        load_image(path);
+                });
+            // Drag events on QAbstractItemView arrive at the internal viewport widget.
+            // Our filter must be installed there (and runs first — LIFO — before
+            // QAbstractScrollArea's own filter, which would reject with NoDragDrop).
+            media_browser_->viewport()->installEventFilter(drop_filter);
+
+            auto* load_media_btn = new QPushButton("Load Image/Video...");
+            media_remove_btn_    = new QPushButton("Remove");
+            load_media_btn->setStyleSheet(btn_style);
+            media_remove_btn_->setStyleSheet(btn_style);
+            media_remove_btn_->setEnabled(false);
+            auto* media_btn_row = new QHBoxLayout();
+            media_btn_row->addWidget(load_media_btn);
+            media_btn_row->addWidget(media_remove_btn_);
+            media_bl->addLayout(media_btn_row);
+
+            connect(load_media_btn, &QPushButton::clicked, this, [this]() {
+                QString path = QFileDialog::getOpenFileName(this, "Load Image or Video", {},
+                    "Media Files (*.png *.jpg *.jpeg *.bmp *.tiff *.tif "
+                    "*.mp4 *.mkv *.avi *.mov *.webm *.wmv)",
+                    nullptr, QFileDialog::DontUseNativeDialog);
+                if (path.isEmpty()) return;
+                static const QSet<QString> vid_exts{
+                    "mp4", "mkv", "avi", "mov", "webm", "wmv"};
+                if (vid_exts.contains(QFileInfo(path).suffix().toLower()))
+                    load_video(path);
+                else
+                    load_image(path);
+            });
+            connect(media_remove_btn_, &QPushButton::clicked, this, [this]() {
+                if (has_video_) {
+                    video_player_->stop();
+                    has_video_ = false;
+                }
+                preview_widget_->set_image(QImage{});
+                image_path_.clear();
+                video_path_.clear();
+                media_browser_->clear();
+                media_remove_btn_->setEnabled(false);
+                if (image_pos_section_) image_pos_section_->setVisible(false);
+            });
+            connect(media_browser_, &QListWidget::itemSelectionChanged, this, [this]() {
+                media_remove_btn_->setEnabled(media_browser_->currentItem() != nullptr);
+            });
+
+            // ── Image position / crop section ────────────────────────────────
+            auto* pos_section = new QWidget();
+            image_pos_section_ = pos_section;
+            pos_section->setVisible(false);
+            auto* pos_layout = new QVBoxLayout(pos_section);
+            pos_layout->setContentsMargins(0, 4, 0, 0);
+            pos_layout->setSpacing(4);
+
+            image_offset_widget_ = new ImageOffsetWidget();
+            pos_layout->addWidget(image_offset_widget_);
+
+            auto* reset_btn = new QPushButton("Reset Position");
+            reset_btn->setStyleSheet(btn_style);
+            reset_btn->setFixedHeight(22);
+            pos_layout->addWidget(reset_btn);
+            media_bl->addWidget(pos_section);
+
+            connect(image_offset_widget_, &ImageOffsetWidget::position_changed,
+                    this, [this](float px, float py, float zoom) {
+                        preview_widget_->set_image_position(px, py, zoom);
+                    });
+            connect(reset_btn, &QPushButton::clicked, this, [this]() {
+                image_offset_widget_->set_position(0.f, 0.f, 1.f);
+                preview_widget_->set_image_position(0.f, 0.f, 1.f);
+            });
+        }
+
+        // ── 3D ASSETS ────────────────────────────────────────────────────────
+        auto* assets_bl = make_section(sl, "3D ASSETS", false);
 
         asset_browser_ = new QListWidget();
         asset_browser_->setStyleSheet(
@@ -324,7 +607,18 @@ void App::build_layout() {
             " color: #ccc; font-size: 11px; }"
             "QListWidget::item:selected { background: #2e2e2e; }");
         asset_browser_->setMaximumHeight(150);
+        asset_browser_->setAcceptDrops(true);
         assets_bl->addWidget(asset_browser_);
+
+        {
+            auto* asset_drop = new MediaDropFilter(asset_browser_,
+                [this](const QString& path) {
+                    static const QSet<QString> asset_exts{"gltf", "glb", "obj"};
+                    if (asset_exts.contains(QFileInfo(path).suffix().toLower()))
+                        load_3d_asset(path);
+                });
+            asset_browser_->viewport()->installEventFilter(asset_drop);
+        }
 
         auto* load_btn   = new QPushButton("Load Asset...");
         auto* remove_btn = new QPushButton("Remove");
@@ -336,9 +630,48 @@ void App::build_layout() {
         asset_btn_row->addWidget(remove_btn);
         assets_bl->addLayout(asset_btn_row);
 
+        // Particle effect + primitive loader buttons.
+        load_ptl_btn_  = new QPushButton("Load Particle Effect...");
+        load_prim_btn_ = new QPushButton("Load Primitive...");
+        load_ptl_btn_->setStyleSheet(btn_style);
+        load_prim_btn_->setStyleSheet(btn_style);
+        auto* extra_btn_row = new QHBoxLayout();
+        extra_btn_row->addWidget(load_ptl_btn_);
+        extra_btn_row->addWidget(load_prim_btn_);
+        assets_bl->addLayout(extra_btn_row);
+
         asset_detail_ = new QWidget();
         assets_bl->addWidget(asset_detail_);
         asset_detail_->setVisible(false);
+
+        // Per-effect particle settings panel (shown/rebuilt when a particle item is selected).
+        ptl_detail_ = new QWidget();
+        ptl_detail_->setVisible(false);
+        auto* ptl_outer = new QVBoxLayout(ptl_detail_);
+        ptl_outer->setContentsMargins(0, 0, 0, 0);
+        ptl_outer->setSpacing(0);
+        assets_bl->addWidget(ptl_detail_);
+
+        // Global particle budget — lives in ptl_detail_ so it's only shown for particles.
+        {
+            auto* brow = new QWidget;
+            auto* bl   = new QHBoxLayout(brow);
+            bl->setContentsMargins(0, 2, 0, 2);
+            bl->addWidget(new QLabel("Max Particles"));
+            particle_budget_combo_ = new QComboBox;
+            particle_budget_combo_->addItem("16 MB (256K)",  qint64(16)  << 20);
+            particle_budget_combo_->addItem("32 MB (512K)",  qint64(32)  << 20);
+            particle_budget_combo_->addItem("64 MB (1.0M)",  qint64(64)  << 20);
+            particle_budget_combo_->addItem("128 MB (2.1M)", qint64(128) << 20);
+            particle_budget_combo_->addItem("256 MB (4.2M)", qint64(256) << 20);
+            bl->addWidget(particle_budget_combo_, 1);
+            ptl_outer->addWidget(brow);
+            connect(particle_budget_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                    this, [this](int) {
+                preview_widget_->set_particle_budget_bytes(
+                    particle_budget_combo_->currentData().toLongLong());
+            });
+        }
         {
             auto* dl = new QVBoxLayout(asset_detail_);
             dl->setContentsMargins(0, 4, 0, 0);
@@ -357,45 +690,51 @@ void App::build_layout() {
             };
 
             auto push_material = [this]() {
+                // For single-mesh objects (primitives, single-mesh OBJs) mesh_list_
+                // is hidden and currentRow() returns -1; treat that as mesh 0.
+                int idx = mesh_list_ ? mesh_list_->currentRow() : 0;
+                if (idx < 0) idx = 0;
                 Material3D mat;
                 mat.albedo    = QVector3D{live_mat_r_, live_mat_g_, live_mat_b_};
                 mat.metallic  = live_mat_metallic_;
                 mat.roughness = live_mat_roughness_;
-                preview_widget_->set_material_override(true, mat);
+                if (idx < int(mesh_materials_.size()))
+                    mesh_materials_[idx] = mat;
+                preview_widget_->set_mesh_material(idx, mat);
             };
 
             sub_hdr(dl, "POSITION");
             {
-                auto [s, _] = add_auto_row(dl, "X", -1000, 1000, 0, "Asset: Position X",
+                auto [s, _] = add_auto_row(dl, "X", -100, 100, 0, "Asset: Position X",
                     [this, push_transform](float v) {
                         live_pos_x_ = -100.f + v * 200.f;
                         push_transform();
-                    });
+                    }, 1.0, 0, true);
                 sl_pos_x_ = s;
                 connect(s, &QSlider::valueChanged, this, [this, s, push_transform](int) {
-                    live_pos_x_ = s->value() / 10.f; push_transform();
+                    live_pos_x_ = float(s->value()); push_transform();
                 });
             }
             {
-                auto [s, _] = add_auto_row(dl, "Y", -1000, 1000, 0, "Asset: Position Y",
+                auto [s, _] = add_auto_row(dl, "Y", -100, 100, 0, "Asset: Position Y",
                     [this, push_transform](float v) {
                         live_pos_y_ = -100.f + v * 200.f;
                         push_transform();
-                    });
+                    }, 1.0, 0, true);
                 sl_pos_y_ = s;
                 connect(s, &QSlider::valueChanged, this, [this, s, push_transform](int) {
-                    live_pos_y_ = s->value() / 10.f; push_transform();
+                    live_pos_y_ = float(s->value()); push_transform();
                 });
             }
             {
-                auto [s, _] = add_auto_row(dl, "Z", -1000, 1000, 0, "Asset: Position Z",
+                auto [s, _] = add_auto_row(dl, "Z", -100, 100, 0, "Asset: Position Z",
                     [this, push_transform](float v) {
                         live_pos_z_ = -100.f + v * 200.f;
                         push_transform();
-                    });
+                    }, 1.0, 0, true);
                 sl_pos_z_ = s;
                 connect(s, &QSlider::valueChanged, this, [this, s, push_transform](int) {
-                    live_pos_z_ = s->value() / 10.f; push_transform();
+                    live_pos_z_ = float(s->value()); push_transform();
                 });
             }
 
@@ -405,7 +744,7 @@ void App::build_layout() {
                     [this, push_transform](float v) {
                         live_pitch_ = -180.f + v * 360.f;
                         push_transform();
-                    });
+                    }, 1.0, 0, true);
                 sl_pitch_ = s;
                 connect(s, &QSlider::valueChanged, this, [this, s, push_transform](int) {
                     live_pitch_ = float(s->value()); push_transform();
@@ -416,7 +755,7 @@ void App::build_layout() {
                     [this, push_transform](float v) {
                         live_yaw_ = -180.f + v * 360.f;
                         push_transform();
-                    });
+                    }, 1.0, 0, true);
                 sl_yaw_ = s;
                 connect(s, &QSlider::valueChanged, this, [this, s, push_transform](int) {
                     live_yaw_ = float(s->value()); push_transform();
@@ -427,7 +766,7 @@ void App::build_layout() {
                     [this, push_transform](float v) {
                         live_roll_ = -180.f + v * 360.f;
                         push_transform();
-                    });
+                    }, 1.0, 0, true);
                 sl_roll_ = s;
                 connect(s, &QSlider::valueChanged, this, [this, s, push_transform](int) {
                     live_roll_ = float(s->value()); push_transform();
@@ -440,54 +779,89 @@ void App::build_layout() {
                     [this, push_transform](float v) {
                         live_scale_ = 0.01f + v * 9.99f;  // [0,1] → [0.01, 10]
                         push_transform();
-                    });
+                    }, 0.01, 2, true);
                 sl_obj_scale_ = s;
                 connect(s, &QSlider::valueChanged, this, [this, s, push_transform](int) {
                     live_scale_ = s->value() / 100.f; push_transform();
                 });
             }
 
+            sub_hdr(dl, "SHADING");
+            {
+                auto* row = new QWidget();
+                auto* rl  = new QHBoxLayout(row);
+                rl->setContentsMargins(0, 0, 0, 0);
+                rl->setSpacing(6);
+                rl->addWidget(new QLabel("Normal mode:"));
+                mesh_shading_combo_ = new QComboBox();
+                mesh_shading_combo_->addItem("Phong (Smooth)");
+                mesh_shading_combo_->addItem("Flat");
+                mesh_shading_combo_->setCurrentIndex(0);
+                connect(mesh_shading_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                        this, [this](int idx) {
+                    if (selected_object_id_ < 0) return;
+                    preview_widget_->set_mesh_flat_shading(selected_object_id_, idx == 1);
+                });
+                rl->addWidget(mesh_shading_combo_, 1);
+                dl->addWidget(row);
+            }
+
             sub_hdr(dl, "MATERIAL");
-            live_mat_r_ = 204.f / 255.f;
-            live_mat_g_ = 204.f / 255.f;
-            live_mat_b_ = 204.f / 255.f;
-            live_mat_metallic_  = 20.f / 100.f;
-            live_mat_roughness_ = 60.f / 100.f;
+            mesh_list_ = new QListWidget;
+            mesh_list_->setMaximumHeight(72);
+            mesh_list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            dl->addWidget(mesh_list_);
+            // Material albedo — color swatch replaces separate R/G/B sliders.
             {
-                auto [s, _] = add_auto_row(dl, "Red", 0, 255, 204, "Asset: Material Red",
-                    [this, push_material](float v) {
-                        live_mat_r_ = v; push_material();
-                    });
-                sl_mat_r_ = s;
-                connect(s, &QSlider::valueChanged, this, [this, s, push_material](int) {
-                    live_mat_r_ = s->value() / 255.f; push_material();
+                auto* row = new QWidget();
+                auto* rl  = new QHBoxLayout(row);
+                rl->setContentsMargins(0, 0, 0, 0);
+                rl->setSpacing(4);
+                mat_color_swatch_ = new QPushButton();
+                mat_color_swatch_->setFixedSize(80, 22);
+                set_swatch_color(mat_color_swatch_, live_mat_r_, live_mat_g_, live_mat_b_);
+                auto* auto_cb = new QCheckBox("Auto");
+                auto_cb->setStyleSheet("color: #888; font-size: 10px;");
+                auto_cb->setFixedWidth(48);
+                auto* mat_color_lane = make_color_lane("Material: Color", auto_cb,
+                    [this, push_material, set_swatch_color](const QColor& c) {
+                        live_mat_r_ = float(c.redF());
+                        live_mat_g_ = float(c.greenF());
+                        live_mat_b_ = float(c.blueF());
+                        if (mat_color_swatch_)
+                            set_swatch_color(mat_color_swatch_, live_mat_r_, live_mat_g_, live_mat_b_);
+                        push_material();
+                    }, false, true);
+                connect(mat_color_swatch_, &QPushButton::clicked, this,
+                        [this, auto_cb, push_material, set_swatch_color]() {
+                    if (auto_cb->isChecked()) return;
+                    QColorDialog dlg(this);
+                    dlg.setOption(QColorDialog::DontUseNativeDialog);
+                    dlg.setCurrentColor(
+                        QColor::fromRgbF(live_mat_r_, live_mat_g_, live_mat_b_));
+                    if (dlg.exec() != QDialog::Accepted) return;
+                    const QColor c = dlg.selectedColor();
+                    live_mat_r_ = float(c.redF());
+                    live_mat_g_ = float(c.greenF());
+                    live_mat_b_ = float(c.blueF());
+                    set_swatch_color(mat_color_swatch_, live_mat_r_, live_mat_g_, live_mat_b_);
+                    push_material();
                 });
-            }
-            {
-                auto [s, _] = add_auto_row(dl, "Green", 0, 255, 204, "Asset: Material Green",
-                    [this, push_material](float v) {
-                        live_mat_g_ = v; push_material();
-                    });
-                sl_mat_g_ = s;
-                connect(s, &QSlider::valueChanged, this, [this, s, push_material](int) {
-                    live_mat_g_ = s->value() / 255.f; push_material();
+                connect(auto_cb, &QCheckBox::toggled, this,
+                        [this, mat_color_lane](bool on) {
+                    mat_color_lane->setVisible(on);
+                    mat_color_swatch_->setEnabled(!on);
+                    update_time_label(static_cast<int>(media_player_->position()));
                 });
-            }
-            {
-                auto [s, _] = add_auto_row(dl, "Blue", 0, 255, 204, "Asset: Material Blue",
-                    [this, push_material](float v) {
-                        live_mat_b_ = v; push_material();
-                    });
-                sl_mat_b_ = s;
-                connect(s, &QSlider::valueChanged, this, [this, s, push_material](int) {
-                    live_mat_b_ = s->value() / 255.f; push_material();
-                });
+                rl->addWidget(mat_color_swatch_, 1);
+                rl->addWidget(auto_cb);
+                dl->addWidget(row);
             }
             {
                 auto [s, _] = add_auto_row(dl, "Metallic", 0, 100, 20, "Asset: Metallic",
                     [this, push_material](float v) {
                         live_mat_metallic_ = v; push_material();
-                    });
+                    }, 1.0, 0, true);
                 sl_mat_metallic_ = s;
                 connect(s, &QSlider::valueChanged, this, [this, s, push_material](int) {
                     live_mat_metallic_ = s->value() / 100.f; push_material();
@@ -497,52 +871,342 @@ void App::build_layout() {
                 auto [s, _] = add_auto_row(dl, "Roughness", 0, 100, 60, "Asset: Roughness",
                     [this, push_material](float v) {
                         live_mat_roughness_ = v; push_material();
-                    });
+                    }, 1.0, 0, true);
                 sl_mat_roughness_ = s;
                 connect(s, &QSlider::valueChanged, this, [this, s, push_material](int) {
                     live_mat_roughness_ = s->value() / 100.f; push_material();
                 });
             }
+            connect(mesh_list_, &QListWidget::currentRowChanged, this,
+                    [this, set_swatch_color](int idx) {
+                if (idx < 0 || idx >= int(mesh_materials_.size())) return;
+                const Material3D& m = mesh_materials_[idx];
+                auto set_block = [](QSlider* s, int v) {
+                    s->blockSignals(true); s->setValue(v); s->blockSignals(false);
+                };
+                set_block(sl_mat_metallic_,  int(m.metallic   * 100.f));
+                set_block(sl_mat_roughness_, int(m.roughness  * 100.f));
+                live_mat_r_ = m.albedo.x();
+                live_mat_g_ = m.albedo.y();
+                live_mat_b_ = m.albedo.z();
+                if (mat_color_swatch_)
+                    set_swatch_color(mat_color_swatch_, live_mat_r_, live_mat_g_, live_mat_b_);
+                live_mat_metallic_  = m.metallic;
+                live_mat_roughness_ = m.roughness;
+            });
             // Apply initial values
             push_transform();
-            push_material();
         }
 
-        auto revert_to_sphere = [this]() {
-            Scene3D s;
-            s.meshes = {make_sphere()};
-            preview_widget_->set_scene(std::move(s));
-        };
-        connect(load_btn, &QPushButton::clicked, this, &App::open_3d_asset);
-        connect(remove_btn, &QPushButton::clicked, this, [this, revert_to_sphere]() {
-            delete asset_browser_->currentItem();
-            if (asset_browser_->count() == 0) {
-                revert_to_sphere();
+        // Shared remove action for both the Remove button and the Delete key.
+        auto do_remove = [this, remove_btn]() {
+            auto* item = asset_browser_->currentItem();
+            if (!item) return;
+            const int type = item->data(Qt::UserRole).toInt();
+
+            // Helper: remove a widget from the timeline lanes container and delete it.
+            auto drop_lane = [&](QWidget* w) {
+                auto* lo = static_cast<QVBoxLayout*>(lanes_container_->layout());
+                if (lo) lo->removeWidget(w);
+                delete w;
+            };
+
+            if (type == kAssetParticle) {
+                const int idx = item->data(Qt::UserRole + 1).toInt();
+                particle_effects_.erase(particle_effects_.begin() + idx);
+                // Re-index subsequent particle list items.
+                for (int i = 0; i < asset_browser_->count(); ++i) {
+                    auto* it = asset_browser_->item(i);
+                    if (it != item && it->data(Qt::UserRole).toInt() == kAssetParticle) {
+                        int old = it->data(Qt::UserRole + 1).toInt();
+                        if (old > idx) it->setData(Qt::UserRole + 1, old - 1);
+                    }
+                }
+                particle_selected_idx_ = -1;
+                ptl_detail_->setVisible(false);
+                load_ptl_btn_->setEnabled(
+                    int(particle_effects_.size()) < kMaxParticleEffects);
+                push_particle_effects();
+                // Remove particle-specific color lanes.
+                for (auto it = color_auto_entries_.begin(); it != color_auto_entries_.end(); ) {
+                    if (it->is_ptl) { drop_lane(it->lane); it = color_auto_entries_.erase(it); }
+                    else ++it;
+                }
+            } else {
+                // Mesh or primitive: remove just this object from the scene.
+                const int obj_id = item->data(Qt::UserRole + 3).toInt();
+                preview_widget_->remove_scene_object(obj_id);
+                if (selected_object_id_ == obj_id) selected_object_id_ = -1;
+
+                // Check if this is the last mesh-type item.
+                bool has_other_mesh = false;
+                for (int i = 0; i < asset_browser_->count(); ++i) {
+                    auto* it = asset_browser_->item(i);
+                    if (it != item && it->data(Qt::UserRole).toInt() != kAssetParticle)
+                        has_other_mesh = true;
+                }
+                if (!has_other_mesh) {
+                    has_custom_scene_ = false;
+                    // Remove mesh-specific automation lanes.
+                    for (auto it = auto_3d_entries_.begin(); it != auto_3d_entries_.end(); ) {
+                        if (it->is_mesh) { drop_lane(it->widget); it = auto_3d_entries_.erase(it); }
+                        else ++it;
+                    }
+                    for (auto it = color_auto_entries_.begin(); it != color_auto_entries_.end(); ) {
+                        if (it->is_mesh) { drop_lane(it->lane); it = color_auto_entries_.erase(it); }
+                        else ++it;
+                    }
+                }
                 asset_detail_->setVisible(false);
             }
-        });
+            delete item;
+            remove_btn->setEnabled(asset_browser_->currentItem() != nullptr);
+        };
+
+        connect(load_btn, &QPushButton::clicked, this, &App::open_3d_asset);
+        connect(remove_btn, &QPushButton::clicked, this, do_remove);
+
         connect(asset_browser_, &QListWidget::itemSelectionChanged, this,
                 [this, remove_btn]() {
-                    bool has = (asset_browser_->currentItem() != nullptr);
+                    auto* item = asset_browser_->currentItem();
+                    const bool has = (item != nullptr);
                     remove_btn->setEnabled(has);
-                    asset_detail_->setVisible(has);
+                    if (!has) {
+                        asset_detail_->setVisible(false);
+                        ptl_detail_->setVisible(false);
+                        return;
+                    }
+                    const int type = item->data(Qt::UserRole).toInt();
+                    if (type == kAssetParticle) {
+                        const int idx = item->data(Qt::UserRole + 1).toInt();
+                        asset_detail_->setVisible(false);
+                        particle_selected_idx_ = idx;
+                        build_ptl_body(idx);
+                        ptl_detail_->setVisible(true);
+                        ptl_detail_->parentWidget()->adjustSize();
+                    } else {
+                        ptl_detail_->setVisible(false);
+                        const int obj_id = item->data(Qt::UserRole + 3).toInt();
+                        selected_object_id_ = obj_id;
+                        preview_widget_->set_selected_object(obj_id);
+                        // Restore material state for this object.
+                        auto mat_it = object_materials_.find(obj_id);
+                        if (mat_it != object_materials_.end()) {
+                            mesh_materials_ = mat_it->second;
+                            const bool multi = type != kAssetPrim
+                                               && int(mesh_materials_.size()) > 1;
+                            if (mesh_list_) {
+                                mesh_list_->blockSignals(true);
+                                mesh_list_->clear();
+                                if (multi) {
+                                    const auto& names = object_mesh_names_[obj_id];
+                                    for (const auto& n : names)
+                                        mesh_list_->addItem(n);
+                                }
+                                mesh_list_->blockSignals(false);
+                                mesh_list_->setVisible(multi);
+                                if (multi) {
+                                    mesh_list_->setCurrentRow(0);
+                                } else if (!mesh_materials_.empty()) {
+                                    const Material3D& m = mesh_materials_[0];
+                                    auto set_block = [](QSlider* s, int v) {
+                                        if (!s) return;
+                                        s->blockSignals(true);
+                                        s->setValue(v);
+                                        s->blockSignals(false);
+                                    };
+                                    set_block(sl_mat_metallic_,
+                                              int(m.metallic  * 100.f));
+                                    set_block(sl_mat_roughness_,
+                                              int(m.roughness * 100.f));
+                                    live_mat_r_ = m.albedo.x();
+                                    live_mat_g_ = m.albedo.y();
+                                    live_mat_b_ = m.albedo.z();
+                                    live_mat_metallic_  = m.metallic;
+                                    live_mat_roughness_ = m.roughness;
+                                    if (mat_color_swatch_) {
+                                        const QString hex =
+                                            QColor::fromRgbF(live_mat_r_,
+                                                             live_mat_g_,
+                                                             live_mat_b_).name();
+                                        mat_color_swatch_->setStyleSheet(
+                                            QString("background: %1; border: 1px solid #555;"
+                                                    " border-radius: 3px;").arg(hex));
+                                    }
+                                }
+                            }
+                        } else if (mesh_list_) {
+                            mesh_list_->setVisible(false);
+                        }
+                        // Reset shading combo when switching assets.
+                        if (mesh_shading_combo_) {
+                            mesh_shading_combo_->blockSignals(true);
+                            mesh_shading_combo_->setCurrentIndex(0);
+                            mesh_shading_combo_->blockSignals(false);
+                        }
+                        asset_detail_->setVisible(true);
+                        asset_detail_->parentWidget()->adjustSize();
+                    }
                 });
-        connect(asset_browser_, &QListWidget::itemDoubleClicked, this,
+
+        // Toggle particle settings on repeated click of the same item.
+        connect(asset_browser_, &QListWidget::itemClicked, this,
                 [this](QListWidgetItem* item) {
-                    load_3d_asset(item->data(Qt::UserRole).toString());
+                    if (item->data(Qt::UserRole).toInt() == kAssetParticle
+                            && ptl_detail_->isVisible()) {
+                        ptl_detail_->setVisible(false);
+                        asset_browser_->clearSelection();
+                    }
                 });
+
         auto* del_key = new QShortcut(QKeySequence::Delete, asset_browser_);
         del_key->setContext(Qt::WidgetShortcut);
-        connect(del_key, &QShortcut::activated, this, [this, revert_to_sphere]() {
-            delete asset_browser_->currentItem();
-            if (asset_browser_->count() == 0) {
-                revert_to_sphere();
-                asset_detail_->setVisible(false);
+        connect(del_key, &QShortcut::activated, this, do_remove);
+
+        // Load Particle Effect → picker dialog → append to particle_effects_ + list.
+        connect(load_ptl_btn_, &QPushButton::clicked, this, [this]() {
+            QDialog dlg(this);
+            dlg.setWindowTitle("Select Particle Effect");
+            auto* dl = new QVBoxLayout(&dlg);
+            auto* list = new QListWidget();
+            for (const auto* name : kParticleModeNames)
+                list->addItem(name);
+            list->setCurrentRow(0);
+            dl->addWidget(list);
+            auto* btns = new QDialogButtonBox(
+                QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+            dl->addWidget(btns);
+            connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+            connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+            if (dlg.exec() != QDialog::Accepted) return;
+            const int mode = list->currentRow();
+
+            ParticleParams pp;
+            pp.enabled = true;
+            pp.mode    = mode;
+            const int new_idx = int(particle_effects_.size());
+            particle_effects_.push_back(pp);
+
+            auto* item = new QListWidgetItem();
+            item->setData(Qt::UserRole,     kAssetParticle);
+            item->setData(Qt::UserRole + 1, new_idx);
+            // Embed a widget with type icon + effect name + eye-toggle button.
+            auto* iw  = new QWidget();
+            iw->setAttribute(Qt::WA_TranslucentBackground);
+            auto* il  = new QHBoxLayout(iw);
+            il->setContentsMargins(4, 2, 4, 2);
+            il->setSpacing(4);
+            auto* type_lbl = new QLabel("✦");
+            type_lbl->setStyleSheet("color: #a7f; font-size: 11px;");
+            type_lbl->setFixedWidth(14);
+            auto* name_lbl = new QLabel(kParticleModeNames[mode]);
+            name_lbl->setStyleSheet("color: #ccc; font-size: 11px;");
+            auto* eye_btn = new QPushButton("◉");
+            eye_btn->setFlat(true);
+            eye_btn->setFixedSize(20, 20);
+            eye_btn->setStyleSheet(
+                "QPushButton { color: #4af; font-size: 13px; border: none; background: none; }"
+                "QPushButton:hover { color: #8cf; }");
+            eye_btn->setToolTip("Toggle visibility");
+            connect(eye_btn, &QPushButton::clicked, this, [this, item, eye_btn]() {
+                const int i = item->data(Qt::UserRole + 1).toInt();
+                if (i < 0 || i >= int(particle_effects_.size())) return;
+                particle_effects_[i].enabled = !particle_effects_[i].enabled;
+                const bool on = particle_effects_[i].enabled;
+                eye_btn->setText(on ? "◉" : "○");
+                eye_btn->setStyleSheet(on
+                    ? "QPushButton { color: #4af; font-size: 13px; border: none; background: none; }"
+                      "QPushButton:hover { color: #8cf; }"
+                    : "QPushButton { color: #555; font-size: 13px; border: none; background: none; }"
+                      "QPushButton:hover { color: #888; }");
+                push_particle_effects();
+            });
+            il->addWidget(type_lbl);
+            il->addWidget(name_lbl, 1);
+            il->addWidget(eye_btn);
+            asset_browser_->addItem(item);
+            asset_browser_->setItemWidget(item, iw);
+            item->setSizeHint(iw->sizeHint());
+            asset_browser_->setCurrentItem(item);
+
+            if (int(particle_effects_.size()) >= kMaxParticleEffects) {
+                load_ptl_btn_->setEnabled(false);
+                load_ptl_btn_->setToolTip(
+                    "Only a max of 10 particle effects are supported");
             }
+            push_particle_effects();
+        });
+
+        // Load Primitive → picker dialog → add to scene and list.
+        connect(load_prim_btn_, &QPushButton::clicked, this, [this]() {
+            QDialog dlg(this);
+            dlg.setWindowTitle("Select Primitive");
+            auto* dl   = new QVBoxLayout(&dlg);
+            auto* list = new QListWidget();
+            list->addItem("● Sphere");
+            list->addItem("■ Cube");
+            list->setCurrentRow(0);
+            dl->addWidget(list);
+            auto* btns = new QDialogButtonBox(
+                QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+            dl->addWidget(btns);
+            connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+            connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+            if (dlg.exec() != QDialog::Accepted) return;
+            const int prim_type = list->currentRow(); // 0 = sphere, 1 = cube
+
+            Scene3D s;
+            s.meshes = {prim_type == 1 ? make_cube() : make_sphere()};
+
+            if (!has_custom_scene_) {
+                has_custom_scene_ = true;
+                preview_widget_->clear_all_objects();
+            }
+            const int object_id = next_object_id_++;
+            selected_object_id_ = object_id;
+
+            // Reset transform sliders to defaults.
+            if (sl_pos_x_) {
+                for (QSlider* sl : {sl_pos_x_, sl_pos_y_, sl_pos_z_,
+                                    sl_pitch_, sl_yaw_, sl_roll_})
+                    sl->setValue(0);
+                sl_obj_scale_->setValue(100);
+            }
+
+            // Seed mesh_materials_ with the primitive's default material so
+            // push_material() can write into mesh_materials_[0] correctly.
+            mesh_materials_.clear();
+            mesh_materials_.push_back(s.meshes[0].material);
+            if (mesh_list_) {
+                mesh_list_->clear();
+                mesh_list_->setVisible(false);
+            }
+
+            preview_widget_->add_scene_object(s, object_id);
+            preview_widget_->set_selected_object(object_id);
+
+            const QString icon  = (prim_type == 1) ? "■" : "●";
+            const QString icon_style = (prim_type == 1)
+                ? "color: #fc8; font-size: 11px;"
+                : "color: #afa; font-size: 11px;";
+            const QString label = (prim_type == 1) ? "Cube" : "Sphere";
+            auto* item = new QListWidgetItem();
+            item->setData(Qt::UserRole,     kAssetPrim);
+            item->setData(Qt::UserRole + 1, label);
+            item->setData(Qt::UserRole + 2, true);
+            item->setData(Qt::UserRole + 3, object_id);
+            auto* iw = make_asset_eye_item(icon, icon_style, label, item, [this, item](bool vis) {
+                preview_widget_->set_object_visible(
+                    item->data(Qt::UserRole + 3).toInt(), vis);
+            });
+            asset_browser_->addItem(item);
+            asset_browser_->setItemWidget(item, iw);
+            item->setSizeHint(iw->sizeHint());
+            asset_browser_->setCurrentItem(item);
         });
 
         // ── LIGHTS ──────────────────────────────────────────────────────────
-        auto* lights_bl = make_section(sl, "LIGHTS", true);
+        auto* lights_bl = make_section(sl, "LIGHTS", false);
 
         light_list_ = new QListWidget();
         light_list_->setStyleSheet(
@@ -575,9 +1239,6 @@ void App::build_layout() {
                 static constexpr float kPi = 3.14159265358979f;
                 live_light_az_[idx]  = float(sl_light_az_->value());
                 live_light_el_[idx]  = float(sl_light_el_->value());
-                live_light_r_[idx]   = sl_light_r_->value() / 255.f;
-                live_light_g_[idx]   = sl_light_g_->value() / 255.f;
-                live_light_b_[idx]   = sl_light_b_->value() / 255.f;
                 live_light_int_[idx] = sl_light_int_->value() / 100.f;
                 float az = live_light_az_[idx] * kPi / 180.f;
                 float el = live_light_el_[idx] * kPi / 180.f;
@@ -604,13 +1265,10 @@ void App::build_layout() {
             const LightRowSpec specs[] = {
                 {"DIRECTION", "Azimuth",   &sl_light_az_,  -180, 180, 135, -135},
                 {nullptr,     "Elevation", &sl_light_el_,   -90,  90,  35,  -35},
-                {"COLOR",     "Red",       &sl_light_r_,      0, 255, 255,  255},
-                {nullptr,     "Green",     &sl_light_g_,      0, 255, 255,  255},
-                {nullptr,     "Blue",      &sl_light_b_,      0, 255, 255,  255},
                 {"INTENSITY", "Intensity", &sl_light_int_,    0, 800, 300,  100},
             };
 
-            for (int pi = 0; pi < 6; ++pi) {
+            for (int pi = 0; pi < 3; ++pi) {
                 const auto& sp = specs[pi];
                 if (sp.section) sub_hdr(dl, sp.section);
 
@@ -653,10 +1311,7 @@ void App::build_layout() {
                             switch (pi_cap) {
                             case 0: live_light_az_[i]  = -180.f + v * 360.f; break;
                             case 1: live_light_el_[i]  = -90.f  + v * 180.f; break;
-                            case 2: live_light_r_[i]   = v;                   break;
-                            case 3: live_light_g_[i]   = v;                   break;
-                            case 4: live_light_b_[i]   = v;                   break;
-                            case 5: live_light_int_[i] = v * 8.f;             break;
+                            case 2: live_light_int_[i] = v * 8.f;             break;
                             }
                             float az = live_light_az_[i] * kPi / 180.f;
                             float el = live_light_el_[i] * kPi / 180.f;
@@ -680,6 +1335,72 @@ void App::build_layout() {
                 }
 
                 dl->addLayout(row_lyt);
+            }
+
+            // Light color — swatch + per-light auto lanes.
+            sub_hdr(dl, "COLOR");
+            {
+                auto* row = new QWidget();
+                auto* rl  = new QHBoxLayout(row);
+                rl->setContentsMargins(0, 0, 0, 0);
+                rl->setSpacing(4);
+                light_color_swatch_ = new QPushButton();
+                light_color_swatch_->setFixedSize(80, 22);
+                set_swatch_color(light_color_swatch_,
+                                 live_light_r_[0], live_light_g_[0], live_light_b_[0]);
+                rl->addWidget(light_color_swatch_, 1);
+
+                const QString lc_prefixes[2] = {
+                    "Directional Light 1: Color", "Directional Light 2: Color"};
+                for (int li = 0; li < 2; ++li) {
+                    light_color_auto_cb_[li] = new QCheckBox("Auto");
+                    light_color_auto_cb_[li]->setStyleSheet(auto_style);
+                    light_color_auto_cb_[li]->setFixedWidth(46);
+                    light_color_auto_cb_[li]->setVisible(li == 0);
+                    rl->addWidget(light_color_auto_cb_[li]);
+                    light_color_lane_[li] = make_color_lane(
+                        lc_prefixes[li], light_color_auto_cb_[li],
+                        [this, li, set_swatch_color](const QColor& c) {
+                            live_light_r_[li] = float(c.redF());
+                            live_light_g_[li] = float(c.greenF());
+                            live_light_b_[li] = float(c.blueF());
+                            if (light_color_swatch_ && light_list_->currentRow() == li)
+                                set_swatch_color(light_color_swatch_,
+                                                 live_light_r_[li], live_light_g_[li],
+                                                 live_light_b_[li]);
+                            light_configs_[li].color = QVector3D{
+                                live_light_r_[li], live_light_g_[li], live_light_b_[li]};
+                            if (li == 0) preview_widget_->set_key_light(light_configs_[0]);
+                            else         preview_widget_->set_fill_light(light_configs_[1]);
+                        });
+                    connect(light_color_auto_cb_[li], &QCheckBox::toggled, this,
+                            [this, li](bool on) {
+                        light_color_lane_[li]->setVisible(on);
+                        light_color_swatch_->setEnabled(!on);
+                        update_time_label(static_cast<int>(media_player_->position()));
+                    });
+                }
+                dl->addWidget(row);
+
+                connect(light_color_swatch_, &QPushButton::clicked, this,
+                        [this, set_swatch_color, push_selected_light]() {
+                    const int idx = light_list_->currentRow();
+                    if (idx < 0 || idx > 1) return;
+                    if (light_color_auto_cb_[idx]->isChecked()) return;
+                    QColorDialog dlg(this);
+                    dlg.setOption(QColorDialog::DontUseNativeDialog);
+                    dlg.setCurrentColor(QColor::fromRgbF(
+                        live_light_r_[idx], live_light_g_[idx], live_light_b_[idx]));
+                    if (dlg.exec() != QDialog::Accepted) return;
+                    const QColor c = dlg.selectedColor();
+                    live_light_r_[idx] = float(c.redF());
+                    live_light_g_[idx] = float(c.greenF());
+                    live_light_b_[idx] = float(c.blueF());
+                    set_swatch_color(light_color_swatch_,
+                                     live_light_r_[idx], live_light_g_[idx],
+                                     live_light_b_[idx]);
+                    push_selected_light();
+                });
             }
         }
 
@@ -705,28 +1426,52 @@ void App::build_layout() {
 
             sub_hdr(dl, "COLOR");
             {
-                auto [s, _] = add_auto_row(dl, "Red", 0, 255, 255,
-                    "Ambient: Red",
-                    [this, push_ambient](float v) { live_ambient_r_ = v; push_ambient(); });
-                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
-                    live_ambient_r_ = s->value() / 255.f; push_ambient();
+                auto* row = new QWidget();
+                auto* rl  = new QHBoxLayout(row);
+                rl->setContentsMargins(0, 0, 0, 0);
+                rl->setSpacing(4);
+                ambient_color_swatch_ = new QPushButton();
+                ambient_color_swatch_->setFixedSize(80, 22);
+                set_swatch_color(ambient_color_swatch_,
+                                 live_ambient_r_, live_ambient_g_, live_ambient_b_);
+                auto* auto_cb = new QCheckBox("Auto");
+                auto_cb->setStyleSheet("color: #888; font-size: 10px;");
+                auto_cb->setFixedWidth(48);
+                auto* amb_color_lane = make_color_lane("Ambient: Color", auto_cb,
+                    [this, push_ambient, set_swatch_color](const QColor& c) {
+                        live_ambient_r_ = float(c.redF());
+                        live_ambient_g_ = float(c.greenF());
+                        live_ambient_b_ = float(c.blueF());
+                        if (ambient_color_swatch_)
+                            set_swatch_color(ambient_color_swatch_,
+                                             live_ambient_r_, live_ambient_g_, live_ambient_b_);
+                        push_ambient();
+                    });
+                connect(ambient_color_swatch_, &QPushButton::clicked, this,
+                        [this, auto_cb, push_ambient, set_swatch_color]() {
+                    if (auto_cb->isChecked()) return;
+                    QColorDialog dlg(this);
+                    dlg.setOption(QColorDialog::DontUseNativeDialog);
+                    dlg.setCurrentColor(QColor::fromRgbF(
+                        live_ambient_r_, live_ambient_g_, live_ambient_b_));
+                    if (dlg.exec() != QDialog::Accepted) return;
+                    const QColor c = dlg.selectedColor();
+                    live_ambient_r_ = float(c.redF());
+                    live_ambient_g_ = float(c.greenF());
+                    live_ambient_b_ = float(c.blueF());
+                    set_swatch_color(ambient_color_swatch_,
+                                     live_ambient_r_, live_ambient_g_, live_ambient_b_);
+                    push_ambient();
                 });
-            }
-            {
-                auto [s, _] = add_auto_row(dl, "Green", 0, 255, 255,
-                    "Ambient: Green",
-                    [this, push_ambient](float v) { live_ambient_g_ = v; push_ambient(); });
-                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
-                    live_ambient_g_ = s->value() / 255.f; push_ambient();
+                connect(auto_cb, &QCheckBox::toggled, this,
+                        [this, amb_color_lane](bool on) {
+                    amb_color_lane->setVisible(on);
+                    ambient_color_swatch_->setEnabled(!on);
+                    update_time_label(static_cast<int>(media_player_->position()));
                 });
-            }
-            {
-                auto [s, _] = add_auto_row(dl, "Blue", 0, 255, 255,
-                    "Ambient: Blue",
-                    [this, push_ambient](float v) { live_ambient_b_ = v; push_ambient(); });
-                connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
-                    live_ambient_b_ = s->value() / 255.f; push_ambient();
-                });
+                rl->addWidget(ambient_color_swatch_, 1);
+                rl->addWidget(auto_cb);
+                dl->addWidget(row);
             }
             sub_hdr(dl, "INTENSITY");
             {
@@ -741,9 +1486,10 @@ void App::build_layout() {
         }
 
         connect(light_list_, &QListWidget::currentRowChanged, this,
-                [this](int idx) {
+                [this, set_swatch_color](int idx) {
                     light_detail_->setVisible(false);
                     ambient_detail_->setVisible(false);
+                    preview_widget_->set_selected_light((idx == 0 || idx == 1) ? idx : -1);
 
                     if (idx == 2) {
                         ambient_detail_->setVisible(true);
@@ -759,21 +1505,28 @@ void App::build_layout() {
                     float az_rad =  std::atan2(lc.direction.x(), lc.direction.z());
                     int el_deg = int(std::round(el_rad * 180.f / kPi));
                     int az_deg = int(std::round(az_rad * 180.f / kPi));
-                    for (QSlider* s : {sl_light_az_, sl_light_el_,
-                                       sl_light_r_, sl_light_g_, sl_light_b_, sl_light_int_})
+                    for (QSlider* s : {sl_light_az_, sl_light_el_, sl_light_int_})
                         s->blockSignals(true);
                     sl_light_az_->setValue(az_deg);
                     sl_light_el_->setValue(el_deg);
-                    sl_light_r_->setValue(int(lc.color.x() * 255.f));
-                    sl_light_g_->setValue(int(lc.color.y() * 255.f));
-                    sl_light_b_->setValue(int(lc.color.z() * 255.f));
                     sl_light_int_->setValue(int(lc.intensity * 100.f));
-                    for (QSlider* s : {sl_light_az_, sl_light_el_,
-                                       sl_light_r_, sl_light_g_, sl_light_b_, sl_light_int_})
+                    for (QSlider* s : {sl_light_az_, sl_light_el_, sl_light_int_})
                         s->blockSignals(false);
-                    for (int pi = 0; pi < 6; ++pi) {
+                    // Update color swatch to this light's current color.
+                    if (light_color_swatch_)
+                        set_swatch_color(light_color_swatch_,
+                                         lc.color.x(), lc.color.y(), lc.color.z());
+                    live_light_r_[idx] = lc.color.x();
+                    live_light_g_[idx] = lc.color.y();
+                    live_light_b_[idx] = lc.color.z();
+                    for (int pi = 0; pi < 3; ++pi) {
                         light_param_auto_cb_[pi][0]->setVisible(idx == 0);
                         light_param_auto_cb_[pi][1]->setVisible(idx == 1);
+                    }
+                    // Show only the selected light's color auto_cb.
+                    if (light_color_auto_cb_[0]) {
+                        light_color_auto_cb_[0]->setVisible(idx == 0);
+                        light_color_auto_cb_[1]->setVisible(idx == 1);
                     }
                     light_detail_->setVisible(true);
                 });
@@ -802,29 +1555,14 @@ void App::build_layout() {
         add_fx3d_row("Emissive",      &Effect3DParams::emissive_intensity,  "3D: Emissive");
         add_fx3d_row("Treble Rough.", &Effect3DParams::treble_roughness,   "3D: Treble Roughness");
         add_fx3d_row("Fill Light",    &Effect3DParams::fill_light_intensity,"3D: Fill Light");
+
     }
 
-    // ── 2D EFFECTS section toggle (visible only in 3D mode) ──────────────
-    fx2d_section_btn_ = new QPushButton("2D EFFECTS");
-    fx2d_section_btn_->setCheckable(true);
-    fx2d_section_btn_->setChecked(true);
-    fx2d_section_btn_->setFlat(true);
-    fx2d_section_btn_->setStyleSheet(section_btn_style);
-    fx2d_section_btn_->setVisible(false);
-
-    // ── 2D Effects body (full controls; shown directly in 2D mode,
-    //    collapsible via fx2d_section_btn_ in 3D mode) ─────────────────────
-    fx2d_body_ = new QWidget();
-    fx2d_body_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+    // ── 2D EFFECTS ──────────────────────────────────────────────────────────
     {
-        auto* parameter_layout = new QVBoxLayout(fx2d_body_);
+        auto* parameter_layout = make_section(panel_vbox, "2D EFFECTS", false);
         parameter_layout->setContentsMargins(10, 10, 14, 10);
         parameter_layout->setSpacing(6);
-
-        auto* heading_label = new QLabel("Effects");
-        heading_label->setStyleSheet(
-            "color: #888; font-size: 11px; font-weight: bold; text-transform: uppercase;");
-        parameter_layout->addWidget(heading_label);
 
         struct EffectSpec {
             const char*           name;
@@ -1286,13 +2024,13 @@ void App::build_layout() {
             parameter_layout->addWidget(cin_rows);
         }
 
-        parameter_layout->addSpacing(12);
+    }
 
-        // ── Export ────────────────────────────────────────────────────────────
-        auto* export_heading = new QLabel("Export");
-        export_heading->setStyleSheet(
-            "color: #888; font-size: 11px; font-weight: bold; text-transform: uppercase;");
-        parameter_layout->addWidget(export_heading);
+    // ── Export ────────────────────────────────────────────────────────────
+    {
+        auto* parameter_layout = make_section(panel_vbox, "EXPORT", false);
+        parameter_layout->setContentsMargins(10, 10, 14, 10);
+        parameter_layout->setSpacing(6);
 
         export_resolution_combo_ = new QComboBox();
         auto* res_model = new QStandardItemModel(this);
@@ -1408,10 +2146,11 @@ void App::build_layout() {
         audio_row->addStretch();
         parameter_layout->addWidget(audio_row_widget);
 
-        auto update_aspect_display = [this](int index) {
+        auto update_aspect_display = [this, preview_container](int index) {
             auto* m = qobject_cast<QStandardItemModel*>(export_resolution_combo_->model());
             QSize size = m->item(index)->data(Qt::UserRole).toSize();
             if (!size.isValid()) return;
+            preview_container->set_ar(float(size.width()) / float(size.height()));
 
             const int max_w = 220, max_h = 72;
             float scale = std::min(float(max_w) / size.width(), float(max_h) / size.height());
@@ -1434,46 +2173,143 @@ void App::build_layout() {
                 this, [this](int index) {
                     auto* m = qobject_cast<QStandardItemModel*>(export_resolution_combo_->model());
                     QSize size = m->item(index)->data(Qt::UserRole).toSize();
-                    if (size.isValid() && cinematic_target_widget_)
-                        cinematic_target_widget_->set_aspect_ratio(
-                            float(size.width()) / float(size.height()));
+                    if (size.isValid()) {
+                        const float ar = float(size.width()) / float(size.height());
+                        if (cinematic_target_widget_)
+                            cinematic_target_widget_->set_aspect_ratio(ar);
+                        if (image_offset_widget_)
+                            image_offset_widget_->set_aspect_ratio(ar);
+                    }
                 });
         update_aspect_display(export_resolution_combo_->currentIndex());
         {
             auto* m = qobject_cast<QStandardItemModel*>(export_resolution_combo_->model());
             QSize size = m->item(export_resolution_combo_->currentIndex())->data(Qt::UserRole).toSize();
-            if (size.isValid() && cinematic_target_widget_)
-                cinematic_target_widget_->set_aspect_ratio(float(size.width()) / float(size.height()));
+            if (size.isValid()) {
+                const float ar = float(size.width()) / float(size.height());
+                if (cinematic_target_widget_) cinematic_target_widget_->set_aspect_ratio(ar);
+                if (image_offset_widget_) image_offset_widget_->set_aspect_ratio(ar);
+            }
         }
 
         parameter_layout->addStretch();
     }
 
-    // fx2d_section_btn_ toggles fx2d_body_ in 3D mode.
-    connect(fx2d_section_btn_, &QPushButton::toggled, fx2d_body_, &QWidget::setVisible);
+    panel_vbox->addStretch(1);
 
-    // ── Unified right panel ───────────────────────────────────────────────
-    auto* right_panel = new QWidget();
+    apply_shading();  // default shading_mode_ = Raytraced
+
+    // ── Viewport tab bar ─────────────────────────────────────────────────────
+    auto* preview_wrapper = new QWidget();
+    preview_wrapper->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    auto* preview_vbox = new QVBoxLayout(preview_wrapper);
+    preview_vbox->setContentsMargins(0, 0, 0, 0);
+    preview_vbox->setSpacing(0);
+
+    auto* tab_bar = new QWidget();
+    tab_bar->setFixedHeight(30);
+    tab_bar->setAutoFillBackground(true);
     {
-        auto* rl = new QVBoxLayout(right_panel);
-        rl->setContentsMargins(0, 0, 0, 0);
-        rl->setSpacing(0);
-        rl->addWidget(panel_3d_sections_);
-        rl->addWidget(fx2d_section_btn_);
-        rl->addWidget(fx2d_body_);
-        rl->addStretch(1);
+        QPalette p = tab_bar->palette();
+        p.setColor(QPalette::Window, QColor(0x12, 0x12, 0x12));
+        tab_bar->setPalette(p);
     }
+    auto* tab_layout = new QHBoxLayout(tab_bar);
+    tab_layout->setContentsMargins(4, 1, 6, 1);
+    tab_layout->setSpacing(0);
+
+    const char* tab_btn_style =
+        "QPushButton { background: transparent; border: none;"
+        " border-bottom: 2px solid transparent; color: #555;"
+        " font-size: 15px; padding: 2px 10px; }"
+        "QPushButton:checked { border-bottom: 2px solid #888; color: #ccc; }"
+        "QPushButton:hover { color: #aaa; }";
+
+    auto* camera_tab = new QPushButton("\U0001F4F7");  // 📷
+    auto* world_tab  = new QPushButton("\U0001F30D");  // 🌍
+    camera_tab->setCheckable(true);
+    world_tab->setCheckable(true);
+    camera_tab->setChecked(true);
+    camera_tab->setStyleSheet(tab_btn_style);
+    world_tab->setStyleSheet(tab_btn_style);
+    camera_tab->setFixedSize(40, 28);
+    world_tab->setFixedSize(40, 28);
+
+    auto* tab_group = new QButtonGroup(tab_bar);
+    tab_group->setExclusive(true);
+    tab_group->addButton(camera_tab);
+    tab_group->addButton(world_tab);
+
+    tab_layout->addWidget(camera_tab);
+    tab_layout->addWidget(world_tab);
+    tab_layout->addStretch();
+
+    // Frustum depth slider — only visible in world view mode
+    auto* frustum_row = new QWidget();
+    frustum_row->setVisible(false);
+    auto* fr_layout = new QHBoxLayout(frustum_row);
+    fr_layout->setContentsMargins(0, 0, 4, 0);
+    fr_layout->setSpacing(3);
+
+    auto make_world_label = [&](const char* text) -> QLabel* {
+        auto* lbl = new QLabel(text);
+        lbl->setStyleSheet("color: #888; font-size: 10px;");
+        lbl->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+        return lbl;
+    };
+
+    auto* frustum_slider = new QSlider(Qt::Horizontal);
+    frustum_slider->setRange(1, 1000);  // × 0.1 → 0.1 to 100.0
+    frustum_slider->setValue(50);       // default 5.0
+    frustum_slider->setFixedWidth(100);
+    frustum_slider->setStyleSheet(slider_style);
+
+    auto* fov_slider = new QSlider(Qt::Horizontal);
+    fov_slider->setRange(10, 120);      // degrees
+    fov_slider->setValue(45);           // default 45° (matches camera 1 default)
+    fov_slider->setFixedWidth(100);
+    fov_slider->setStyleSheet(slider_style);
+
+    fr_layout->addWidget(make_world_label("Depth"));
+    fr_layout->addWidget(frustum_slider);
+    fr_layout->addSpacing(6);
+    fr_layout->addWidget(make_world_label("FOV"));
+    fr_layout->addWidget(fov_slider);
+    tab_layout->addWidget(frustum_row);
+
+    connect(camera_tab, &QPushButton::clicked, this, [this, frustum_row]() {
+        world_view_active_ = false;
+        preview_widget_->set_view_mode(PreviewWidget::ViewMode::kCamera1);
+        frustum_row->setVisible(false);
+        apply_shading();
+    });
+    connect(world_tab, &QPushButton::clicked, this, [this, frustum_row]() {
+        world_view_active_ = true;
+        preview_widget_->set_view_mode(PreviewWidget::ViewMode::kWorld);
+        frustum_row->setVisible(true);
+        apply_shading();
+    });
+    connect(frustum_slider, &QSlider::valueChanged, this, [this](int v) {
+        preview_widget_->set_frustum_depth(v * 0.1f);
+    });
+    connect(fov_slider, &QSlider::valueChanged, this, [this](int v) {
+        preview_widget_->set_camera1_fov(float(v));
+    });
+
+    preview_vbox->addWidget(tab_bar);
+    preview_vbox->addWidget(preview_container, 1);
 
     auto* right_scroll = new QScrollArea();
     right_scroll->setWidget(right_panel);
     right_scroll->setWidgetResizable(true);
-    right_scroll->setFixedWidth(260);
+    // Add the scrollbar extent so content stays exactly 260 px even when
+    // a vertical scrollbar appears (prevents the bar from overlapping content).
+    right_scroll->setFixedWidth(260 + qApp->style()->pixelMetric(QStyle::PM_ScrollBarExtent));
     right_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     right_scroll->setStyleSheet(
         "QScrollArea { border: none; border-left: 1px solid #2a2a2a; }");
 
-
-    main_splitter->addWidget(preview_widget_);
+    main_splitter->addWidget(preview_wrapper);
     main_splitter->addWidget(right_scroll);
     main_splitter->setStretchFactor(0, 1);
     main_splitter->setStretchFactor(1, 0);
@@ -1503,6 +2339,17 @@ void App::build_layout() {
 
         waveform_widget_ = new WaveformWidget();
         waveform_widget_->setFixedHeight(48);
+        waveform_widget_->setAcceptDrops(true);
+        {
+            auto* audio_filter = new MediaDropFilter(waveform_widget_,
+                [this](const QString& path) {
+                    static const QSet<QString> audio_exts{
+                        "wav", "flac", "mp3", "ogg", "aiff", "aif"};
+                    if (audio_exts.contains(QFileInfo(path).suffix().toLower()))
+                        load_audio(path);
+                });
+            waveform_widget_->installEventFilter(audio_filter);
+        }
 
         auto* waveform_row = new QHBoxLayout();
         waveform_row->setContentsMargins(0, 0, 0, 0);
@@ -1623,6 +2470,11 @@ void App::update_time_label(int ms) {
             if (entry.auto_cb->isChecked())
                 entry.apply(entry.widget->value_at(pos_t));
         }
+        for (auto& entry : color_auto_entries_) {
+            entry.lane->set_position(pos_t);
+            if (entry.auto_cb->isChecked())
+                entry.apply(entry.lane->color_at(pos_t));
+        }
 
         const float fade_duration_ms = 500.f;
         const float total_ms_f       = float(total_ms);
@@ -1704,6 +2556,18 @@ void App::load_image(const QString& path) {
         preview_widget_->set_image(image);
         image_path_ = path;
         video_path_.clear();
+        if (media_browser_) {
+            media_browser_->clear();
+            auto* item = new QListWidgetItem(QFileInfo(path).fileName());
+            item->setData(Qt::UserRole, path);
+            media_browser_->addItem(item);
+            if (media_remove_btn_) media_remove_btn_->setEnabled(true);
+        }
+        if (image_offset_widget_) {
+            image_offset_widget_->set_image(image);
+            image_offset_widget_->set_position(0.f, 0.f, 1.f);
+        }
+        if (image_pos_section_) image_pos_section_->setVisible(true);
     }
 }
 
@@ -1723,6 +2587,15 @@ void App::load_video(const QString& path) {
     video_path_ = path;
     image_path_.clear();
     statusBar()->showMessage("Loaded video: " + QFileInfo(path).fileName());
+    if (media_browser_) {
+        media_browser_->clear();
+        auto* item = new QListWidgetItem(QFileInfo(path).fileName());
+        item->setData(Qt::UserRole, path);
+        media_browser_->addItem(item);
+        if (media_remove_btn_) media_remove_btn_->setEnabled(true);
+    }
+    if (image_offset_widget_) image_offset_widget_->set_position(0.f, 0.f, 1.f);
+    if (image_pos_section_) image_pos_section_->setVisible(true);
 }
 
 void App::on_video_frame(const QVideoFrame& frame) {
@@ -1757,11 +2630,8 @@ void App::toggle_playback() {
 }
 
 void App::export_video() {
-    const bool is_3d = render_3d_mode_;
-    if (analysis_.empty() || (!is_3d && !preview_widget_->has_image())) {
-        QMessageBox::warning(this, "Export",
-            is_3d ? "Load an audio file before exporting."
-                  : "Load an image or video and an audio file before exporting.");
+    if (analysis_.empty()) {
+        QMessageBox::warning(this, "Export", "Load an audio file before exporting.");
         return;
     }
 
@@ -1873,24 +2743,21 @@ void App::export_tick() {
 
     preview_widget_->set_frame_data(frame, faded);
 
-    const bool is_3d = render_3d_mode_;
-    if (!is_3d) {
-        if (cinematic_enabled_ && analysis_.duration > 0.f) {
-            const float t    = std::clamp(time_s / analysis_.duration, 0.f, 1.f);
-            const float zoom = 1.f + cinematic_zoom_amount_ * t;
-            const float px   = (0.5f - cinematic_target_x_) * (zoom - 1.f) / zoom;
-            const float py   = (0.5f - cinematic_target_y_) * (zoom - 1.f) / zoom;
-            preview_widget_->set_cinematic(zoom, px, py);
-        } else {
-            preview_widget_->set_cinematic(1.f, 0.f, 0.f);
-        }
+    if (cinematic_enabled_ && analysis_.duration > 0.f) {
+        const float t    = std::clamp(time_s / analysis_.duration, 0.f, 1.f);
+        const float zoom = 1.f + cinematic_zoom_amount_ * t;
+        const float px   = (0.5f - cinematic_target_x_) * (zoom - 1.f) / zoom;
+        const float py   = (0.5f - cinematic_target_y_) * (zoom - 1.f) / zoom;
+        preview_widget_->set_cinematic(zoom, px, py);
+    } else {
+        preview_widget_->set_cinematic(1.f, 0.f, 0.f);
+    }
 
-        if (has_video_ && video_duration_ms_ > 0) {
-            const auto seek_ms = static_cast<qint64>(time_s * 1000.) % video_duration_ms_;
-            export_waiting_for_frame_ = true;
-            video_player_->setPosition(seek_ms);
-            return;
-        }
+    if (has_video_ && video_duration_ms_ > 0) {
+        const auto seek_ms = static_cast<qint64>(time_s * 1000.) % video_duration_ms_;
+        export_waiting_for_frame_ = true;
+        video_player_->setPosition(seek_ms);
+        return;
     }
 
     export_do_grab();
@@ -2186,12 +3053,29 @@ void App::on_scene_loaded() {
         statusBar()->showMessage("Failed to load 3D asset.");
         return;
     }
+    if (!has_custom_scene_) {
+        has_custom_scene_ = true;
+        preview_widget_->clear_all_objects();
+    }
+
+    const int object_id = next_object_id_++;
+    selected_object_id_ = object_id;
 
     const QString name = QFileInfo(scene.source_path).fileName();
     if (asset_browser_) {
-        auto* item = new QListWidgetItem(name);
-        item->setData(Qt::UserRole, scene.source_path);
+        auto* item = new QListWidgetItem();
+        item->setData(Qt::UserRole,     kAssetMesh);
+        item->setData(Qt::UserRole + 1, scene.source_path);
+        item->setData(Qt::UserRole + 2, true);    // initially visible
+        item->setData(Qt::UserRole + 3, object_id);
+        auto* iw  = make_asset_eye_item("▣", "color: #7cf; font-size: 11px;",
+                                        name, item, [this, item](bool vis) {
+            preview_widget_->set_object_visible(
+                item->data(Qt::UserRole + 3).toInt(), vis);
+        });
         asset_browser_->addItem(item);
+        asset_browser_->setItemWidget(item, iw);
+        item->setSizeHint(iw->sizeHint());
         asset_browser_->setCurrentItem(item);
     }
 
@@ -2203,19 +3087,333 @@ void App::on_scene_loaded() {
         sl_obj_scale_->setValue(100);
     }
 
-    // Seed material sliders from the first mesh if it has non-default albedo.
-    if (sl_mat_r_ && !scene.meshes.empty()) {
-        const Material3D& m = scene.meshes[0].material;
-        sl_mat_r_->setValue(int(m.albedo.x() * 255.f));
-        sl_mat_g_->setValue(int(m.albedo.y() * 255.f));
-        sl_mat_b_->setValue(int(m.albedo.z() * 255.f));
-        sl_mat_metallic_->setValue(int(m.metallic  * 100.f));
-        sl_mat_roughness_->setValue(int(m.roughness * 100.f));
-        preview_widget_->set_material_override(false, m);
+    // Populate mesh list and seed material sliders from each mesh's loaded material.
+    if (!scene.meshes.empty() && mesh_list_) {
+        mesh_materials_.clear();
+        QStringList mesh_names;
+        for (const auto& m : scene.meshes) {
+            mesh_materials_.push_back(m.material);
+            mesh_names << (m.name.isEmpty() ? "(unnamed)" : m.name);
+        }
+        object_materials_[object_id] = mesh_materials_;
+        object_mesh_names_[object_id] = mesh_names;
+        const bool multi = int(scene.meshes.size()) > 1;
+        mesh_list_->setVisible(multi);
+        if (multi) {
+            mesh_list_->blockSignals(true);
+            mesh_list_->clear();
+            for (const auto& m : scene.meshes)
+                mesh_list_->addItem(m.name.isEmpty() ? "(unnamed)" : m.name);
+            mesh_list_->blockSignals(false);
+            mesh_list_->setCurrentRow(0);
+        } else if (!mesh_materials_.empty()) {
+            // Single-mesh: currentRowChanged never fires, so seed sliders directly.
+            const Material3D& m = mesh_materials_[0];
+            auto set_block = [](QSlider* s, int v) {
+                if (!s) return;
+                s->blockSignals(true); s->setValue(v); s->blockSignals(false);
+            };
+            set_block(sl_mat_metallic_,  int(m.metallic  * 100.f));
+            set_block(sl_mat_roughness_, int(m.roughness * 100.f));
+            live_mat_r_ = m.albedo.x();
+            live_mat_g_ = m.albedo.y();
+            live_mat_b_ = m.albedo.z();
+            live_mat_metallic_  = m.metallic;
+            live_mat_roughness_ = m.roughness;
+            if (mat_color_swatch_) {
+                const QString hex = QColor::fromRgbF(live_mat_r_, live_mat_g_, live_mat_b_).name();
+                mat_color_swatch_->setStyleSheet(
+                    QString("background: %1; border: 1px solid #555; border-radius: 3px;").arg(hex));
+            }
+        }
     }
 
-    preview_widget_->set_scene(std::move(scene));
+    preview_widget_->add_scene_object(scene, object_id);
+    preview_widget_->set_selected_object(object_id);
     statusBar()->showMessage("Loaded: " + name);
+}
+
+QWidget* App::make_asset_eye_item(const QString& icon_txt, const QString& icon_style,
+                                   const QString& name_txt, QListWidgetItem* item,
+                                   std::function<void(bool)> on_toggle) {
+    static const QString kEyeOnStyle =
+        "QPushButton { color: #4af; font-size: 13px; border: none; background: none; }"
+        "QPushButton:hover { color: #8cf; }";
+    static const QString kEyeOffStyle =
+        "QPushButton { color: #555; font-size: 13px; border: none; background: none; }"
+        "QPushButton:hover { color: #888; }";
+
+    auto* iw  = new QWidget();
+    iw->setAttribute(Qt::WA_TranslucentBackground);
+    auto* il  = new QHBoxLayout(iw);
+    il->setContentsMargins(4, 2, 4, 2);
+    il->setSpacing(4);
+    auto* type_lbl = new QLabel(icon_txt);
+    type_lbl->setStyleSheet(icon_style);
+    type_lbl->setFixedWidth(14);
+    auto* name_lbl = new QLabel(name_txt);
+    name_lbl->setStyleSheet("color: #ccc; font-size: 11px;");
+    auto* eye_btn = new QPushButton("◉");
+    eye_btn->setFlat(true);
+    eye_btn->setFixedSize(20, 20);
+    eye_btn->setStyleSheet(kEyeOnStyle);
+    eye_btn->setToolTip("Toggle visibility");
+    connect(eye_btn, &QPushButton::clicked, this, [item, eye_btn, on_toggle]() {
+        const bool was = item->data(Qt::UserRole + 2).toBool();
+        const bool now = !was;
+        item->setData(Qt::UserRole + 2, now);
+        eye_btn->setText(now ? "◉" : "○");
+        eye_btn->setStyleSheet(now ? kEyeOnStyle : kEyeOffStyle);
+        on_toggle(now);
+    });
+    il->addWidget(type_lbl);
+    il->addWidget(name_lbl, 1);
+    il->addWidget(eye_btn);
+    return iw;
+}
+
+void App::push_particle_effects() {
+    preview_widget_->set_particle_effects(particle_effects_);
+}
+
+void App::build_ptl_body(int idx) {
+    // Remove any particle-specific color automation lanes created by the previous call.
+    for (auto it = color_auto_entries_.begin(); it != color_auto_entries_.end(); ) {
+        if (it->is_ptl) {
+            if (it->lane) {
+                auto* lo = qobject_cast<QVBoxLayout*>(lanes_container_->layout());
+                if (lo) lo->removeWidget(it->lane);
+                delete it->lane;
+            }
+            it = color_auto_entries_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    delete ptl_body_;
+    ptl_body_ = nullptr;
+
+    if (idx < 0 || idx >= int(particle_effects_.size()) || !ptl_detail_) return;
+
+    ptl_body_ = new QWidget();
+    auto* layout = new QVBoxLayout(ptl_body_);
+    layout->setContentsMargins(0, 4, 0, 0);
+    layout->setSpacing(3);
+
+    auto& pp = particle_effects_[idx];
+    auto push = [this]() { push_particle_effects(); };
+
+    // Label+slider row with optional text box. disp_scale converts raw int → display float.
+    auto add_row = [&](const char* label_txt, int lo, int hi, int val,
+                       double disp_scale, int disp_dec, auto setter) {
+        auto* row = new QWidget();
+        auto* rl  = new QHBoxLayout(row);
+        rl->setContentsMargins(0, 0, 0, 0);
+        rl->setSpacing(3);
+        auto* lbl = new QLabel(label_txt);
+        lbl->setFixedWidth(74);
+        lbl->setStyleSheet("color: #aaa; font-size: 10px;");
+        auto* sl = new QSlider(Qt::Horizontal);
+        sl->setRange(lo, hi);
+        sl->setValue(val);
+
+        auto fmt = [disp_scale, disp_dec](int v) -> QString {
+            return disp_dec > 0 ? QString::number(v * disp_scale, 'f', disp_dec)
+                                : QString::number(int(v * disp_scale));
+        };
+
+        bool has_edit = (disp_scale != 1.0 || disp_dec > 0 || lo < 0);
+        QLineEdit* edit = nullptr;
+        if (has_edit) {
+            edit = new QLineEdit(fmt(val));
+            edit->setFixedWidth(44);
+            edit->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            edit->setStyleSheet(
+                "QLineEdit { background: #181818; color: #ccc; border: 1px solid #333;"
+                " font-size: 10px; padding: 1px 2px; }");
+            connect(sl, &QSlider::valueChanged, edit, [edit, fmt](int v) {
+                if (!edit->hasFocus()) edit->setText(fmt(v));
+            });
+            connect(edit, &QLineEdit::editingFinished, sl,
+                    [edit, sl, lo, hi, disp_scale, fmt]() {
+                        bool ok;
+                        double fv = edit->text().toDouble(&ok);
+                        if (!ok) { edit->setText(fmt(sl->value())); return; }
+                        sl->setValue(std::clamp(int(std::round(fv / disp_scale)), lo, hi));
+                    });
+        }
+        rl->addWidget(lbl);
+        rl->addWidget(sl, 1);
+        if (edit) rl->addWidget(edit);
+        layout->addWidget(row);
+        connect(sl, &QSlider::valueChanged, ptl_body_, [setter, push](int v) {
+            setter(float(v));
+            push();
+        });
+    };
+
+    auto sub_hdr = [&](const char* title) {
+        auto* lbl = new QLabel(title);
+        lbl->setStyleSheet(
+            "color: #555; font-size: 10px; font-weight: bold; padding: 4px 0 1px 0;");
+        layout->addWidget(lbl);
+    };
+
+    // Mode name header (enable/disable is the visibility icon on the list item).
+    {
+        const int m = pp.mode < int(kParticleModeNames.size()) ? pp.mode : 0;
+        auto* hdr = new QLabel(kParticleModeNames[m]);
+        hdr->setStyleSheet("color: #888; font-size: 10px; font-weight: bold; padding: 0 0 4px 0;");
+        layout->addWidget(hdr);
+    }
+
+    // (disp_scale=1, disp_dec=0, lo>=0 → no text box for simple 0-N params)
+    add_row("Spawn Rate",    0, 5000, int(pp.spawn_rate),       1.0,   0,
+        [this, idx](float v) { particle_effects_[idx].spawn_rate = v; });
+    add_row("Speed Min",     0,  500, int(pp.speed_min * 100.f), 0.01, 2,
+        [this, idx](float v) { particle_effects_[idx].speed_min = v / 100.f; });
+    add_row("Speed Max",     0,  500, int(pp.speed_max * 100.f), 0.01, 2,
+        [this, idx](float v) { particle_effects_[idx].speed_max = v / 100.f; });
+    add_row("Lifetime Min",  0,  200, int(pp.lifetime_min * 10.f), 0.1, 1,
+        [this, idx](float v) { particle_effects_[idx].lifetime_min = v / 10.f; });
+    add_row("Lifetime Max",  0,  200, int(pp.lifetime_max * 10.f), 0.1, 1,
+        [this, idx](float v) { particle_effects_[idx].lifetime_max = v / 10.f; });
+    add_row("Size Min",      0,  100, int(pp.size_min * 1000.f), 0.001, 3,
+        [this, idx](float v) { particle_effects_[idx].size_min = v / 1000.f; });
+    add_row("Size Max",      0,  100, int(pp.size_max * 1000.f), 0.001, 3,
+        [this, idx](float v) { particle_effects_[idx].size_max = v / 1000.f; });
+    add_row("Spread",        0,  314, int(pp.spread * 100.f),    0.01, 2,
+        [this, idx](float v) { particle_effects_[idx].spread = v / 100.f; });
+    add_row("Field Str.",    0,  300, int(pp.field_strength * 100.f), 0.01, 2,
+        [this, idx](float v) { particle_effects_[idx].field_strength = v / 100.f; });
+    add_row("Attractor Sc.", 1,  500, int(pp.lorenz_scale * 1000.f), 0.001, 3,
+        [this, idx](float v) { particle_effects_[idx].lorenz_scale = v / 1000.f; });
+    add_row("Field Scale",   0,  300, int(pp.noise_freq * 100.f), 0.01, 2,
+        [this, idx](float v) { particle_effects_[idx].noise_freq = v / 100.f; });
+    add_row("Stretch",       0,  500, int(pp.stretch * 100.f),   0.01, 2,
+        [this, idx](float v) { particle_effects_[idx].stretch = v / 100.f; });
+    add_row("Audio React",   0,  100, int(pp.audio_react * 100.f), 0.01, 2,
+        [this, idx](float v) { particle_effects_[idx].audio_react = v / 100.f; });
+
+    // Helper: compact color picker row → swatch button + Auto checkbox + color lane.
+    auto add_color_row = [&](const char* hdr_txt, float* rgba,
+                             const QString& lane_label) {
+        sub_hdr(hdr_txt);
+
+        auto* row = new QWidget();
+        auto* rl  = new QHBoxLayout(row);
+        rl->setContentsMargins(0, 0, 0, 0);
+        rl->setSpacing(4);
+
+        // Swatch button — shows current color; click to pick.
+        auto* swatch = new QPushButton();
+        swatch->setFixedSize(80, 22);
+        swatch->setFlat(false);
+        auto update_swatch = [swatch](const float* c) {
+            const QColor qc = QColor::fromRgbF(c[0], c[1], c[2], c[3]);
+            const QString hex = qc.name();
+            swatch->setStyleSheet(
+                QString("background: %1; border: 1px solid #555; border-radius: 3px;")
+                    .arg(hex));
+        };
+        update_swatch(rgba);
+
+        // Auto checkbox.
+        auto* auto_cb = new QCheckBox("Auto");
+        auto_cb->setStyleSheet("color: #888; font-size: 10px;");
+        auto_cb->setFixedWidth(48);
+
+        // Color automation lane — parented to lanes_container_, hidden until Auto on.
+        auto* clane = new ColorAutoLaneWidget(lane_label, lanes_container_);
+        clane->setVisible(false);
+        qobject_cast<QVBoxLayout*>(lanes_container_->layout())->addWidget(clane);
+
+        // Swatch click → open QColorDialog; update backing float array + swatch.
+        connect(swatch, &QPushButton::clicked, this, [this, idx, rgba, swatch,
+                                                       update_swatch, auto_cb]() mutable {
+            if (auto_cb->isChecked()) return;
+            QColorDialog dlg(this);
+            dlg.setOption(QColorDialog::ShowAlphaChannel);
+            dlg.setOption(QColorDialog::DontUseNativeDialog);
+            dlg.setCurrentColor(QColor::fromRgbF(rgba[0], rgba[1], rgba[2], rgba[3]));
+            if (dlg.exec() != QDialog::Accepted) return;
+            const QColor c = dlg.selectedColor();
+            if (!c.isValid()) return;
+            rgba[0] = float(c.redF());
+            rgba[1] = float(c.greenF());
+            rgba[2] = float(c.blueF());
+            rgba[3] = float(c.alphaF());
+            update_swatch(rgba);
+            push_particle_effects();
+        });
+
+        // Auto toggled → show/hide lane; disable swatch when auto is on.
+        connect(auto_cb, &QCheckBox::toggled, this, [swatch, clane](bool on) {
+            clane->setVisible(on);
+            swatch->setEnabled(!on);
+        });
+
+        // Lane changed → immediately apply to backing array.
+        connect(clane, &ColorAutoLaneWidget::lane_changed, this, [this, idx, rgba,
+                                                                    swatch, clane,
+                                                                    auto_cb,
+                                                                    update_swatch]() mutable {
+            if (!auto_cb->isChecked()) return;
+            const float pos_t = (analysis_.duration > 0.f)
+                ? float(media_player_->position()) / (analysis_.duration * 1000.f)
+                : 0.f;
+            const QColor c = clane->color_at(pos_t);
+            rgba[0] = float(c.redF());
+            rgba[1] = float(c.greenF());
+            rgba[2] = float(c.blueF());
+            rgba[3] = float(c.alphaF());
+            update_swatch(rgba);
+            push_particle_effects();
+        });
+
+        rl->addWidget(swatch, 1);
+        rl->addWidget(auto_cb);
+        layout->addWidget(row);
+
+        color_auto_entries_.push_back({clane, auto_cb,
+            [this, idx, rgba, swatch, update_swatch](const QColor& c) mutable {
+                rgba[0] = float(c.redF());
+                rgba[1] = float(c.greenF());
+                rgba[2] = float(c.blueF());
+                rgba[3] = float(c.alphaF());
+                update_swatch(rgba);
+                push_particle_effects();
+            },
+            true  // is_ptl — cleaned up when build_ptl_body rebuilds
+        });
+    };
+
+    add_color_row("COLOR A", pp.color_a,
+                  QString("Ptl %1 Color A").arg(idx + 1));
+    add_color_row("COLOR B", pp.color_b,
+                  QString("Ptl %1 Color B").arg(idx + 1));
+
+    sub_hdr("POSITION");
+    add_row("X", -100, 100, int(pp.pos_x), 1.0, 0,
+        [this, idx](float v) { particle_effects_[idx].pos_x = v; });
+    add_row("Y", -100, 100, int(pp.pos_y), 1.0, 0,
+        [this, idx](float v) { particle_effects_[idx].pos_y = v; });
+    add_row("Z", -100, 100, int(pp.pos_z), 1.0, 0,
+        [this, idx](float v) { particle_effects_[idx].pos_z = v; });
+
+    sub_hdr("ROTATION");
+    add_row("Pitch", -180, 180, int(pp.pitch), 1.0, 0,
+        [this, idx](float v) { particle_effects_[idx].pitch = v; });
+    add_row("Yaw",   -180, 180, int(pp.yaw),   1.0, 0,
+        [this, idx](float v) { particle_effects_[idx].yaw = v; });
+    add_row("Roll",  -180, 180, int(pp.roll),  1.0, 0,
+        [this, idx](float v) { particle_effects_[idx].roll = v; });
+
+    ptl_detail_->layout()->addWidget(ptl_body_);
+    // Force geometry propagation so the scroll area sees the new content height.
+    ptl_detail_->adjustSize();
+    ptl_detail_->updateGeometry();
 }
 
 } // namespace kaos::reactor

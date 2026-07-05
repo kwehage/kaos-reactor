@@ -189,6 +189,9 @@ static Scene3D load_obj(const QString& path) {
         Mesh3D mesh;
         mesh.name = QString::fromStdString(shape.name);
 
+        // Tracks original position index per expanded vertex (needed for smooth normal gen).
+        std::vector<int> vertex_pos_idx;
+
         size_t index_offset = 0;
         for (size_t f = 0; f < shape.mesh.num_face_vertices.size(); ++f) {
             int fv = int(shape.mesh.num_face_vertices[f]);
@@ -209,6 +212,7 @@ static Scene3D load_obj(const QString& path) {
                         v.u =        float(attrib.texcoords[2 * idx.texcoord_index + 0]);
                         v.v = 1.f  - float(attrib.texcoords[2 * idx.texcoord_index + 1]);
                     }
+                    vertex_pos_idx.push_back(idx.vertex_index);
                     mesh.indices.push_back(uint32_t(mesh.vertices.size()));
                     mesh.vertices.push_back(v);
                 }
@@ -216,22 +220,36 @@ static Scene3D load_obj(const QString& path) {
             index_offset += fv;
         }
 
-        // Compute flat normals where missing
+        // If the file had no normals, generate smooth (area-weighted Phong) normals.
+        // Accumulate the unweighted cross-product for each face into its three
+        // original vertex positions, then normalize — this is area-weighted averaging.
         if (attrib.normals.empty()) {
+            const int n_pos = int(attrib.vertices.size() / 3);
+            std::vector<float> accum(n_pos * 3, 0.f);
             for (size_t t = 0; t + 2 < mesh.indices.size(); t += 3) {
-                auto& v0 = mesh.vertices[mesh.indices[t]];
-                auto& v1 = mesh.vertices[mesh.indices[t + 1]];
-                auto& v2 = mesh.vertices[mesh.indices[t + 2]];
-                float ax = v1.x - v0.x, ay = v1.y - v0.y, az = v1.z - v0.z;
-                float bx = v2.x - v0.x, by = v2.y - v0.y, bz = v2.z - v0.z;
+                const auto& v0 = mesh.vertices[mesh.indices[t]];
+                const auto& v1 = mesh.vertices[mesh.indices[t + 1]];
+                const auto& v2 = mesh.vertices[mesh.indices[t + 2]];
+                float ax = v1.x-v0.x, ay = v1.y-v0.y, az = v1.z-v0.z;
+                float bx = v2.x-v0.x, by = v2.y-v0.y, bz = v2.z-v0.z;
                 float nx = ay*bz - az*by;
                 float ny = az*bx - ax*bz;
                 float nz = ax*by - ay*bx;
+                for (uint32_t vi : {mesh.indices[t], mesh.indices[t+1], mesh.indices[t+2]}) {
+                    int pi = vertex_pos_idx[vi];
+                    accum[pi*3+0] += nx;
+                    accum[pi*3+1] += ny;
+                    accum[pi*3+2] += nz;
+                }
+            }
+            for (size_t i = 0; i < mesh.vertices.size(); i++) {
+                int pi = vertex_pos_idx[i];
+                float nx = accum[pi*3+0], ny = accum[pi*3+1], nz = accum[pi*3+2];
                 float len = std::sqrt(nx*nx + ny*ny + nz*nz);
                 if (len > 1e-6f) { nx /= len; ny /= len; nz /= len; }
-                v0.nx = v1.nx = v2.nx = nx;
-                v0.ny = v1.ny = v2.ny = ny;
-                v0.nz = v1.nz = v2.nz = nz;
+                mesh.vertices[i].nx = nx;
+                mesh.vertices[i].ny = ny;
+                mesh.vertices[i].nz = nz;
             }
         }
 

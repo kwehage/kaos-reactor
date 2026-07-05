@@ -1,0 +1,400 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// ── Data structures ───────────────────────────────────────────────────────────
+
+struct RtTri {
+    vec4 v0, v1, v2;   // vertex positions (xyz, w unused)
+    vec4 n0, n1, n2;   // vertex normals   (xyz, w unused)
+    vec4 albedo;        // rgb albedo
+    vec4 mat;           // x=metallic, y=roughness, z=emissive_strength
+};
+
+// BVH node (32 bytes, matches C++ BvhNode layout under std430).
+// tri_count == -1: interior node; right_or_first = right child index.
+//                  Left child is always at node_index + 1 (DFS preorder).
+// tri_count >= 0:  leaf node;     right_or_first = first triangle index.
+struct BvhNode {
+    vec3 aabb_min;
+    int  right_or_first;
+    vec3 aabb_max;
+    int  tri_count;
+};
+
+layout(rgba8, binding = 0) restrict writeonly uniform image2D out_image;
+
+layout(std140, binding = 1) uniform RtUBO {
+    mat4  inv_view;     // camera-to-world
+    mat4  inv_proj;     // NDC-to-view
+    vec4  cam_pos;      // world-space camera origin
+    vec4  light1_dir;   // normalized, pointing toward light
+    vec4  light1_col;   // rgb + w=intensity
+    vec4  light2_dir;
+    vec4  light2_col;
+    vec4  ambient;      // rgb + w=intensity
+    ivec4 ctrl;         // x=max_bounces, y=tri_count, z=frame_index
+    vec4  sky_col;
+} ubo;
+
+layout(std430, binding = 2) readonly buffer TriangleBuf {
+    RtTri tris[];
+};
+
+layout(std430, binding = 3) readonly buffer BvhBuf {
+    BvhNode bvh[];
+};
+
+// Progressive accumulation buffer (RGBA32F, read-write).
+// RGB = sum of linear radiance samples; A = sum of primary_hit samples.
+// ctrl.z (frame index) drives the running average weight.
+layout(rgba32f, binding = 4) uniform image2D accum_image;
+
+// ── PRNG ──────────────────────────────────────────────────────────────────────
+
+uint g_seed;
+
+uint uhash(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+float rand1() {
+    g_seed = uhash(g_seed);
+    return float(g_seed) * (1.0 / 4294967296.0);
+}
+
+// ── Orthonormal basis ─────────────────────────────────────────────────────────
+
+void onb(vec3 N, out vec3 T, out vec3 B) {
+    vec3 up = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    T = normalize(cross(up, N));
+    B = cross(N, T);
+}
+
+// ── Sampling ─────────────────────────────────────────────────────────────────
+
+const float PI = 3.14159265358979;
+
+// Cosine-weighted hemisphere (importance-samples Lambertian BRDF).
+vec3 cosine_hemisphere(vec3 N) {
+    float r1 = rand1();
+    float r2 = rand1();
+    float phi = 2.0 * PI * r1;
+    float sq  = sqrt(r2);
+    vec3 T, B;
+    onb(N, T, B);
+    return normalize(T * cos(phi) * sq + B * sin(phi) * sq + N * sqrt(1.0 - r2));
+}
+
+// GGX visible-normal microfacet sample (importance-samples D(H)*NdH).
+vec3 sample_ggx_H(vec3 N, float roughness) {
+    float r1  = rand1();
+    float r2  = rand1();
+    float a   = roughness * roughness;
+    float phi = 2.0 * PI * r1;
+    float cos_theta = sqrt((1.0 - r2) / max(1.0 + (a * a - 1.0) * r2, 1e-6));
+    float sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+    vec3 H_local = vec3(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
+    vec3 T, B;
+    onb(N, T, B);
+    return normalize(T * H_local.x + B * H_local.y + N * H_local.z);
+}
+
+// ── GGX PBR BRDF ─────────────────────────────────────────────────────────────
+
+float distribution_ggx(float NdH, float roughness) {
+    float a  = roughness * roughness;
+    float a2 = a * a;
+    float d  = (NdH * NdH) * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+float geometry_schlick_ggx(float NdV, float roughness) {
+    float k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    return NdV / (NdV * (1.0 - k) + k);
+}
+
+float geometry_smith(float NdV, float NdL, float roughness) {
+    return geometry_schlick_ggx(NdV, roughness) *
+           geometry_schlick_ggx(NdL, roughness);
+}
+
+vec3 fresnel_schlick(float cos_theta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(max(1.0 - cos_theta, 0.0), 5.0);
+}
+
+// Full GGX PBR direct contribution from one directional light.
+vec3 brdf_direct(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic,
+                 float roughness, vec3 F0, vec3 radiance) {
+    vec3  H    = normalize(V + L);
+    float NdL  = max(dot(N, L),  0.0);
+    float NdV  = max(dot(N, V),  0.0);
+    float NdH  = max(dot(N, H),  0.0);
+    float HdV  = max(dot(H, V),  0.0);
+    float NDF  = distribution_ggx(NdH, roughness);
+    float G    = geometry_smith(NdV, NdL, roughness);
+    vec3  F    = fresnel_schlick(HdV, F0);
+    vec3  kD   = (1.0 - F) * (1.0 - metallic);
+    float denom = 4.0 * NdV * NdL + 0.0001;
+    vec3  spec  = (NDF * G * F) / denom;
+    return (kD * albedo / PI + spec) * radiance * NdL;
+}
+
+// ── Ray–triangle intersection (Möller–Trumbore) ───────────────────────────────
+
+bool intersect_tri(vec3 ro, vec3 rd,
+                   vec3 v0, vec3 v1, vec3 v2,
+                   out float t, out vec2 bary) {
+    vec3  e1 = v1 - v0;
+    vec3  e2 = v2 - v0;
+    vec3  h  = cross(rd, e2);
+    float a  = dot(e1, h);
+    if (abs(a) < 1e-6) return false;
+    float f  = 1.0 / a;
+    vec3  s  = ro - v0;
+    float u  = f * dot(s, h);
+    if (u < 0.0 || u > 1.0) return false;
+    vec3  q  = cross(s, e1);
+    float v  = f * dot(rd, q);
+    if (v < 0.0 || u + v > 1.0) return false;
+    t = f * dot(e2, q);
+    bary = vec2(u, v);
+    return t > 1e-4;
+}
+
+// ── BVH AABB slab test ────────────────────────────────────────────────────────
+
+bool aabb_hit(vec3 ro, vec3 inv_rd, vec3 aabb_min, vec3 aabb_max, float t_max) {
+    vec3 t0 = (aabb_min - ro) * inv_rd;
+    vec3 t1 = (aabb_max - ro) * inv_rd;
+    vec3 tn = min(t0, t1);
+    vec3 tf = max(t0, t1);
+    float tmin = max(max(tn.x, tn.y), tn.z);
+    float tmax = min(min(tf.x, tf.y), tf.z);
+    return tmax >= max(tmin, 0.0) && tmin < t_max;
+}
+
+// ── Scene traversal (BVH) ─────────────────────────────────────────────────────
+
+struct HitInfo {
+    float t;
+    int   tri_id;
+    vec2  bary;
+};
+
+bool scene_intersect(vec3 ro, vec3 rd, int skip, out HitInfo hit) {
+    hit.t      = 1e30;
+    hit.tri_id = -1;
+    if (ubo.ctrl.y == 0) return false;
+
+    vec3 inv_rd = 1.0 / rd;
+    int  stack[64];
+    int  sp = 0;
+    stack[sp++] = 0;
+
+    while (sp > 0) {
+        int      node_idx = stack[--sp];
+        BvhNode  node     = bvh[node_idx];
+
+        if (!aabb_hit(ro, inv_rd, node.aabb_min, node.aabb_max, hit.t)) continue;
+
+        if (node.tri_count >= 0) {
+            for (int i = 0; i < node.tri_count; i++) {
+                int ti = node.right_or_first + i;
+                if (ti == skip) continue;
+                float t; vec2 b;
+                if (intersect_tri(ro, rd, tris[ti].v0.xyz, tris[ti].v1.xyz, tris[ti].v2.xyz, t, b)
+                        && t < hit.t) {
+                    hit.t = t; hit.tri_id = ti; hit.bary = b;
+                }
+            }
+        } else {
+            // Interior: push right child first (LIFO → left processed first).
+            if (sp < 63) stack[sp++] = node.right_or_first;
+            if (sp < 63) stack[sp++] = node_idx + 1;
+        }
+    }
+    return hit.tri_id >= 0;
+}
+
+// Occlusion-only test (early exit on first hit).
+bool scene_occluded(vec3 ro, vec3 rd, int skip) {
+    if (ubo.ctrl.y == 0) return false;
+
+    vec3 inv_rd = 1.0 / rd;
+    int  stack[64];
+    int  sp = 0;
+    stack[sp++] = 0;
+
+    while (sp > 0) {
+        int      node_idx = stack[--sp];
+        BvhNode  node     = bvh[node_idx];
+
+        if (!aabb_hit(ro, inv_rd, node.aabb_min, node.aabb_max, 1e30)) continue;
+
+        if (node.tri_count >= 0) {
+            for (int i = 0; i < node.tri_count; i++) {
+                int ti = node.right_or_first + i;
+                if (ti == skip) continue;
+                float t; vec2 b;
+                if (intersect_tri(ro, rd, tris[ti].v0.xyz, tris[ti].v1.xyz, tris[ti].v2.xyz, t, b))
+                    return true;
+            }
+        } else {
+            if (sp < 63) stack[sp++] = node.right_or_first;
+            if (sp < 63) stack[sp++] = node_idx + 1;
+        }
+    }
+    return false;
+}
+
+// ── Path tracing ──────────────────────────────────────────────────────────────
+
+// Returns accumulated radiance. primary_hit is true iff the primary ray hit
+// geometry; false means the background (composite will use bg_texture_ instead).
+vec3 path_trace(vec3 ro, vec3 rd, out bool primary_hit) {
+    vec3 throughput = vec3(1.0);
+    vec3 radiance   = vec3(0.0);
+    primary_hit     = false;
+
+    int max_b = max(ubo.ctrl.x, 1);
+
+    for (int bounce = 0; bounce < max_b; ++bounce) {
+        HitInfo hit;
+        if (!scene_intersect(ro, rd, -1, hit)) {
+            // Sky / miss — only add sky contribution on secondary bounces.
+            if (bounce > 0) radiance += throughput * ubo.sky_col.rgb;
+            break;
+        }
+        if (bounce == 0) primary_hit = true;
+
+        RtTri tri = tris[hit.tri_id];
+        float w   = 1.0 - hit.bary.x - hit.bary.y;
+        vec3  P   = ro + rd * hit.t;
+        vec3  N   = normalize(tri.n0.xyz * w
+                            + tri.n1.xyz * hit.bary.x
+                            + tri.n2.xyz * hit.bary.y);
+        if (dot(N, rd) > 0.0) N = -N;
+
+        vec3  albedo    = tri.albedo.rgb;
+        float metallic  = tri.mat.x;
+        float roughness = max(tri.mat.y, 0.04);
+        float emissive  = tri.mat.z;
+        vec3  F0        = mix(vec3(0.04), albedo, metallic);
+        vec3  V         = -rd;
+
+        // Emissive
+        radiance += throughput * albedo * emissive;
+
+        // Ambient (diffuse only)
+        radiance += throughput * ubo.ambient.rgb * ubo.ambient.w * albedo * (1.0 - metallic);
+
+        // Direct light 1 (hard shadow)
+        {
+            vec3 L = ubo.light1_dir.xyz;
+            if (!scene_occluded(P + N * 1e-3, L, hit.tri_id)) {
+                radiance += throughput * brdf_direct(
+                    N, V, L, albedo, metallic, roughness, F0,
+                    ubo.light1_col.rgb * ubo.light1_col.w);
+            }
+        }
+
+        // Direct light 2 (hard shadow)
+        {
+            vec3 L = ubo.light2_dir.xyz;
+            if (!scene_occluded(P + N * 1e-3, L, hit.tri_id)) {
+                radiance += throughput * brdf_direct(
+                    N, V, L, albedo, metallic, roughness, F0,
+                    ubo.light2_col.rgb * ubo.light2_col.w);
+            }
+        }
+
+        // Russian roulette after first bounce
+        if (bounce >= 1) {
+            float p = max(throughput.r, max(throughput.g, throughput.b));
+            if (rand1() > p) break;
+            throughput /= p;
+        }
+
+        // Fresnel-weighted split between specular and diffuse bounce
+        vec3  F_look = fresnel_schlick(max(dot(N, V), 0.0), F0);
+        float p_spec = clamp(max(F_look.r, max(F_look.g, F_look.b)), 0.0, 1.0);
+
+        if (rand1() < p_spec) {
+            // Specular: GGX microfacet importance sample
+            vec3  H      = sample_ggx_H(N, roughness);
+            vec3  next_d = reflect(-V, H);
+            if (dot(next_d, N) <= 0.0) break;
+            float NdV = max(dot(N, V),      0.0);
+            float NdL = max(dot(N, next_d), 0.0);
+            float NdH = max(dot(N, H),      0.0);
+            float VdH = max(dot(V, H),      0.0);
+            float G   = geometry_smith(NdV, NdL, roughness);
+            vec3  F   = fresnel_schlick(VdH, F0);
+            // PDF of GGX sample: D(H)*NdH / (4*VdH)
+            // BRDF*cos / PDF = G*F*VdH / (NdH*NdV)  (simplified)
+            throughput *= G * F * VdH / max(NdH * NdV * p_spec, 1e-4);
+            ro = P + N * 1e-3;
+            rd = next_d;
+        } else {
+            // Diffuse: cosine-weighted hemisphere
+            // BRDF = albedo*(1-m)/PI, PDF = cos/PI, weight = albedo*(1-m)
+            throughput *= albedo * (1.0 - metallic) / max(1.0 - p_spec, 1e-4);
+            ro = P + N * 1e-3;
+            rd = cosine_hemisphere(N);
+        }
+    }
+
+    return radiance;
+}
+
+// ── Entry point ───────────────────────────────────────────────────────────────
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(out_image);
+    if (px.x >= sz.x || px.y >= sz.y) return;
+
+    // Stable per-pixel seed, unique per frame.
+    g_seed = uhash(uint(px.x + sz.x * px.y) ^ uhash(uint(ubo.ctrl.z)));
+
+    // Jittered sample for anti-aliasing.
+    vec2 jitter = vec2(rand1() - 0.5, rand1() - 0.5);
+    vec2 uv     = (vec2(px) + 0.5 + jitter) / vec2(sz);
+
+    // Reconstruct world-space primary ray from camera matrices.
+    vec2 ndc      = uv * 2.0 - 1.0;
+    vec4 vs       = ubo.inv_proj * vec4(ndc, 1.0, 1.0);
+    vs           /= vs.w;
+    vec3 ray_dir  = normalize((ubo.inv_view * vec4(vs.xyz, 0.0)).xyz);
+    vec3 ray_orig = ubo.cam_pos.xyz;
+
+    bool primary_hit;
+    vec3 color = path_trace(ray_orig, ray_dir, primary_hit);
+
+    // Progressive accumulation — blend this sample into the running mean.
+    // Accumulate raw linear radiance so tonemapping is applied to the average.
+    // ctrl.z is reset to 0 whenever the camera or scene changes, which causes
+    // the accumulation to restart (no imageLoad on frame 0 avoids reading
+    // uninitialised texels).
+    float n = float(ubo.ctrl.z);
+    vec4  new_val = vec4(color, primary_hit ? 1.0 : 0.0);
+    vec4  blended;
+    if (n > 0.0) {
+        vec4 accum = imageLoad(accum_image, px);
+        blended = mix(accum, new_val, 1.0 / (n + 1.0));
+    } else {
+        blended = new_val;
+    }
+    imageStore(accum_image, px, blended);
+
+    // Tonemap + gamma-correct the accumulated mean for display.
+    vec3 display = blended.rgb / (blended.rgb + vec3(1.0));
+    display = pow(display, vec3(1.0 / 2.2));
+
+    // alpha carries coverage: 1 = geometry hit, 0 = background.
+    // Accumulated alpha gives smooth, anti-aliased edges over time.
+    imageStore(out_image, px, vec4(display, blended.a));
+}

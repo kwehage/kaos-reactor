@@ -1,0 +1,1548 @@
+#version 450
+layout(local_size_x = 256) in;
+
+struct Particle {
+    vec4 pos_lt;    // xyz = world position, w = remaining lifetime (≤0 → dead)
+    vec4 vel_mlt;   // xyz = velocity (world units/s), w = max_lifetime
+    vec4 color;     // rgba
+    vec4 size_aux;  // x = display size (world units), yzw = unused
+};
+
+layout(std430, binding = 1) buffer Particles { Particle particles[]; };
+
+layout(std140, binding = 0) uniform ParticleComputeUBO {
+    vec4  emitter_pos;  // xyz = emitter world pos
+    vec4  emitter_dir;  // xyz = emit direction (normalised), w = cone spread (radians)
+    vec4  color_a;
+    vec4  color_b;
+    vec4  timing;       // x=lt_min, y=lt_max, z=sz_min, w=sz_max
+    vec4  speed;        // x=spd_min, y=spd_max, z=dt, w=elapsed_time
+    vec4  audio;        // x=rms, y=bass, z=beat, w=treble
+    vec4  field;        // x=strength, y=attractor_scale, z=freq/radius, w=audio_react
+    vec4  camera_pos;   // xyz = world-space camera position
+    uvec4 ctrl;         // x=write_head, y=spawn_count, z=mode, w=max_particles
+    vec4  fluid0;       // x=H half-extent, y=rest_density, z=viscosity, w=relax_eps
+    vec4  fluid1;       // x=tilt_gain, y=impulse_gain, z=boundary_inset, w=stiffness
+} cu;
+
+// ── Hash / pseudo-random ───────────────────────────────────────────────────────
+
+uint uhash(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+float frand(uint seed) { return float(uhash(seed)) * (1.0 / 4294967296.0); }
+
+vec3 rand3(uint s) {
+    return vec3(frand(s), frand(s + 1u), frand(s + 2u)) * 2.0 - 1.0;
+}
+
+// ── Cone-distributed spawn direction ──────────────────────────────────────────
+
+vec3 cone_dir(uint seed, vec3 dir, float spread) {
+    float theta = frand(seed)      * 6.28318530;
+    float phi   = frand(seed + 1u) * spread;
+    vec3 up = abs(dir.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0);
+    vec3 t  = normalize(cross(dir, up));
+    vec3 b  = cross(dir, t);
+    return normalize(cos(phi) * dir + sin(phi) * (cos(theta) * t + sin(theta) * b));
+}
+
+// ── Solar node shared cache (populated once per workgroup) ────────────────────
+const uint kSolarNodes = 500u;
+shared vec3 g_node_dirs[kSolarNodes];  // final repulsion-corrected positions
+shared vec3 g_node_base[kSolarNodes];  // pre-repulsion positions (staging)
+
+// ── Solar plasma: active-region node position on sphere ───────────────────────
+// Returns a unit vector pointing to node nid's current surface position.
+// Nodes drift with differential rotation (equatorial faster) and oscillate slowly.
+vec3 solar_node_dir(uint nid) {
+    float t   = cu.speed.w;
+    uint  ns  = uhash(nid + 200u);
+    // Fibonacci sphere: maximally uniform base placement, small hash jitter for organics.
+    const float golden_angle = 2.39996323;  // 2π / φ²
+    float fn   = float(nid);
+    float fN   = float(kSolarNodes);
+    float jitter = 0.35 / sqrt(fN);  // jitter ≈ 15% of average spacing
+    float lat0 = acos(clamp(1.0 - (2.0 * fn + 1.0) / fN, -0.9999, 0.9999))
+               + (frand(ns + 1u) - 0.5) * jitter;
+    float lon0 = mod(fn * golden_angle, 6.28318)
+               + (frand(ns + 2u) - 0.5) * jitter;
+    // Differential rotation: cos(lat)=1 at equator → faster there.
+    float rot_spd  = cu.field.x * (0.013 + abs(cos(lat0)) * 0.023);
+    // Slow oscillation about the base position.
+    float osc_amp  = 0.04 + frand(ns + 3u) * 0.05;
+    float osc_ph   = frand(ns + 4u) * 6.28318;
+    float osc_rate = (0.04 + frand(ns + 5u) * 0.08) * cu.field.x;
+    // Jupiter-like wave: latitude-band dependent longitude wave.
+    float wave_lon = frand(ns + 6u) * 0.06
+                   * sin(lat0 * 3.0 + t * cu.field.x * 0.22 + frand(ns + 7u) * 6.28318);
+    float lon = lon0 + t * rot_spd + osc_amp * sin(t * osc_rate + osc_ph) + wave_lon;
+    float lat = lat0 + osc_amp * 0.4 * cos(t * osc_rate * 1.3 + osc_ph + 0.9);
+    return vec3(sin(lat) * cos(lon), cos(lat), sin(lat) * sin(lon));
+}
+
+// ── Strange attractor field functions ─────────────────────────────────────────
+// All functions take/return world-space coords.
+// Internal scale: cu.field.y * K normalises each attractor so ≈2 world units
+// wide at default field.y = 0.04, matching the Lorenz visual scale.
+
+vec3 lorenz_vel(vec3 pw) {
+    float sc = cu.field.y;                          // K=1, natural extent ~50
+    vec3  p  = (pw - cu.emitter_pos.xyz) / sc;
+    const float sig = 10.0, rho = 28.0, bet = 8.0 / 3.0;
+    return vec3(sig*(p.y - p.x), p.x*(rho - p.z) - p.y, p.x*p.y - bet*p.z) * sc;
+}
+
+vec3 rossler_vel(vec3 pw) {
+    float sc = cu.field.y * 2.5;                    // K=2.5, natural extent ~20
+    vec3  p  = (pw - cu.emitter_pos.xyz) / sc;
+    const float a = 0.2, b = 0.2, c = 5.7;
+    return vec3(-p.y - p.z, p.x + a*p.y, b + p.z*(p.x - c)) * sc;
+}
+
+vec3 aizawa_vel(vec3 pw) {
+    float sc = cu.field.y * 25.0;                   // K=25, natural extent ~2
+    vec3  p  = (pw - cu.emitter_pos.xyz) / sc;
+    const float a=0.95, b=0.7, c=0.6, d=3.5, e=0.25, f=0.1;
+    return vec3(
+        (p.z - b)*p.x - d*p.y,
+        d*p.x + (p.z - b)*p.y,
+        c + a*p.z - p.z*p.z*p.z/3.0
+            - (p.x*p.x + p.y*p.y)*(1.0 + e*p.z) + f*p.z*p.x*p.x*p.x
+    ) * sc;
+}
+
+vec3 thomas_vel(vec3 pw) {
+    float sc = cu.field.y * 7.5;                    // K=7.5, natural extent ~7
+    vec3  p  = (pw - cu.emitter_pos.xyz) / sc;
+    const float b = 0.19;
+    return vec3(sin(p.y) - b*p.x, sin(p.z) - b*p.y, sin(p.x) - b*p.z) * sc;
+}
+
+vec3 halvorsen_vel(vec3 pw) {
+    float sc = cu.field.y * 10.0;                   // K=10, natural extent ~5
+    vec3  p  = (pw - cu.emitter_pos.xyz) / sc;
+    const float a = 1.89;
+    return vec3(
+        -a*p.x - 4.0*p.y - 4.0*p.z - p.y*p.y,
+        -a*p.y - 4.0*p.z - 4.0*p.x - p.z*p.z,
+        -a*p.z - 4.0*p.x - 4.0*p.y - p.x*p.x
+    ) * sc;
+}
+
+vec3 dadras_vel(vec3 pw) {
+    float sc = cu.field.y * 4.2;                    // K=4.2, natural extent ~12
+    vec3  p  = (pw - cu.emitter_pos.xyz) / sc;
+    const float pp=3.0, q=2.7, r=1.7, c=2.0, e=9.0;
+    return vec3(
+        p.y - pp*p.x + q*p.y*p.z,
+        r*p.y - p.x*p.z + p.z,
+        c*p.x*p.y - e*p.z
+    ) * sc;
+}
+
+vec3 chen_lee_vel(vec3 pw) {
+    float sc = cu.field.y * 1.25;                   // K=1.25, natural extent ~40
+    vec3  p  = (pw - cu.emitter_pos.xyz) / sc;
+    const float a=5.0, b=-10.0, c=-0.38;
+    return vec3(a*p.x - p.y*p.z, b*p.y + p.x*p.z, c*p.z + p.x*p.y/3.0) * sc;
+}
+
+// ── Other field modes ──────────────────────────────────────────────────────────
+
+// Plasma: animated sinusoidal divergence-free-ish field.
+vec3 plasma_vel(vec3 p, float t) {
+    float f = cu.field.z;
+    return vec3(
+        sin(p.y * f * 3.0 + t * 0.70) * cos(p.z * f * 2.0 + t * 0.50),
+        sin(p.z * f * 3.0 + t * 0.90) * cos(p.x * f * 2.0 + t * 0.30),
+        sin(p.x * f * 3.0 + t * 0.50) * cos(p.y * f * 2.0 + t * 0.70)
+    );
+}
+
+// Gravity wells: 3 wells orbiting the emitter.
+vec3 gravity_accel(vec3 pos, float t, float str) {
+    float r            = cu.field.z;
+    float beat_repulse = cu.audio.z * cu.field.w;
+    vec3  total        = vec3(0.0);
+    for (int i = 0; i < 3; i++) {
+        float fi    = float(i);
+        float angle = t * 0.25 + fi * 2.09439510;
+        float vert  = t * (0.13 + fi * 0.07);
+        vec3  well  = cu.emitter_pos.xyz + vec3(cos(angle)*r, sin(vert)*r*0.5, sin(angle)*r);
+        vec3  delta = well - pos;
+        float dist2 = dot(delta, delta);
+        float dist  = sqrt(dist2) + 0.001;
+        float sgn   = 1.0 - beat_repulse * 2.0;
+        total += (delta / dist) * (str / (dist2 + 0.01)) * sgn;
+    }
+    return total * (1.0 + cu.audio.y * cu.field.w);
+}
+
+// Wave surface: multi-octave sine field; returns velocity to ride the surface.
+// Multi-octave aperiodic wave height.  Audio drives each frequency band separately.
+// Bass inflates low-freq swells, treble drives chop, beat spikes the slow breath.
+float wave_h(float x, float z, float t) {
+    float f  = cu.field.z;
+    float ar = cu.field.w;
+    float bass   = 1.0 + cu.audio.y * ar * 3.0;
+    float treble = 1.0 + cu.audio.w * ar * 2.5;
+    float rms    = 1.0 + cu.audio.x * ar * 1.5;
+    float beat   = 1.0 + cu.audio.z * ar * 6.0;  // sharp spike on kick
+
+    float h = 0.0;
+    // Primary swell — bass driven
+    h += sin(x*f*1.000 + t*1.100) * cos(z*f*0.800 + t*0.900) * 1.000 * bass;
+    // Golden-ratio cross-swell — bass driven
+    h += sin(x*f*1.618 + z*f*0.707 + t*0.691) * 0.600 * bass;
+    // Counter-diagonal — RMS driven
+    h += sin(x*f*0.382 - z*f*1.414 + t*1.571) * cos(x*f*0.271 + t*0.480) * 0.380 * rms;
+    // Choppy ripples — treble driven
+    h += sin(x*f*2.236 + z*f*1.732 + t*0.412) * 0.220 * treble;
+    h += cos(x*f*0.577 - z*f*2.449 + t*1.823) * sin(z*f*0.618 + t*1.191) * 0.160 * treble;
+    // High-freq texture — treble driven
+    h += sin(x*f*3.141 + z*f*2.718 - t*0.953) * 0.090 * treble;
+    h += cos(x*f*1.902 - z*f*1.175 + t*2.094) * sin(x*f*0.809 + z*f*1.309 - t*0.628) * 0.060 * treble;
+    // Slow breath — bass + beat spike (makes the whole surface heave on kick)
+    h += sin(x*f*0.100 + z*f*0.127 + t*0.211) * 0.400 * bass * beat;
+    return h;
+}
+
+vec3 wave_field(vec3 pw, float t) {
+    float A   = cu.field.x * 0.35;
+    vec3  rel = pw - cu.emitter_pos.xyz;
+    float h   = A * wave_h(rel.x, rel.z, t);
+    // Surface-tangent drift from wave gradient (finite diff).
+    float eps = 0.02;
+    float dx  = A * (wave_h(rel.x + eps, rel.z, t) - wave_h(rel.x - eps, rel.z, t)) / (2.0*eps);
+    float dz  = A * (wave_h(rel.x, rel.z + eps, t) - wave_h(rel.x, rel.z - eps, t)) / (2.0*eps);
+    // Spring stiffness surges on beat so particles snap to the new heaved surface.
+    float ar       = cu.field.w;
+    float spring_k = 5.0 + cu.audio.z * ar * 25.0;
+    float drift    = 0.5 + cu.audio.x  * ar * 1.0;
+    return vec3(dx * drift, (h - rel.y) * spring_k, dz * drift);
+}
+
+// Magnetic dipole: field of a dipole with moment m=field.x along +Y.
+// B = (3(m·r̂)r̂ − m) / |r|³  (in normalised/scaled coords).
+vec3 dipole_field(vec3 pw) {
+    vec3  r   = pw - cu.emitter_pos.xyz;
+    float r2  = dot(r, r);
+    float r5  = r2 * r2 * sqrt(r2) + 1e-4;
+    // moment along Y
+    vec3  m   = vec3(0.0, cu.field.x, 0.0);
+    float mdr = dot(m, r);
+    vec3  B   = (3.0 * mdr * r - m * r2) / r5;
+    float Blen = length(B) + 1e-7;
+    return (B / Blen) * cu.field.x;
+}
+
+// Nebula: analytically divergence-free curl noise (∇×A).
+// Two octaves of a vector potential A give a field with zero divergence,
+// so particles swirl into wispy filaments without clumping or dispersing.
+vec3 nebula_curl(vec3 p, float t) {
+    // First octave — large-scale galactic swirls.
+    float f1 = cu.field.z * 0.50;
+    float f2 = cu.field.z * 0.809;  // φ/2 — golden ratio
+    float f3 = cu.field.z * 0.707;  // 1/√2
+    float ta = t * 0.09, tb = t * 0.11, tc = t * 0.10;
+    // A = (sin(y*f1+z*f2+ta), sin(z*f1+x*f3+tb), sin(x*f2+y*f3+tc))
+    // curl(A) computed analytically to guarantee ∇·curl(A) = 0.
+    vec3 c = vec3(
+        f3*cos(p.x*f2 + p.y*f3 + tc) - f1*cos(p.z*f1 + p.x*f3 + tb),
+        f2*cos(p.y*f1 + p.z*f2 + ta) - f2*cos(p.x*f2 + p.y*f3 + tc),
+        f3*cos(p.z*f1 + p.x*f3 + tb) - f1*cos(p.y*f1 + p.z*f2 + ta)
+    );
+    // Second octave — fine filament detail (treble-driven amplitude).
+    float f4 = cu.field.z * 1.618;
+    float f5 = cu.field.z * 1.414;
+    float f6 = cu.field.z * 1.732;
+    float td = t * 0.19, te = t * 0.23, tf = t * 0.17;
+    vec3 c2 = vec3(
+        f6*cos(p.x*f5 + p.y*f6 + tf) - f4*cos(p.z*f4 + p.x*f6 + te),
+        f5*cos(p.y*f4 + p.z*f5 + td) - f5*cos(p.x*f5 + p.y*f6 + tf),
+        f6*cos(p.z*f4 + p.x*f6 + te) - f4*cos(p.y*f4 + p.z*f5 + td)
+    );
+    float ar           = cu.field.w;
+    float treble_boost = 1.0 + cu.audio.w * ar * 2.0;
+    return c + c2 * 0.25 * treble_boost;
+}
+
+// ── Spawn ─────────────────────────────────────────────────────────────────────
+
+void spawn(uint idx) {
+    uint s = uhash(idx ^ uhash(uint(cu.speed.w * 1000.0)));
+
+    float lt  = cu.timing.x + frand(s + 4u) * (cu.timing.y - cu.timing.x);
+    float sz  = cu.timing.z + frand(s + 5u) * (cu.timing.w - cu.timing.z);
+    float spd = cu.speed.x  + frand(s + 6u) * (cu.speed.y  - cu.speed.x);
+    vec4  col = mix(cu.color_a, cu.color_b, frand(s + 7u));
+    col.a = 1.0;
+
+    uint mode = cu.ctrl.z;
+    vec3 pos, vel;
+
+    if (mode == 1u) {
+        // Lorenz: scatter in attractor phase space.
+        float sc = cu.field.y;
+        pos = cu.emitter_pos.xyz + vec3(
+            (frand(s + 9u)  * 2.0 - 1.0) * sc * 12.0,
+            (frand(s + 10u) * 2.0 - 1.0) * sc * 15.0,
+            frand(s + 11u) * sc * 20.0 + sc * 5.0);
+        vel = vec3(0.0);
+
+    } else if (mode == 3u) {
+        // Gravity wells: sphere around emitter at well orbit radius.
+        float r  = cu.field.z;
+        vec3 rnd = normalize(rand3(s + 9u));
+        pos = cu.emitter_pos.xyz + rnd * r * (frand(s + 12u) * 0.8 + 0.2);
+        vel = rand3(s + 13u) * spd;
+
+    } else if (mode >= 4u && mode <= 9u) {
+        // Strange attractors: scatter uniformly in a sphere sized to the basin.
+        // All are normalised so cu.field.y * 25 ≈ half the basin width.
+        float sr = cu.field.y * 25.0;
+        vec3 rnd = normalize(rand3(s + 9u));
+        pos = cu.emitter_pos.xyz + rnd * sr * frand(s + 12u);
+        vel = vec3(0.0);
+
+    } else if (mode == 10u) {
+        // Wave surface: spawn on the animated surface.
+        float area = 10.0;
+        float x = (frand(s + 9u) * 2.0 - 1.0) * area;
+        float z = (frand(s + 10u) * 2.0 - 1.0) * area;
+        float t = cu.speed.w;
+        float A = cu.field.x * 0.35;
+        float h = A * wave_h(x, z, t);
+        pos = cu.emitter_pos.xyz + vec3(x, h, z);
+        vel = vec3(0.0);
+
+    } else if (mode == 11u) {
+        // Magnetic dipole: spawn on a sphere at radius field.z.
+        float r  = cu.field.z;
+        vec3 rnd = normalize(rand3(s + 9u));
+        pos = cu.emitter_pos.xyz + rnd * r;
+        vel = vec3(0.0);
+
+    } else if (mode == 12u) {
+        // Nebula: volume-distributed spawn inside a cloud sized by Field Scale.
+        float r_nebula = 2.5 / max(cu.field.z, 0.1);
+        // pow(u, 1/3) gives uniform radial CDF over sphere volume.
+        float r_frac   = pow(frand(s + 12u), 0.333);
+        vec3  rnd      = normalize(rand3(s + 9u));
+        pos = cu.emitter_pos.xyz + rnd * r_nebula * r_frac;
+        vel = rand3(s + 13u) * spd * 0.05;  // very slow initial drift
+
+    } else if (mode == 13u) {
+        // Cloud/Fog: center-weighted ellipsoid spawn (denser toward core).
+        float r_cloud = 2.0 / max(cu.field.z, 0.1);
+        float r_frac  = pow(frand(s + 12u), 0.5);   // √ = slight center weighting
+        vec3  rnd     = normalize(rand3(s + 9u));
+        // Flatten the Y axis to make fog/stratus layers; field.y controls aspect.
+        float y_scale = clamp(cu.field.y * 25.0, 0.05, 1.0);
+        rnd.y *= y_scale;
+        pos = cu.emitter_pos.xyz + rnd * r_cloud * r_frac;
+        vel = rand3(s + 13u) * spd * 0.02;
+
+    } else if (mode == 14u) {
+        // Fire: tight cone shooting upward from emitter base.
+        float base_r = max(cu.field.z * 0.05, 0.01);
+        pos = cu.emitter_pos.xyz + vec3(
+            (frand(s +  9u) * 2.0 - 1.0) * base_r,
+            0.0,
+            (frand(s + 10u) * 2.0 - 1.0) * base_r);
+        vel = cone_dir(s + 11u, vec3(0.0, 1.0, 0.0), cu.emitter_dir.w) * spd;
+        col = cu.color_a;  col.a = 1.0;   // born hot
+
+    } else if (mode == 15u) {
+        // Smoke: tight plume just above the emitter.
+        float r_smoke = max(cu.field.z * 0.08, 0.01);
+        pos = cu.emitter_pos.xyz + vec3(
+            (frand(s +  9u) * 2.0 - 1.0) * r_smoke,
+            frand(s + 10u) * r_smoke,
+            (frand(s + 11u) * 2.0 - 1.0) * r_smoke);
+        vel = vec3(
+            (frand(s + 12u) * 2.0 - 1.0) * spd * 0.1,
+             spd * (0.4 + frand(s + 13u) * 0.3),
+            (frand(s + 14u) * 2.0 - 1.0) * spd * 0.1);
+        col = cu.color_a;  col.a = 1.0;   // dark at birth
+
+    } else if (mode == 16u) {
+        // Rain: horizontal slab 3 units above emitter, ±4 coverage.
+        float wind_x = sin(cu.speed.w * 0.31) * cu.field.x * 0.25;
+        pos = cu.emitter_pos.xyz + vec3(
+            (frand(s +  9u) * 2.0 - 1.0) * 4.0,
+             3.0,
+            (frand(s + 10u) * 2.0 - 1.0) * 4.0);
+        vel = vec3(wind_x, -spd, 0.0);
+
+    } else if (mode == 17u) {
+        // Snow: wide slab above emitter, ±5 coverage, nearly still initial velocity.
+        pos = cu.emitter_pos.xyz + vec3(
+            (frand(s +  9u) * 2.0 - 1.0) * 5.0,
+             3.0,
+            (frand(s + 10u) * 2.0 - 1.0) * 5.0);
+        vel = vec3(
+            (frand(s + 11u) * 2.0 - 1.0) * 0.05,
+            -spd * 0.15,
+            (frand(s + 12u) * 2.0 - 1.0) * 0.05);
+
+    } else if (mode == 18u) {
+        // Lightning: initial pos/vel ignored — update overrides deterministically each frame.
+        pos = cu.emitter_pos.xyz + rand3(s + 9u) * 0.02;
+        vel = vec3(0.0, -spd, 0.0);
+
+    } else if (mode == 19u) {
+        // Plasma arc: spawn near emitter; update step drives pos along the arc channel.
+        pos = cu.emitter_pos.xyz + rand3(s + 9u) * 0.02;
+        vel = vec3(0.0);
+
+    } else if (mode == 20u) {
+        // Wormhole/Vortex: spawn in equatorial disk between throat and outer rim.
+        float r_outer_s = cu.field.y * 25.0;
+        float r_thr_s   = max(cu.field.z * 0.15, 0.03);
+        float phi_s     = frand(s + 9u) * 6.28318;
+        float r_spawn   = r_thr_s * 1.5 + (r_outer_s - r_thr_s * 1.5) * frand(s + 10u);
+        float y_spawn   = (frand(s + 11u) * 2.0 - 1.0) * r_outer_s * 0.1;
+        pos = cu.emitter_pos.xyz + vec3(cos(phi_s) * r_spawn, y_spawn, sin(phi_s) * r_spawn);
+        vel = vec3(-sin(phi_s), 0.0, cos(phi_s)) * spd;
+
+    } else if (mode == 21u) {
+        // Black hole: spawn in a puffy Keplerian accretion disk outside the ISCO.
+        float r_outer_bh = cu.field.y * 25.0;
+        float r_s_bh     = max(cu.field.z * 0.08, 0.01);
+        float phi_bh     = frand(s + 9u) * 6.28318;
+        float r_isco_bh  = r_s_bh * 6.0;
+        float r_spawn    = r_isco_bh + (r_outer_bh - r_isco_bh) * frand(s + 10u);
+        // Spawn near Keplerian speed so orbits are immediately stable.
+        float v_kep      = cu.field.x * sqrt(r_outer_bh / max(r_spawn, r_isco_bh));
+        float y_puff     = (frand(s + 11u) * 2.0 - 1.0) * r_spawn * 0.2;
+        pos = cu.emitter_pos.xyz + vec3(cos(phi_bh) * r_spawn, y_puff, sin(phi_bh) * r_spawn);
+        vel = vec3(-sin(phi_bh) * v_kep, (frand(s + 12u) * 2.0 - 1.0) * spd * 0.1, cos(phi_bh) * v_kep);
+
+    } else if (mode == 22u) {
+        // Solar plasma: spawn on sphere surface with a gentle tangential drift.
+        float r_sun_sp = cu.field.y * 25.0 * 0.5;
+        vec3  sdir     = normalize(rand3(s + 9u));
+        // Solar plasma: initial state irrelevant — update drives deterministic tendril chains.
+        pos = cu.emitter_pos.xyz + normalize(rand3(s + 9u)) * cu.field.y * 25.0 * 0.5;
+        vel = vec3(0.0);
+
+    } else if (mode == 23u) {
+        // Galaxy: initial pos/vel unused — update places particles deterministically.
+        pos = cu.emitter_pos.xyz + rand3(s + 9u) * 0.01;
+        vel = vec3(0.0);
+
+    } else if (mode == 24u || mode == 25u || mode == 26u) {
+        // Aurora / Electron / Solar Plasma: update is entirely deterministic from idx + time.
+        // Zero alpha hides the particle on its spawn frame before the update relocates it.
+        pos   = cu.emitter_pos.xyz;
+        vel   = vec3(0.0);
+        col.a = 0.0;
+
+    } else if (mode == 27u) {
+        // Oil tendrils: two compact blobs separated along X, one per dye colour.
+        // They float in the centre of the tank (low gravity) and are rendered as
+        // large soft billboards so they look like coloured oil in transparent water.
+        float H   = cu.fluid0.x;
+        vec3  c0  = cu.emitter_pos.xyz;
+        float rx  = frand(s + 9u)  * 2.0 - 1.0;
+        float ry  = frand(s + 10u) * 2.0 - 1.0;
+        float rz  = frand(s + 11u) * 2.0 - 1.0;
+        // Pick left or right blob based on particle index parity.
+        float blob_sign = (frand(s + 12u) < 0.5) ? -1.0 : 1.0;
+        pos = c0 + vec3(blob_sign * H * 0.45 + rx * H * 0.35,
+                        ry * H * 0.45,
+                        rz * H * 0.45);
+        vel = vec3(0.0);
+        // color.a = phase ID (0 = blob A / colour_a, 1 = blob B / colour_b).
+        // The fragment shader reads live colours from a UBO so UI sliders update
+        // immediately; the phase ID is preserved throughout the simulation.
+        col.rgb = (pos.x < c0.x) ? cu.color_a.rgb : cu.color_b.rgb;
+        col.a   = (pos.x < c0.x) ? 0.0 : 1.0;
+        sz = 0.14 + frand(s + 5u) * 0.08;  // 0.14-0.22: larger overlap → smoother tendrils
+
+    } else {
+        // Dust / plasma: cone emission from emitter.
+        vec3 dir = normalize(cu.emitter_dir.xyz);
+        vel = cone_dir(s + 8u, dir, cu.emitter_dir.w) * spd;
+        pos = cu.emitter_pos.xyz + rand3(s + 12u) * 0.02;
+    }
+
+    particles[idx].pos_lt   = vec4(pos, lt);
+    particles[idx].vel_mlt  = vec4(vel, lt);
+    particles[idx].color    = col;
+    particles[idx].size_aux = vec4(sz, 0.0, 0.0, 0.0);
+    // Smoke stores base size in .y so the update step can grow particles as they rise.
+    if (mode == 15u) particles[idx].size_aux = vec4(sz * 0.2, sz, 0.0, 0.0);
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
+
+// Shared escape check for all normalised attractors (modes 1, 4–9).
+bool attractor_escaped(vec3 pos) {
+    float mr = cu.field.y * 100.0;
+    vec3  rel = pos - cu.emitter_pos.xyz;
+    return dot(rel, rel) > mr * mr;
+}
+
+void main() {
+    // Fill solar node cache before any early-exit so barriers are always reached uniformly.
+    {
+        uint lid = gl_LocalInvocationID.x;
+
+        // Pass 1: compute Fibonacci + dynamics base positions.
+        for (uint i = lid; i < kSolarNodes; i += 256u)
+            g_node_base[i] = solar_node_dir(i);
+        barrier();
+
+        // Pass 2: one step of sphere-surface repulsion to counter rotational clustering.
+        // Radius scales with average chord spacing: sqrt(4π/N), activated at 1.2×.
+        const float kRepRadius = 1.2 * sqrt(12.566 / float(kSolarNodes));
+        const float kRepStep   = 0.28;   // how far to move per frame (clamped by normalize)
+        for (uint i = lid; i < kSolarNodes; i += 256u) {
+            vec3 base = g_node_base[i];
+            vec3 rep  = vec3(0.0);
+            for (uint j = 0u; j < kSolarNodes; j++) {
+                if (j == i) continue;
+                vec3  d = base - g_node_base[j];
+                float r = length(d);
+                if (r < kRepRadius && r > 0.001)
+                    rep += (d / r) * (kRepRadius - r);
+            }
+            // Keep repulsion tangent to the sphere surface.
+            rep -= dot(rep, base) * base;
+            g_node_dirs[i] = normalize(base + rep * kRepStep);
+        }
+        barrier();
+    }
+
+    uint idx = gl_GlobalInvocationID.x;
+    uint mp  = cu.ctrl.w;
+    if (idx >= mp) return;
+
+    uint wh = cu.ctrl.x;
+    uint sc = cu.ctrl.y;
+    bool do_spawn = false;
+    if (sc > 0u) {
+        uint end = wh + sc;
+        if (end <= mp)
+            do_spawn = (idx >= wh && idx < end);
+        else
+            do_spawn = (idx >= wh || idx < end % mp);
+    }
+
+    if (do_spawn) { spawn(idx); return; }
+
+    float lt = particles[idx].pos_lt.w;
+    if (lt <= 0.0) return;
+
+    float dt   = cu.speed.z;
+    float time = cu.speed.w;
+    float str  = cu.field.x * (1.0 + cu.audio.y * cu.field.w);
+    float beat = 1.0 + cu.audio.z * cu.field.w * 2.0;
+    uint  mode = cu.ctrl.z;
+
+    vec3 pos = particles[idx].pos_lt.xyz;
+    vec3 vel = particles[idx].vel_mlt.xyz;
+
+    if (mode == 0u) {
+        pos += vel * dt;
+        uint ns = uhash(idx ^ uhash(uint(time * 200.0)));
+        vel += vec3(frand(ns)-0.5, frand(ns+1u)-0.5, frand(ns+2u)-0.5)
+               * cu.audio.x * 0.3 * str;
+        vel *= 0.995;
+
+    } else if (mode == 1u) {
+        vec3 dv = lorenz_vel(pos) * (cu.field.x * 0.5) * beat;
+        pos += dv * dt;  vel = dv;
+        if (attractor_escaped(pos)) { particles[idx].pos_lt.w = -1.0; return; }
+
+    } else if (mode == 2u) {
+        vec3 fv = plasma_vel(pos, time) * str * beat;
+        pos += fv * dt;  vel = fv;
+
+    } else if (mode == 3u) {
+        vel += gravity_accel(pos, time, cu.field.x) * dt;
+        vel *= 0.97;
+        pos += vel * dt;
+        float max_r = cu.field.z * 5.0;
+        vec3  rel   = pos - cu.emitter_pos.xyz;
+        if (dot(rel, rel) > max_r * max_r) { particles[idx].pos_lt.w = -1.0; return; }
+
+    } else if (mode == 4u) {
+        vec3 dv = rossler_vel(pos) * (cu.field.x * 0.5) * beat;
+        pos += dv * dt;  vel = dv;
+        if (attractor_escaped(pos)) { particles[idx].pos_lt.w = -1.0; return; }
+
+    } else if (mode == 5u) {
+        vec3 dv = aizawa_vel(pos) * (cu.field.x * 0.3) * beat;
+        pos += dv * dt;  vel = dv;
+        if (attractor_escaped(pos)) { particles[idx].pos_lt.w = -1.0; return; }
+
+    } else if (mode == 6u) {
+        vec3 dv = thomas_vel(pos) * (cu.field.x * 2.0) * beat;
+        pos += dv * dt;  vel = dv;
+        if (attractor_escaped(pos)) { particles[idx].pos_lt.w = -1.0; return; }
+
+    } else if (mode == 7u) {
+        vec3 dv = halvorsen_vel(pos) * (cu.field.x * 0.15) * beat;
+        pos += dv * dt;  vel = dv;
+        if (attractor_escaped(pos)) { particles[idx].pos_lt.w = -1.0; return; }
+
+    } else if (mode == 8u) {
+        vec3 dv = dadras_vel(pos) * (cu.field.x * 0.3) * beat;
+        pos += dv * dt;  vel = dv;
+        if (attractor_escaped(pos)) { particles[idx].pos_lt.w = -1.0; return; }
+
+    } else if (mode == 9u) {
+        vec3 dv = chen_lee_vel(pos) * (cu.field.x * 0.3) * beat;
+        pos += dv * dt;  vel = dv;
+        if (attractor_escaped(pos)) { particles[idx].pos_lt.w = -1.0; return; }
+
+    } else if (mode == 10u) {
+        // wave_field already bakes audio reactivity — no external beat multiply.
+        vec3 fv = wave_field(pos, time);
+        pos += fv * dt;  vel = fv;
+        vec3 rel = pos - cu.emitter_pos.xyz;
+        if (abs(rel.x) > 12.0 || abs(rel.z) > 12.0) {
+            particles[idx].pos_lt.w = -1.0; return;
+        }
+
+    } else if (mode == 11u) {
+        vec3 B = dipole_field(pos) * beat;
+        pos += B * dt;  vel = B;
+        float r     = length(pos - cu.emitter_pos.xyz);
+        float r_orb = cu.field.z;
+        if (r > r_orb * 4.0 || r < 0.005) { particles[idx].pos_lt.w = -1.0; return; }
+
+    } else if (mode == 12u) {
+        // Nebula: curl-noise swirls + beat-driven stellar-wind burst.
+        float ar         = cu.field.w;
+        float bass_boost = 1.0 + cu.audio.y * ar * 2.5;
+        vec3  curl       = nebula_curl(pos, time) * cu.field.x * bass_boost;
+        // Beat fires a radial burst outward (stellar wind / supernova pulse).
+        vec3  from_ctr = pos - cu.emitter_pos.xyz;
+        float r        = length(from_ctr) + 0.001;
+        vec3  burst    = (from_ctr / r) * cu.audio.z * ar * 1.2;
+        vel += (curl + burst) * dt;
+        vel *= 0.987;   // gentle damping — gas doesn't stop, just slows
+        pos += vel * dt;
+        // Respawn if particle escapes nebula volume.
+        float max_r = 3.5 / max(cu.field.z, 0.1);
+        if (r > max_r) { particles[idx].pos_lt.w = -1.0; return; }
+
+    } else if (mode == 13u) {
+        // Cloud/Fog: slow volumetric turbulence with buoyancy and beat billowing.
+        float ar = cu.field.w;
+        float f  = cu.field.z * 0.2;  // very low spatial frequency for large, lazy rolls
+        // Three-axis turbulence — offset frequencies prevent directional bias.
+        vec3 turb = vec3(
+            sin(pos.y*f*1.31 + time*0.13) * cos(pos.z*f*0.79 + time*0.09),
+            sin(pos.z*f*1.00 + time*0.11) * cos(pos.x*f*0.91 + time*0.07),
+            sin(pos.x*f*1.17 + time*0.09) * cos(pos.y*f*0.68 + time*0.11)
+        );
+        // Upward buoyancy bias so clouds billow upward over time.
+        turb.y += 0.12;
+        // RMS drives turbulence intensity; bass makes the volume breathe.
+        float rms_boost  = 1.0 + cu.audio.x * ar * 3.5;
+        float bass_swell = 1.0 + cu.audio.y * ar * 2.0;
+        turb *= cu.field.x * rms_boost * bass_swell;
+        // Beat: sharp upward billow (like a cumulus tower building).
+        vec3 billow = vec3(0.0, cu.audio.z * ar * 1.5, 0.0);
+        vel += (turb + billow) * dt;
+        vel *= 0.992;   // very slow decay — fog lingers
+        pos += vel * dt;
+        // Respawn if particle drifts outside the cloud volume.
+        vec3  rel   = pos - cu.emitter_pos.xyz;
+        float max_r = 3.0 / max(cu.field.z, 0.1);
+        if (dot(rel, rel) > max_r * max_r) { particles[idx].pos_lt.w = -1.0; return; }
+
+    } else if (mode == 14u) {
+        float ar = cu.field.w;
+        float lf = lt / max(particles[idx].vel_mlt.w, 0.001);
+        // Color: hot (color_a = yellow/white) at birth → cool (color_b = red/dark) as flame dies.
+        particles[idx].color.rgb = mix(cu.color_b.rgb, cu.color_a.rgb, lf * lf);
+
+        // Upward thrust — bass drives flame height.
+        float intensity = cu.field.x * (1.0 + cu.audio.y * ar * 2.0);
+        vel.y += intensity * 2.0 * dt;
+
+        // Per-particle flicker: offset by idx so each flame tongue moves differently.
+        float f    = cu.field.z;
+        float pidx = float(idx) * 0.0073;
+        vel.x += sin(pos.x * f * 4.0 + time * 9.1 + pidx)       * intensity * 0.4 * dt;
+        vel.z += cos(pos.z * f * 3.7 + time * 7.3 + pidx + 1.57) * intensity * 0.4 * dt;
+
+        // RMS adds chaotic turbulence — fire becomes wild with loud audio.
+        uint ns = uhash(idx ^ uhash(uint(time * 400.0)));
+        vel.x  += (frand(ns)    - 0.5) * cu.audio.x * ar * 0.8;
+        vel.z  += (frand(ns+1u) - 0.5) * cu.audio.x * ar * 0.8;
+
+        // Beat: sharp upward burst (stoke the fire).
+        vel.y += cu.audio.z * ar * 2.5;
+
+        vel *= 0.96;   // drag — fire rises fast then slows
+        pos += vel * dt;
+
+    } else if (mode == 15u) {
+        float ar = cu.field.w;
+        float lf = lt / max(particles[idx].vel_mlt.w, 0.001);
+        // Color: dark (color_a) at birth → light/pale (color_b) as smoke cools and disperses.
+        particles[idx].color.rgb = mix(cu.color_b.rgb, cu.color_a.rgb, lf);
+        // Size grows from 20% to 160% of base as smoke billows outward.
+        particles[idx].size_aux.x = particles[idx].size_aux.y * (0.2 + (1.0 - lf) * 1.4);
+
+        // Slow upward drift — RMS drives convection intensity.
+        float intensity = cu.field.x * (1.0 + cu.audio.x * ar * 2.0);
+        vel.y += 0.4 * intensity * dt;
+
+        // Billowing turbulence: large slow rolls (lower freq than fire).
+        float f    = cu.field.z * 0.3;
+        float pidx = float(idx) * 0.0091;
+        vel.x += sin(pos.y*f*1.2 + time*0.8 + pidx) * cos(pos.z*f*0.9 + time*0.6) * intensity * 0.5 * dt;
+        vel.z += cos(pos.x*f*1.1 + time*0.9 + pidx) * sin(pos.y*f*0.7 + time*0.7) * intensity * 0.5 * dt;
+
+        // Bass swells smoke outward laterally.
+        vel.x *= 1.0 + cu.audio.y * ar * 0.5;
+        vel.z *= 1.0 + cu.audio.y * ar * 0.5;
+
+        // Beat: puff burst — smoke billows radially outward.
+        uint ns = uhash(idx ^ uhash(uint(time * 300.0)));
+        vel.x  += (frand(ns)    - 0.5) * cu.audio.z * ar * 0.8;
+        vel.z  += (frand(ns+1u) - 0.5) * cu.audio.z * ar * 0.8;
+        vel.y  += cu.audio.z * ar * 0.8;
+
+        vel *= 0.985;   // smoke lingers
+        pos += vel * dt;
+        // Kill if smoke escapes the plume volume.
+        vec3  rel   = pos - cu.emitter_pos.xyz;
+        float max_r = 4.0 / max(cu.field.z, 0.1);
+        if (rel.y > max_r || dot(rel.xz, rel.xz) > max_r * max_r) {
+            particles[idx].pos_lt.w = -1.0; return;
+        }
+
+    } else if (mode == 16u) {
+        float ar = cu.field.w;
+        // Gravity + terminal velocity cap so streaks stay a consistent length.
+        vel.y -= cu.field.x * 5.0 * dt;
+        float term = cu.field.x * 10.0;
+        if (-vel.y > term) vel.y = -term;
+        // Slow oscillating crosswind — each gust shifts both axes for realism.
+        float wind = cu.field.x * 0.4;
+        vel.x += sin(time * 0.31) * wind * dt;
+        vel.z += cos(time * 0.19) * wind * dt * 0.3;
+        // Beat: sudden wind gust pushes curtain sideways.
+        vel.x += cu.audio.z * ar * 1.0;
+        // RMS: heavier downpour (stronger gravity impulse).
+        vel.y -= cu.audio.x * ar * 3.0 * dt;
+        vel.x *= 0.98;
+        vel.z *= 0.98;
+        pos += vel * dt;
+        // Kill when raindrop hits the "ground" or escapes the curtain.
+        vec3 rel = pos - cu.emitter_pos.xyz;
+        if (rel.y < -3.0 || abs(rel.x) > 5.5 || abs(rel.z) > 5.5) {
+            particles[idx].pos_lt.w = -1.0; return;
+        }
+
+    } else if (mode == 17u) {
+        float ar   = cu.field.w;
+        float pidx = float(idx) * 0.0137;   // per-flake unique phase
+        // Gentle gravity — snowflakes barely fall.
+        vel.y -= cu.field.x * 0.35 * dt;
+        // Lissajous swirl: each flake traces a slow, unique spiral path.
+        float f = cu.field.z * 0.5;
+        vel.x += sin(time * 0.61 + pos.y * f + pidx)           * cu.field.x * 0.18 * dt;
+        vel.z += cos(time * 0.47 + pos.x * f + pidx + 2.39996) * cu.field.x * 0.18 * dt;
+        // Fine flutter from RMS (vibration of snowflakes in turbulent air).
+        uint ns = uhash(idx ^ uhash(uint(time * 80.0)));
+        vel.x  += (frand(ns)    - 0.5) * cu.audio.x * ar * 0.25;
+        vel.z  += (frand(ns+1u) - 0.5) * cu.audio.x * ar * 0.25;
+        // Beat: gust of wind.
+        vel.x += cu.audio.z * ar * 0.6;
+        vel.z += cu.audio.z * ar * 0.2;
+        // Bass: heavier snowfall (denser, falls a touch faster).
+        vel.y -= cu.audio.y * ar * 0.4 * dt;
+        vel *= 0.975;   // air resistance — snowflakes are fluffy
+        pos += vel * dt;
+        // Kill when flake reaches the ground or drifts out of the curtain.
+        vec3 rel = pos - cu.emitter_pos.xyz;
+        if (rel.y < -3.0 || abs(rel.x) > 6.0 || abs(rel.z) > 6.0) {
+            particles[idx].pos_lt.w = -1.0; return;
+        }
+
+    } else if (mode == 18u) {
+        float ar = cu.field.w;
+        // Group consecutive particle indices into bolt chains of BOLT_SIZE segments.
+        const uint BOLT_SIZE = 32u;
+        uint  bolt_id = idx / BOLT_SIZE;
+        uint  seg_id  = idx % BOLT_SIZE;
+        float t       = float(seg_id) / float(BOLT_SIZE - 1u);
+
+        // Flash rate spikes on beat → bolt pattern snaps to a new random layout.
+        float flash_rate = 6.0 + cu.audio.z * ar * 44.0;
+        uint  flash      = uint(time * flash_rate);
+        uint  bseed      = uhash(bolt_id ^ flash);
+
+        // Bolt aim: downward bias (field.y * 25 = 1.0 at default 0.04) + random fan.
+        float bias  = clamp(cu.field.y * 25.0, 0.01, 6.0);
+        float blen  = cu.field.x * (0.5 + frand(bseed) * 0.5 + cu.audio.y * ar * 0.4);
+        vec3  aim   = normalize(vec3(0.0, -1.0, 0.0) * bias + rand3(bseed + 1u) * 0.5);
+        vec3  bstart = cu.emitter_pos.xyz + rand3(bseed + 2u) * 0.04;
+        vec3  bend   = bstart + aim * blen;
+        vec3  baxis  = normalize(bend - bstart + vec3(0.0, 0.0, 0.001));
+
+        // Per-segment jitter perpendicular to bolt axis; amplitude peaks at mid-bolt.
+        float jamp  = cu.field.z * blen * 0.25 * sin(t * 3.14159);
+        uint  sseed = uhash(bseed ^ seg_id);
+        vec3  jit   = rand3(sseed + 3u) * jamp;
+        jit -= dot(jit, baxis) * baxis;
+
+        // Treble: fine crackle (rapid micro-jitter layered over bolt shape).
+        uint  cseed = uhash(sseed ^ uint(time * max(cu.field.z * 200.0, 20.0)));
+        jit += rand3(cseed + 4u) * cu.audio.w * ar * 0.06;
+
+        pos = mix(bstart, bend, t) + jit;
+        vel = baxis * blen * 4.0;   // drives velocity-stretch billboard orientation
+
+        // Color: color_a at emitter → color_b at tip, with per-bolt variation.
+        float ct = t * 0.7 + frand(bseed + 5u) * 0.3;
+        particles[idx].color = mix(cu.color_a, cu.color_b, ct);
+        // Alpha: glow envelope (dim at endpoints, bright at core) + beat flash boost.
+        float core   = 0.4 + 0.6 * sin(t * 3.14159);
+        float bright = core * (1.0 + cu.audio.z * ar * 2.5 + cu.audio.x * ar * 0.5);
+        particles[idx].color.a = clamp(bright, 0.0, 1.0);
+
+    } else if (mode == 19u) {
+        float ar = cu.field.w;
+
+        // Arc endpoints: A = emitter, B = A + emitter_dir * arc_len.
+        float arc_len = max(cu.field.x * 2.0, 0.05);
+        vec3  A       = cu.emitter_pos.xyz;
+        vec3  B       = A + normalize(cu.emitter_dir.xyz) * arc_len;
+
+        // Arc axis and transverse perpendicular frame.
+        vec3  axis  = normalize(B - A);
+        vec3  up    = abs(axis.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3  perp1 = normalize(cross(axis, up));
+        vec3  perp2 = cross(axis, perp1);
+
+        // Chain structure: 64 consecutive indices = one arc channel.
+        const uint BOLT_SIZE = 64u;
+        uint  bolt_id = idx / BOLT_SIZE;
+        uint  seg_id  = idx % BOLT_SIZE;
+        float t       = float(seg_id) / float(BOLT_SIZE - 1u);
+
+        // Stable per-channel seed (shape is fixed; motion comes from oscillation + crackle).
+        uint  bseed = uhash(bolt_id + 42u);
+
+        // Bow: each channel bows outward in a unique direction that oscillates smoothly —
+        // different phase per bolt simulates independent plasma filament instability.
+        float osc1    = time * 0.7 + float(bolt_id) * 1.2346;
+        float osc2    = time * 0.4 + float(bolt_id) * 0.5678;
+        vec3  bow_dir = normalize(perp1 * cos(osc1) + perp2 * sin(osc2));
+        float bow_amp = cu.field.y * 25.0 * 0.25 * arc_len
+                      * (1.0 + cu.audio.y * ar * 1.5);  // bass swells arc bow
+        vec3  bow     = bow_dir * bow_amp * sin(t * 3.14159);
+
+        // Per-segment crackle jitter: updates at field.z * 5 Hz; beat spikes amplitude.
+        float jitter_rate = max(cu.field.z * 5.0, 3.0);
+        float jamp        = cu.field.z * arc_len * 0.06 * sin(t * 3.14159)
+                          * (1.0 + cu.audio.z * ar * 2.0);
+        uint  sseed = uhash(bseed ^ seg_id ^ uint(time * jitter_rate));
+        vec3  jit   = rand3(sseed + 3u) * jamp;
+        jit -= dot(jit, axis) * axis;  // perpendicular to arc only
+
+        // Treble: fine micro-crackle layered on top.
+        uint  cseed = uhash(sseed ^ uint(time * max(cu.field.z * 200.0, 30.0)));
+        jit += rand3(cseed + 4u) * cu.audio.w * ar * 0.04;
+
+        pos = mix(A, B, t) + bow + jit;
+        vel = axis * arc_len * 3.0;  // drives velocity-stretch billboard along arc axis
+
+        // Color: color_a at electrodes (t=0,1) → color_b at arc midpoint (t=0.5).
+        float ct = sin(t * 3.14159);  // 0 at endpoints, 1 at midpoint
+        particles[idx].color = mix(cu.color_a, cu.color_b, ct);
+
+        // Alpha: brightest at arc core; boosted by beat flash and continuous RMS glow.
+        float core2  = 0.35 + 0.65 * ct;
+        float bright2 = core2 * (0.8 + cu.audio.z * ar * 2.5 + cu.audio.x * ar);
+        particles[idx].color.a = clamp(bright2, 0.0, 1.0);
+
+    } else if (mode == 20u) {
+        float ar      = cu.field.w;
+        float r_outer = cu.field.y * 25.0;
+        float r_thr   = max(cu.field.z * 0.15, 0.03);
+
+        vec3  rel = pos - cu.emitter_pos.xyz;
+        float r   = length(rel.xz);
+
+        if (r < r_thr) {
+            // Throat: axial jet blast — idx parity creates symmetric bipolar jets.
+            float jet_sign = (idx % 2u == 0u) ? 1.0 : -1.0;
+            float jet_str  = cu.field.x * 6.0 * (1.0 + cu.audio.z * ar);
+            vel.x *= 0.88;   vel.z *= 0.88;   // converge toward axis
+            vel.y  = jet_sign * jet_str;
+            // Treble: crackle in the jet beam.
+            uint nsj = uhash(idx ^ uhash(uint(time * 400.0)));
+            vel.x += (frand(nsj)    - 0.5) * cu.audio.w * ar * 0.3;
+            vel.z += (frand(nsj+1u) - 0.5) * cu.audio.w * ar * 0.3;
+        } else {
+            // Disk: Keplerian orbit + inward spiral + axial restoring force.
+            vec3  tang       = vec3(-rel.z, 0.0, rel.x) / r;
+            vec3  inward     = -vec3(rel.x, 0.0, rel.z) / r;
+
+            // Keplerian speed v ∝ 1/√r — particle speeds up as it spirals inward.
+            float v_orb      = cu.field.x * sqrt(r_outer / r);
+            v_orb           *= 1.0 + cu.audio.z * ar * 1.5;   // beat surges disk spin
+            float v_curr_tan = dot(vel, tang);
+            vel += tang * (v_orb - v_curr_tan) * min(6.0 * dt, 1.0);
+
+            // Inward spiral: bass pulls disk material toward the throat faster.
+            vel += inward * cu.field.x * 0.6 * (1.0 + cu.audio.y * ar * 1.5) * dt;
+
+            // Axial restoring: disk collapses toward the equatorial plane.
+            vel.y += -rel.y * cu.field.x * 1.5 * dt;
+
+            // RMS: turbulence stirs the disk.
+            uint ns = uhash(idx ^ uhash(uint(time * 120.0)));
+            vel.x += (frand(ns)    - 0.5) * cu.audio.x * ar * 0.4;
+            vel.z += (frand(ns+1u) - 0.5) * cu.audio.x * ar * 0.4;
+
+            // Treble: bright sparkle in the inner disk (ISCO-like glow zone).
+            if (r < r_outer * 0.35) {
+                uint ns2 = uhash(ns + 2u);
+                vel += rand3(ns2) * cu.audio.w * ar * cu.field.x * 0.4;
+            }
+
+            vel *= 0.985;
+        }
+
+        pos += vel * dt;
+
+        // Color: hot inner (color_a) → cool outer rim (color_b).
+        float cf = clamp(r / max(r_outer, 0.001), 0.0, 1.0);
+        particles[idx].color = mix(cu.color_a, cu.color_b, cf);
+        float inner_glow = (1.0 - cf) * (0.5 + cu.audio.x * ar * 0.8);
+        particles[idx].color.a = clamp(0.5 + inner_glow + cu.audio.z * ar * 0.3, 0.0, 1.0);
+
+        // Kill if escaped the vortex region.
+        rel = pos - cu.emitter_pos.xyz;
+        r   = length(rel.xz);
+        if (r > r_outer * 2.0 || abs(rel.y) > r_outer * 3.0) {
+            particles[idx].pos_lt.w = -1.0; return;
+        }
+
+    } else if (mode == 21u) {
+        float ar       = cu.field.w;
+        float r_outer  = cu.field.y * 25.0;
+        float r_s      = max(cu.field.z * 0.08, 0.01);   // event horizon
+        float r_isco   = r_s * 6.0;                        // innermost stable circular orbit
+        float r_photon = r_s * 3.0;                        // photon sphere
+
+        vec3  rel  = pos - cu.emitter_pos.xyz;
+        float r    = length(rel.xz);   // cylindrical (disk) radius
+        float r3d  = length(rel);      // 3D distance from singularity
+
+        // Event horizon: particle crosses the point of no return.
+        if (r3d < r_s) { particles[idx].pos_lt.w = -1.0; return; }
+
+        // Disk dynamics (cylindrical coordinates).
+        float safe_r = max(r, 0.001);
+        vec3  tang   = vec3(-rel.z, 0.0, rel.x) / safe_r;
+        vec3  inward = -vec3(rel.x, 0.0, rel.z) / safe_r;
+
+        // Keplerian speed, frozen at ISCO value inside that radius (plunge zone).
+        float v_orb      = cu.field.x * sqrt(r_outer / max(r, r_isco));
+        v_orb           *= 1.0 + cu.audio.z * ar;         // beat mildly spins up disk
+        float v_curr_tan = dot(vel, tang);
+        vel += tang * (v_orb - v_curr_tan) * min(5.0 * dt, 1.0);
+
+        // Inward accretion; bass strengthens infall (disk magnetorotational instability).
+        vel += inward * cu.field.x * 0.5 * (1.0 + cu.audio.y * ar * 2.0) * dt;
+
+        // Weak axial restoring force → puffy disk (thicker than wormhole disk).
+        vel.y += -rel.y * cu.field.x * 0.5 * dt;
+
+        // Beat: radial shock wave through the accretion disk.
+        vec3 rad_dir = normalize(rel + vec3(0.0, 0.0, 0.001));
+        vel += rad_dir * cu.audio.z * ar * cu.field.x * 2.5;
+
+        // RMS: disk turbulence (lateral stirs).
+        uint ns = uhash(idx ^ uhash(uint(time * 100.0)));
+        vel.x += (frand(ns)    - 0.5) * cu.audio.x * ar * 0.5;
+        vel.z += (frand(ns+1u) - 0.5) * cu.audio.x * ar * 0.5;
+
+        // Treble: quantum-like flicker near the photon sphere.
+        if (r < r_photon * 2.5) {
+            uint ns2 = uhash(ns + 2u);
+            vel += rand3(ns2) * cu.audio.w * ar * cu.field.x * 0.6;
+        }
+
+        vel *= 0.985;
+        pos += vel * dt;
+
+        // Color: superheated inner disk (color_a) → cooler outer disk (color_b).
+        float cf = clamp((r - r_s) / max(r_outer - r_s, 0.01), 0.0, 1.0);
+        particles[idx].color = mix(cu.color_a, cu.color_b, cf * cf);
+
+        // Photon ring: narrow brightness spike at r = r_photon.
+        float ring       = exp(-pow((r - r_photon) / (r_s * 0.8), 2.0));
+        float brightness = 0.3 + (1.0 - cf * cf) * 0.5
+                         + ring * (1.5 + cu.audio.w * ar * 1.5)
+                         + cu.audio.x * ar * (1.0 - cf) * 0.4;
+
+        // Relativistic beaming: side of disk rotating toward +Z observer appears brighter.
+        float vxz_len = length(vel.xz);
+        if (vxz_len > 0.001) {
+            float doppler = -vel.z / vxz_len;
+            brightness   *= 1.0 + doppler * 0.6;
+        }
+
+        particles[idx].color.a = clamp(brightness, 0.0, 1.0);
+
+        // Kill if escaped disk bounds.
+        rel = pos - cu.emitter_pos.xyz;
+        r   = length(rel.xz);
+        if (r > r_outer * 2.0 || abs(rel.y) > r_outer * 1.5) {
+            particles[idx].pos_lt.w = -1.0; return;
+        }
+
+    } else if (mode == 22u) {
+        float ar    = cu.field.w;
+        float r_sun = cu.field.y * 25.0 * 0.5;
+
+        // Each group of TENDRIL_SEGS consecutive particles forms one plasma tendril.
+        // Consecutive particles are at increasing radii from the sphere surface → tip.
+        const uint TENDRIL_SEGS = 16u;
+        uint  fam_id = idx / TENDRIL_SEGS;
+        uint  seg_id = idx % TENDRIL_SEGS;
+        float t      = float(seg_id) / float(TENDRIL_SEGS - 1u);  // 0=root, 1=tip
+
+        // Stable per-tendril seed → fixed direction on sphere for this particle's lifetime.
+        uint  fseed   = uhash(fam_id + 99u);
+        vec3  fam_dir = normalize(rand3(fseed + 1u));
+
+        // Each tendril pulses with a unique phase → continuous asynchronous writhing.
+        float fam_phase  = frand(fseed + 2u) * 6.28318;
+        float pulse_rate = cu.field.x * 3.0;
+        float pulsation  = max(0.0, sin(time * pulse_rate + fam_phase));
+
+        // Beat: all tendrils spike outward simultaneously (solar flare), stronger at root.
+        float beat_amp = cu.audio.z * ar * (1.0 - t * 0.3);
+
+        // Tendril reach: small base (sphere always glows) + pulsation peak + flare spike.
+        float base_len = r_sun * 0.04;
+        float max_len  = r_sun * cu.field.z * 1.5;
+        float extent   = base_len + max_len * (pulsation + beat_amp)
+                       + r_sun * cu.audio.y * ar * 0.15;  // bass swells the sphere
+
+        // Radial position along this tendril.
+        float r = r_sun + extent * t;
+
+        // Treble: fine lateral jitter at the tip (prominence-tip flaring).
+        uint  tseed     = uhash(fseed ^ uint(time * 150.0));
+        float tip_jitter = t * t * cu.audio.w * ar * r_sun * 0.12;
+        vec3  jitter    = rand3(tseed + 3u) * tip_jitter;
+        jitter -= dot(jitter, fam_dir) * fam_dir;  // keep perpendicular to tendril axis
+
+        pos = cu.emitter_pos.xyz + fam_dir * r + jitter;
+        // Radial velocity drives velocity-stretch billboard to orient along tendril axis.
+        vel = fam_dir * max(extent, base_len) * cu.field.x * 2.0;
+
+        // Color: hot photosphere root (color_a) → cooler corona tip (color_b).
+        particles[idx].color = mix(cu.color_b, cu.color_a, 1.0 - t * 0.85);
+
+        // Alpha: exponential falloff root→tip; RMS boosts overall glow; beat flashes tips.
+        float root_glow = exp(-t * 2.5);
+        particles[idx].color.a = clamp(
+            root_glow * (0.8 + cu.audio.x * ar * 0.5) + beat_amp * 0.7,
+            0.0, 1.0);
+
+    } else if (mode == 23u) {
+        float ar    = cu.field.w;
+        float r_gal = cu.field.y * 25.0;
+        float r_in  = r_gal * 0.04;
+
+        // Stable per-particle seed: each slot in the ring buffer is a fixed star.
+        uint  pseed = uhash(idx + 42u);
+        bool  is_bulge = frand(pseed) < 0.15;
+
+        if (is_bulge) {
+            // Galactic bulge: old warm stars in a 3D spheroid.
+            float br   = r_gal * 0.18 * pow(frand(pseed + 6u), 0.333);
+            vec3  bdir = normalize(rand3(pseed + 7u));
+            // Slow precession so the bulge isn't completely static.
+            float bp   = float(idx) * 0.0137 + time * cu.field.x * 0.08;
+            bdir = normalize(bdir + vec3(sin(bp), 0.0, cos(bp)) * 0.015);
+            pos = cu.emitter_pos.xyz + bdir * br;
+            vel = cross(bdir, vec3(0.0, 1.0, 0.0)) * cu.field.x * r_gal * 0.04;
+
+            float density = exp(-br / (r_gal * 0.12));
+            particles[idx].color   = mix(cu.color_b, cu.color_a, density * 0.25);
+            // AGN flash on beat: bulge lights up dramatically.
+            float bright_b = 0.3 + density * (0.7 + cu.audio.x * ar * 0.4)
+                           + cu.audio.z * ar * 2.5 * density;
+            particles[idx].color.a = clamp(bright_b, 0.0, 1.0);
+        } else {
+            // Spiral arms: logarithmic spiral rotating at pattern speed Omega_p.
+            uint  arm_id = pseed % 2u;                      // which of the 2 arms
+            float arm_t  = frand(pseed + 1u);               // radial position [0,1]
+
+            // Radius: mild inner weighting (more stars per unit area at larger r).
+            float r = r_in + (r_gal - r_in) * (arm_t * 0.6 + arm_t * arm_t * 0.4);
+
+            // Logarithmic spiral angle at this radius.
+            // pitch_inv = 1/tan(pitch_angle): larger = tighter winding.
+            float pitch_inv = 2.0 + cu.field.z * 1.5;
+            float Omega_p   = cu.field.x * 0.4;
+            float theta = float(arm_id) * 3.14159
+                        + Omega_p * time
+                        - pitch_inv * log(max(r / r_in, 1.001));
+
+            // Per-star scatter within the arm (arm width ∝ radius).
+            float scatter_r = (frand(pseed + 3u) * 2.0 - 1.0) * r_gal * 0.06;
+            float scatter_t = (frand(pseed + 4u) * 2.0 - 1.0) * 0.10;
+            float r_f  = max(r + scatter_r, r_in * 0.5);
+            float th_f = theta + scatter_t;
+
+            // Disk height: thin disk at rim, puffy at center (exponential bulge profile).
+            float bulge_h = exp(-r / (r_gal * 0.15));
+            float y = (frand(pseed + 5u) * 2.0 - 1.0)
+                    * (r_gal * 0.015 + r_gal * 0.12 * bulge_h);
+
+            // Beat: density wave pulse (brief radial swell through the disk).
+            r_f += cu.audio.z * ar * r_gal * 0.04;
+
+            // Treble: star scintillation (rapid jitter — twinkling effect).
+            uint  tseed = uhash(pseed ^ uint(time * 120.0));
+            th_f += (frand(tseed) * 2.0 - 1.0) * cu.audio.w * ar * 0.04;
+
+            // RMS: arm scatter broadens with loud audio (turbulent ISM).
+            r_f += (frand(pseed + 8u) * 2.0 - 1.0) * cu.audio.x * ar * r_gal * 0.03;
+
+            pos = cu.emitter_pos.xyz + vec3(cos(th_f) * r_f, y, sin(th_f) * r_f);
+            // Tangential velocity for velocity-stretch billboard (arc along orbit).
+            vel = vec3(-sin(th_f), 0.0, cos(th_f)) * Omega_p * r_f;
+
+            // Color: hot arm stars (color_a), cooler inter-arm (color_b).
+            // HII region knots: periodic bright clumps along each arm.
+            float knot   = pow(max(0.0, sin(arm_t * 5.0 * 6.28318)), 4.0);
+            float arm_cf = clamp(1.0 - r / r_gal * 0.6 + knot * 0.5, 0.0, 1.0);
+            particles[idx].color = mix(cu.color_b, cu.color_a, arm_cf);
+
+            // Alpha: arm density + audio brightening.
+            float bright_a = 0.3 + arm_cf * 0.5
+                           + knot * 0.3
+                           + cu.audio.y * ar * 0.5
+                           + cu.audio.z * ar * 0.3;
+            particles[idx].color.a = clamp(bright_a, 0.0, 1.0);
+        }
+        // No kill: galaxy particles live full lifetime, cycling naturally via ring buffer.
+
+    } else if (mode == 24u) {
+        // Aurora Borealis: vertical curtain sheets that ripple and sway.
+        float ar    = cu.field.w;
+        float scale = cu.field.y * 25.0;
+
+        // Grid: 64 horizontal × 16 vertical = 1024 particles per curtain.
+        const uint NUM_U        = 64u;
+        const uint NUM_V        = 16u;
+        const uint CURTAIN_SEGS = NUM_U * NUM_V;
+
+        uint  u_idx      = idx % NUM_U;
+        uint  v_idx      = (idx / NUM_U) % NUM_V;
+        uint  curtain_id = idx / CURTAIN_SEGS;
+
+        float u = float(u_idx) / float(NUM_U - 1u);   // [0,1] left → right
+        float v = float(v_idx) / float(NUM_V - 1u);   // [0,1] bottom → top
+
+        // Per-curtain: stable depth offset and wave phase.
+        uint  cseed         = uhash(curtain_id + 7u);
+        float curtain_z     = (float(curtain_id) * 1.1 - 2.2) * scale
+                            + (frand(cseed) * 2.0 - 1.0) * scale * 0.15;
+        float curtain_phase = frand(cseed + 1u) * 6.28318;
+
+        float width  = scale * 2.0;
+        float height = scale * 1.5;
+
+        // Slow lateral sway of the whole curtain.
+        float sway = sin(time * cu.field.x * 0.2 + curtain_phase) * scale * 0.25;
+        float cx   = sway + (u - 0.5) * width;
+
+        // Z: two-frequency sinusoidal draping gives complex curtain folds.
+        float wave_freq  = cu.field.z * 1.5;
+        float wave_speed = cu.field.x * 0.9;
+        float wave_amp   = width * 0.11 * (1.0 + cu.audio.y * ar * 1.5);
+        float cz = curtain_z
+                 + wave_amp * sin(cx * wave_freq + time * wave_speed + curtain_phase)
+                 + wave_amp * 0.4 * sin(cx * wave_freq * 2.3
+                                        + time * wave_speed * 1.8 + curtain_phase + 1.23);
+
+        // Per-column height: slowly varying ragged top edge; beat surges all columns.
+        uint  col_seed  = uhash(u_idx ^ curtain_id * 13u);
+        float col_phase = frand(col_seed + 1u) * 6.28318;
+        float col_h     = 0.35 + 0.55 * (0.5 + 0.5 * sin(time * cu.field.x * 1.3 + col_phase));
+        col_h = min(col_h + cu.audio.z * ar * 0.45, 1.0);
+
+        float cy = (v - 0.1) * height;
+
+        pos = cu.emitter_pos.xyz + vec3(cx, cy, cz);
+        // Vertical velocity → velocity-stretch billboard renders each column as a vertical streak.
+        vel = vec3(0.0, height * max(cu.field.x, 0.3), 0.0);
+
+        // Color: color_a (green/bottom) → color_b (red/purple/top).
+        particles[idx].color = mix(cu.color_a, cu.color_b, smoothstep(0.0, 0.75, v));
+
+        // Alpha: bright lower border + column-height fade + ripple + scintillation.
+        float top_fade   = clamp(1.0 - (v - col_h) / 0.08, 0.0, 1.0);
+        float bot_bright = exp(-v * 6.0);
+        float core       = 0.35 + bot_bright * 0.65;
+        float ripple     = 0.85 + 0.15 * sin(u * 10.0 * 6.28318
+                                              + time * cu.field.x * 4.5 + curtain_phase);
+        uint  shim_seed  = uhash(u_idx ^ v_idx ^ curtain_id ^ uint(time * 20.0));
+        float shimmer    = 0.65 + 0.35 * frand(shim_seed);
+        float brightness = core * ripple * shimmer * (0.8 + cu.audio.x * ar * 0.6)
+                         + cu.audio.z * ar * 0.4;
+        particles[idx].color.a = clamp(brightness * top_fade, 0.0, 1.0);
+
+    } else if (mode == 25u) {
+        // Solar Plasma: coronal magnetic loops (quadratic Bezier arcs between footpoints).
+        float ar    = cu.field.w;
+        float r_sun = cu.field.y * 25.0 * 0.5;
+
+        const uint LOOP_SEGS = 48u;
+        uint  loop_id = idx / LOOP_SEGS;
+        uint  seg_id  = idx % LOOP_SEGS;
+        float t = float(seg_id) / float(LOOP_SEGS - 1u);   // [0,1] along the arc
+
+        uint  lseed = uhash(loop_id + 5u);
+
+        // First footpoint direction on the sphere surface.
+        vec3  foot_a = normalize(rand3(lseed + 1u));
+
+        // Second footpoint: angular separation ∝ loop size.
+        float spread = (0.25 + frand(lseed + 2u) * 0.55) * (1.0 + cu.audio.y * ar * 0.8);
+        vec3  perp_v = normalize(cross(foot_a, rand3(lseed + 3u)));
+        vec3  foot_b = normalize(foot_a * cos(spread) + perp_v * sin(spread));
+
+        // Apex direction: midpoint between footpoints, deflected slightly off-center.
+        vec3  apex_mid  = normalize(foot_a + foot_b);
+        vec3  asym_ax   = normalize(cross(apex_mid, foot_a - foot_b));
+        float asym      = (frand(lseed + 6u) * 2.0 - 1.0) * 0.3;
+        vec3  apex_dir  = normalize(apex_mid + asym_ax * asym);
+
+        // Apex height proportional to footpoint separation.
+        float foot_sep    = acos(clamp(dot(foot_a, foot_b), -1.0, 1.0));
+        float apex_height = r_sun * foot_sep * (0.4 + frand(lseed + 4u) * 1.2)
+                          * (1.0 + cu.audio.y * ar * 1.5)
+                          + cu.audio.z * ar * r_sun * 0.5;
+
+        // Slow footpoint drift (flux tube evolution).
+        float drift_phase = time * cu.field.x * 0.12 + frand(lseed + 7u) * 6.28318;
+        vec3  drift_ax    = normalize(cross(foot_a, foot_b));
+        float drift_amt   = sin(drift_phase) * 0.06;
+        foot_a = normalize(foot_a + cross(drift_ax, foot_a) * drift_amt);
+        foot_b = normalize(foot_b - cross(drift_ax, foot_b) * drift_amt);
+        apex_dir = normalize(normalize(foot_a + foot_b) + asym_ax * asym);
+
+        vec3 P_a = cu.emitter_pos.xyz + foot_a * r_sun;
+        vec3 P_b = cu.emitter_pos.xyz + foot_b * r_sun;
+        vec3 P_c = cu.emitter_pos.xyz + apex_dir * (r_sun + apex_height);
+
+        // Quadratic Bezier: P(t) = (1-t)²·A + 2t(1-t)·C + t²·B
+        float s_t = 1.0 - t;
+        pos = s_t*s_t*P_a + 2.0*s_t*t*P_c + t*t*P_b;
+
+        // Bezier tangent drives velocity-stretch billboard orientation along the loop.
+        vec3 tang_raw = 2.0*s_t*(P_c - P_a) + 2.0*t*(P_b - P_c);
+        float tang_len = length(tang_raw);
+        vec3  tang = tang_len > 0.001 ? tang_raw / tang_len : vec3(0.0, 1.0, 0.0);
+        vel = tang_raw * cu.field.x * 0.4;
+
+        // Plasma turbulence: lateral jitter perpendicular to the arc.
+        uint  turb_seed = uhash(loop_id ^ seg_id ^ uint(time * 12.0));
+        float turb_amp  = r_sun * 0.025 * (1.0 + cu.audio.x * ar * 0.6);
+        vec3  radl      = normalize(pos - cu.emitter_pos.xyz);
+        vec3  bitn_raw  = cross(tang, radl);
+        float bitn_len  = length(bitn_raw);
+        vec3  bitn      = bitn_len > 0.001 ? bitn_raw / bitn_len : vec3(1.0, 0.0, 0.0);
+        pos += bitn * (frand(turb_seed) * 2.0 - 1.0) * turb_amp;
+
+        // Color: color_a at footpoints (hot), color_b at apex (cooler corona).
+        float apex_param = 4.0 * t * (1.0 - t);   // peaks at t=0.5 (arc apex)
+        particles[idx].color = mix(cu.color_a, cu.color_b, apex_param);
+
+        // Alpha: brighter at footpoints; flicker; audio boost.
+        float base_bright = 0.3 + (1.0 - apex_param) * 0.5;
+        uint  flick_seed  = uhash(loop_id ^ uint(time * 15.0));
+        float flicker     = 0.82 + 0.18 * frand(flick_seed);
+        float brightness  = base_bright * flicker * (0.7 + cu.audio.x * ar * 0.5)
+                          + cu.audio.z * ar * 0.4;
+        particles[idx].color.a = clamp(brightness, 0.0, 1.0);
+
+    } else if (mode == 26u) {
+        // Solar Plasma: active-region nodes, surface arcs between nodes, outward tendrils.
+        float ar    = cu.field.w;
+        float r_sun = cu.field.y * 25.0 * 0.5;
+
+        const uint NUM_NODES     = kSolarNodes;
+        const uint ARC_SEGS      = 32u;
+        const uint TENDRIL_SEGS  = 32u;
+        const uint DEBRIS_SEGS   = 8u;
+        const uint COMBINED_SEGS = ARC_SEGS + TENDRIL_SEGS + DEBRIS_SEGS;  // 72 per family
+
+        uint  family_id = idx / COMBINED_SEGS;
+        uint  local_seg = idx % COMBINED_SEGS;
+
+        uint  fseed     = uhash(family_id + 88u);
+        uint  node_a_id = family_id % NUM_NODES;
+
+        vec3  dir_a    = g_node_dirs[node_a_id];
+        float beat_amp = cu.audio.z * ar;
+
+        if (local_seg < ARC_SEGS) {
+            // ── Continuously flowing surface arc — true K-nearest lattice ────────
+            // Each family is assigned a rank (0..K-1) determining which of the
+            // K nearest neighbors of node_a it connects to.  This guarantees every
+            // node fans out to K distinct neighbors, forming a dense lattice.
+            const uint K_NEIGHBORS = 8u;
+            uint fam_rank = (family_id / NUM_NODES) % K_NEIGHBORS;
+
+            // Threshold-descending search over all nodes (using shared cache):
+            // pass 0 finds nearest, pass 1 finds second-nearest, etc.
+            float threshold = 2.0;
+            vec3  dir_b     = dir_a;
+            for (uint rank = 0u; rank <= fam_rank; rank++) {
+                float best_d   = -2.0;
+                vec3  best_dir = dir_a;
+                for (uint ni = 0u; ni < NUM_NODES; ni++) {
+                    if (ni == node_a_id) continue;
+                    float d = dot(dir_a, g_node_dirs[ni]);
+                    if (d > best_d && d < threshold) { best_d = d; best_dir = g_node_dirs[ni]; }
+                }
+                threshold = best_d - 0.0001;
+                dir_b = best_dir;
+            }
+            float best_dot   = dot(dir_a, dir_b);
+            // Soft-fade arcs wider than ~50° (sparse-region safety valve).
+            float arc_len_ok = smoothstep(0.50, 0.72, best_dot);
+
+            // Continuous flow: each slot travels along [0,1) at its own speed/direction.
+            float flow_spd = (0.06 + frand(fseed + 70u) * 0.10) * cu.field.x;
+            float flow_sgn = frand(fseed + 71u) < 0.5 ? 1.0 : -1.0;
+            float t = fract(float(local_seg) / float(ARC_SEGS) + time * flow_spd * flow_sgn);
+
+            // SLERP geodesic arc.
+            float omega   = acos(clamp(dot(dir_a, dir_b), -0.9999, 0.9999));
+            vec3  arc_dir = omega > 0.001
+                ? normalize((sin((1.0 - t) * omega) * dir_a + sin(t * omega) * dir_b) / sin(omega))
+                : dir_a;
+            vec3 arc_tang = normalize(omega > 0.001
+                ? -cos((1.0 - t) * omega) * dir_a + cos(t * omega) * dir_b
+                : dir_b - dir_a);
+            vec3 arc_binorm = normalize(cross(arc_dir, arc_tang));
+
+            // Small radial lift at midpoint + subtle organic lateral variation.
+            float bulge = 4.0 * t * (1.0 - t) * r_sun * 0.03;
+            float vph1  = frand(fseed + 10u) * 6.28318;
+            float vph2  = frand(fseed + 11u) * 6.28318;
+            float vamp  = r_sun * 0.012 * (1.0 + cu.audio.y * ar * 1.5);
+            float var   = vamp * (sin(t * 3.14159 * 2.7 + vph1 + time * cu.field.x * 0.25)
+                                + sin(t * 3.14159 * 5.3 + vph2 + time * cu.field.x * 0.40));
+
+            pos = cu.emitter_pos.xyz + arc_dir * (r_sun + bulge) + arc_binorm * var;
+            vel = arc_tang * r_sun * omega * cu.field.x * 0.4;
+
+            // Per-family base brightness — wide spread creates visible arc-to-arc variation.
+            float brite     = 0.30 + frand(fseed + 80u) * 0.40;
+            float mid_color = 4.0 * t * (1.0 - t);
+            // Flat-topped envelope: bright along full arc length, fades only at endpoints.
+            float mid_alpha = clamp(min(t, 1.0 - t) * 8.0, 0.0, 1.0);
+
+            // Back-face cull: fade arc as nodes rotate behind the sphere.
+            vec3  cam_dir = normalize(cu.camera_pos.xyz - cu.emitter_pos.xyz);
+            float vis_a   = smoothstep(-0.15, 0.15, dot(dir_a, cam_dir));
+            float vis_b   = smoothstep(-0.15, 0.15, dot(dir_b, cam_dir));
+            float vis_arc = mix(vis_a, vis_b, t) * arc_len_ok;
+            particles[idx].color   = mix(cu.color_a, cu.color_b, mid_color * brite);
+            particles[idx].color.a = clamp((mid_alpha * brite * 0.45
+                                            + beat_amp * 0.10) * vis_arc, 0.0, 1.0);
+
+        } else if (local_seg < ARC_SEGS + TENDRIL_SEGS) {
+            // ── Outward plasma jet: stateful eruption stored in captain particle ───
+            // size_aux.yzw of the captain (local_seg == ARC_SEGS, t == 0) stores:
+            //   .y = trigger_time   .z = amplitude   .w = eruption_dur
+            // All other tendril particles in the same family read from captain each
+            // frame; the 1-frame write lag is imperceptible at 60 fps.
+            //
+            // Particles flow outward (base→tip) continuously, the same technique
+            // used by the surface arcs: fract() means any gap is constantly refilled.
+            float flow_spd = (0.03 + frand(fseed + 20u) * 0.16) * cu.field.x;
+            float t = fract(float(local_seg - ARC_SEGS) / float(TENDRIL_SEGS)
+                          + time * flow_spd);
+
+            uint  captain_idx  = family_id * COMBINED_SEGS + ARC_SEGS;
+            float trigger_time = particles[captain_idx].size_aux.y;
+            float amplitude    = particles[captain_idx].size_aux.z;
+            float eruption_dur = particles[captain_idx].size_aux.w;
+
+            // Per-family rise fraction: 0.15–0.50, so some plumes shoot up fast and
+            // linger, others build slowly and fall quickly.
+            float rise_frac = 0.15 + frand(fseed + 30u) * 0.35;
+
+            float elapsed   = time - trigger_time;
+            bool  is_active = (eruption_dur > 0.001)
+                            && (elapsed >= 0.0) && (elapsed < eruption_dur);
+            float norm      = is_active ? clamp(elapsed / eruption_dur, 0.0, 1.0) : 0.0;
+            float envelope  = norm < rise_frac
+                            ? sin(norm / rise_frac * 1.5708)
+                            : cos((norm - rise_frac) / (1.0 - rise_frac) * 1.5708);
+
+            // Wake: particles linger for ~2 s after the plume falls back.
+            float wake_dur = max(eruption_dur * 0.8, 1.0);
+            float post     = elapsed - eruption_dur;
+            bool  in_wake  = !is_active && (eruption_dur > 0.001)
+                           && (post >= 0.0) && (post < wake_dur);
+            float wake_env = in_wake ? exp(-post / wake_dur * 2.5) : 0.0;
+            // Spread wake up the lower two-thirds of the former plume path.
+            float wake     = wake_env * max(0.0, 1.0 - t * 1.5) * 0.55;
+
+            // Captain only: detect audio trigger and write new eruption state.
+            if (local_seg == ARC_SEGS) {
+                float beat = cu.audio.z * ar;
+                // Each family has its own desynchronised 1-second check window so
+                // nodes don't all fire simultaneously.
+                float phase_off = frand(uhash(family_id + 777u));
+                uint  bucket    = uint(time + phase_off);  // advances every 1 s
+                uint  tseed     = uhash(family_id ^ (bucket * 7919u) ^ 555u);
+
+                // Low base rate so only a handful of nodes fire at once.
+                // A big beat raises this to ~0.03, still firing ~15 of 500 nodes.
+                float trig_prob = 0.004 + beat * 0.026;
+                if ((frand(tseed) < trig_prob) && !is_active && !in_wake) {
+                    // Amplitude 0-1: loud beats push nodes toward the 15% cap,
+                    // but each node still gets its own random fraction so a single
+                    // hit produces a spread of large and small plumes.
+                    float amp = clamp((0.3 + frand(tseed + 1u) * 0.7)
+                                    * (1.0 + beat * 0.9 + cu.audio.y * ar * 0.3),
+                                    0.0, 1.0);
+                    float dur = 4.0 + frand(tseed + 2u) * 6.0;
+                    particles[captain_idx].size_aux.y = time;
+                    particles[captain_idx].size_aux.z = amp;
+                    particles[captain_idx].size_aux.w = dur;
+                }
+            }
+
+            // Jet geometry: outward from node A.
+            vec3 fam_dir = dir_a;
+            vec3 sref    = normalize(rand3(fseed + 40u));
+            vec3 sproj   = sref - dot(sref, fam_dir) * fam_dir;
+            float slen   = length(sproj);
+            vec3 wax1    = slen > 0.01 ? sproj / slen
+                                       : normalize(cross(fam_dir, vec3(0.0, 1.0, 0.0)));
+            vec3 wax2    = cross(fam_dir, wax1);
+
+            float wf1  = 0.8 + frand(fseed + 10u) * 3.5;   // wider freq range
+            float wf2  = 1.4 + frand(fseed + 11u) * 4.0;
+            float wph1 = frand(fseed + 12u) * 6.28318;
+            float wph2 = frand(fseed + 13u) * 6.28318;
+            float wsp1 = (0.3 + frand(fseed + 14u) * 2.2) * cu.field.x;
+            float wsp2 = (0.2 + frand(fseed + 15u) * 1.8) * cu.field.x;
+            // Slow drift changes every ~0.5 s, wider range → each plume leans differently.
+            uint  cseed  = uhash(fseed ^ uint(time * 2.0));
+            float fdrift = (frand(cseed) * 2.0 - 1.0) * 1.5;
+
+            float base_len = r_sun * 0.005;
+            float max_len  = r_sun * 0.25;
+            float erp      = envelope * clamp(amplitude, 0.0, 1.0);
+            float extent   = base_len + max_len * erp;
+
+            // Per-family waviness scale: some plumes nearly straight, others strongly bent.
+            float wscale = 0.07 + frand(fseed + 31u) * 0.28;
+            float wamp1 = t * t * extent * wscale;
+            float wamp2 = t * extent * wscale * 0.65;
+            float disp1 = wamp1 * sin(t * wf1 * 6.28318 + time * wsp1 + wph1 + fdrift);
+            float disp2 = wamp2 * sin(t * wf2 * 6.28318 + time * wsp2 + wph2);
+
+            pos = cu.emitter_pos.xyz + fam_dir * (r_sun + extent * t)
+                + wax1 * disp1 + wax2 * disp2;
+
+            // Velocity along the straight plume axis (not the wavy tangent) so that
+            // billboard stretch always aligns radially — same reason arc particles cohere.
+            vel = fam_dir * max(extent, base_len) * max(erp, wake_env * 0.3)
+                * cu.field.x * 3.0;
+
+            vec3  cam_dir_t = normalize(cu.camera_pos.xyz - cu.emitter_pos.xyz);
+            float vis_a_t   = smoothstep(-0.15, 0.15, dot(dir_a, cam_dir_t));
+
+            // Per-family width variation so plumes range from thin tendrils to fat columns.
+            float sz_fam = 0.55 + frand(fseed + 32u) * 0.80;
+            particles[idx].size_aux.x = (r_sun * 0.012 + extent * 0.20)
+                                      * (1.0 - t * 0.4) * sz_fam;
+
+            float jet_body = exp(-t * 0.7) * 0.52;
+            particles[idx].color   = mix(cu.color_a, cu.color_b, t * erp);
+            particles[idx].color.a = clamp((jet_body * erp + wake) * vis_a_t, 0.0, 1.0);
+
+        } else {
+            // ── Peak-ejection debris: particles dispersing from plume tip ──────────
+            // Read eruption state from the family's captain particle.
+            uint  captain_idx  = family_id * COMBINED_SEGS + ARC_SEGS;
+            float trigger_time = particles[captain_idx].size_aux.y;
+            float amplitude    = particles[captain_idx].size_aux.z;
+            float eruption_dur = particles[captain_idx].size_aux.w;
+
+            uint  dslot    = local_seg - (ARC_SEGS + TENDRIL_SEGS);
+            uint  dseed    = uhash(fseed ^ (dslot * 3571u) ^ 999u);
+
+            // Debris launches from the moment the plume peaks.
+            float peak_time = trigger_time + max(eruption_dur, 0.001) * 0.35;
+            float delt      = time - peak_time;
+            float fade_dur  = 1.5 + frand(dseed + 5u) * 2.0;
+            bool  dactive   = (eruption_dur > 0.001)
+                            && (delt >= 0.0) && (delt < fade_dur);
+
+            float max_len = r_sun * 0.25;
+            float amp_c   = clamp(amplitude, 0.0, 1.0);
+
+            // Random outward-biased direction from tip.
+            vec3 rand_off   = normalize(rand3(dseed) * 2.0 - 1.0);
+            vec3 debris_dir = normalize(dir_a * (1.2 + frand(dseed + 1u) * 0.8)
+                                      + rand_off * 0.85);
+            float dspeed    = (0.10 + frand(dseed + 2u) * 0.25) * r_sun;
+
+            // Arc trajectory: starts at plume tip, arcs outward, then falls back
+            // to the node's surface point (not just fades in place).
+            float norm_d     = dactive ? clamp(delt / fade_dur, 0.0, 1.0) : 0.0;
+            float arc_env    = sin(norm_d * 3.14159);  // out then back to zero
+            vec3  tip_pos    = cu.emitter_pos.xyz + dir_a * (r_sun + max_len * amp_c);
+            vec3  surf_pos   = cu.emitter_pos.xyz + dir_a * r_sun;
+            // Base position drifts linearly from tip back to surface as debris settles.
+            vec3  base_drift = mix(tip_pos, surf_pos, norm_d);
+            pos = dactive ? base_drift + debris_dir * dspeed * arc_env
+                          : cu.emitter_pos.xyz;
+            vel = debris_dir * dspeed * arc_env;
+
+            // Alpha: fade envelope × current music energy so debris pulses with audio.
+            float music_bright = 0.45 + cu.audio.z * ar * 1.1 + cu.audio.y * ar * 0.35;
+            float dalpha = dactive
+                ? exp(-norm_d * 2.2) * music_bright * clamp(amp_c * 1.4, 0.4, 1.4)
+                : 0.0;
+            vec3  cam_dir_t = normalize(cu.camera_pos.xyz - cu.emitter_pos.xyz);
+            float vis_a_t   = smoothstep(-0.15, 0.15, dot(dir_a, cam_dir_t));
+
+            particles[idx].size_aux.x = r_sun * 0.020 * (1.0 - norm_d * 0.6);
+            particles[idx].color      = mix(cu.color_a, cu.color_b, frand(dseed + 3u));
+            particles[idx].color.a    = clamp(dalpha * vis_a_t, 0.0, 1.0);
+        }
+    }
+
+    particles[idx].pos_lt.xyz  = pos;
+    // Modes 26/27 are fully deterministic / solver-driven — pin lifetime at max.
+    particles[idx].pos_lt.w    = (mode == 26u || mode == 27u) ? particles[idx].vel_mlt.w : lt - dt;
+    particles[idx].vel_mlt.xyz = vel;
+}

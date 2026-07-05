@@ -1,0 +1,35 @@
+#version 450
+layout(local_size_x = 256) in;
+
+struct Particle { vec4 pos_lt; vec4 vel_mlt; vec4 color; vec4 size_aux; };
+layout(std430, binding = 1) buffer Particles  { Particle particles[]; };
+layout(std430, binding = 2) buffer Pred       { vec4 pred[];  };
+layout(std430, binding = 3) buffer GridCount  { uint cell_count[]; };
+layout(std430, binding = 4) buffer GridItems  { uint cell_items[]; };
+layout(std430, binding = 5) buffer Delta      { vec4 delta[]; };
+layout(std140, binding = 0) uniform ParticleComputeUBO {
+    vec4 emitter_pos; vec4 emitter_dir; vec4 color_a; vec4 color_b; vec4 timing;
+    vec4 speed; vec4 audio; vec4 field; vec4 camera_pos; uvec4 ctrl;
+    vec4 fluid0; vec4 fluid1;
+} cu;
+const uint GRID = 32u; const uint NCELLS = GRID*GRID*GRID; const uint MAXPER = 96u;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= cu.ctrl.w || cu.ctrl.z != 27u) return;
+    if (particles[i].pos_lt.w <= 0.0) return;
+
+    // Clamp the per-iteration correction so a mistuned rest density can't fling
+    // particles apart — keeps the solver unconditionally stable.
+    vec3  dp    = delta[i].xyz;
+    float maxdp = 0.5 * ((2.0 * cu.fluid0.x) / float(GRID));   // 0.5 · cell size
+    float dl    = length(dp);
+    if (dl > maxdp) dp *= maxdp / dl;
+
+    vec3  p   = pred[i].xyz + dp;
+    float H   = cu.fluid0.x;
+    float r   = cu.fluid1.z;                       // boundary inset
+    vec3  c0  = cu.emitter_pos.xyz;
+    p = clamp(p, c0 - vec3(H) + r, c0 + vec3(H) - r);
+    pred[i].xyz = p;
+}
