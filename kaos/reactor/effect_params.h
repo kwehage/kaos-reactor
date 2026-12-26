@@ -405,7 +405,7 @@ struct EffectParams {
     // fx_mask_invert), blended over the picture with fx_blend (BlendMode) at
     // fx_opacity. Indexed by effect id.
     MaskParams masks[kMaskCount]{};
-    float mask_view{0.f};   // 1..kMaskCount: show that mask over the picture (for setting it up)
+    float mask_view{0.f};   // 1..kMaskCount: show that mask over the picture (for setting it up); kMaskCount + 1: all of them
     float fx_mask[kMaxEffectOrder]{};
     float fx_mask_invert[kMaxEffectOrder]{};
     float fx_blend[kMaxEffectOrder]{};

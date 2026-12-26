@@ -168,7 +168,7 @@ Up to three masks (**Masks** in **2D EFFECTS**) limit where an effect applies. E
 - **Image Edges** — near the edges in the picture, **Width** wide.
 - **Frame Edge** — a band around the border of the frame.
 
-**Softness** feathers the edge, and **React** sets how much the bass swells the shape and beats pulse it. **Show** draws one mask over the dimmed picture while setting it up.
+**Softness** feathers the edge, and **React** sets how much the bass swells the shape and beats pulse it. **Show** draws one mask over the dimmed picture while setting it up, or **All** of them at once, each in its own tint (Mask 1 pink, Mask 2 cyan, Mask 3 amber) with a line along its edge.
 
 Every colour effect and warp has a **Mask** row: **Mask** picks the mask it applies inside (**Invert** for outside), **Blend** how it combines with the picture under it (**Normal**, **Screen**, **Add**, **Multiply**, **Difference**, **Overlay**, **Soft Light**) and **Opacity** how much of it shows. Invert with a soft mask makes a soft inversion; a masked warp bends only the inside of the mask. Datamosh and the other stage effects do not take a mask yet.
 
@@ -180,7 +180,7 @@ Every colour effect and warp has a **Mask** row: **Mask** picks the mask it appl
 
 ### Layers
 
-Two overlay layers (**Layers** in **2D EFFECTS**) draw images or videos over the main media. Turning a layer on shows its lane under the media lane; drop images or videos on it from the staging box, and move, trim and fade its clips as on the media lane. Each layer has:
+Two overlay layers (**Layers** in **2D EFFECTS**) draw images or videos over the main media. **Layers** switches both on and off, like any effect's checkbox, and each layer has its own checkbox as well; a layer draws only while both are on. Turning a layer on shows its lane under the media lane; drop images or videos on it from the staging box, and move, trim and fade its clips as on the media lane. Each layer has:
 
 - **Place** — **Below Effects**: the layer joins the picture before the warps and colour effects, so they apply to it. **Over Effects**: drawn over them. Datamosh and the other stage effects apply to both.
 - **Fit** — **Fill** covers the frame at zoom 100; **Fit** shows all of the layer.
@@ -306,7 +306,15 @@ The same works on any distribution, without root: NVIDIA's redistributable archi
 
 ### HUD
 
-A heads-up display drawn over the finished picture, after every effect, and included in exports (**HUD** in **2D EFFECTS**). The text block, edited in the panel, types itself out line by line (**Typing**), waits, and starts again; **Readouts** adds a time code, bars for the loudness and the low, mid and high bands, and the beat count. **Marks** draws "+" marks in the corners, or a grid of them (**Grid**); **Frame** draws corner brackets; **Lines** draws rules beside and under the text. **Flicker** sets how often the HUD dims or drops out for a frame, and **Music** how much beats flash it and shove lines of text sideways. **Text Size**, **Text X/Y** and **Opacity** place it. The text is set in Liberation Mono, bundled under the SIL Open Font License (`third_party/fonts`).
+A heads-up display drawn over the finished picture, after every effect, and included in exports (**HUD** in **2D EFFECTS**). **Text** chooses what it types:
+
+- **Text** — the text block edited in the panel, typed out line by line (**Typing**); it waits at the end and starts again.
+- **C++ code** — kaos-reactor's own source, scrolling like a terminal: passages of 18 to 60 lines from its files, each after a comment naming the file and line, with the indentation kept and keywords, literals and comments told apart in the HUD's colours. The sources are embedded in the program when it is built, so installed copies show them too.
+- **Alien glyphs** — an invented script, scrolling like a terminal: an alphabet of 40 to 80 glyphs drawn from strokes on a small grid at one stroke weight on one baseline, words of one to eight glyphs from a lexicon in which some words and some glyphs come back far more often than others, sentence marks, lines of varied length and paragraphs. It copies no existing script or font.
+
+For code and glyphs **Seed** picks the passages, or the alphabet and its words; the same seed gives the same text in the preview and in every export. Both type on without end at the **Typing** speed, and each beat adds a burst of characters set by **Music**. The choice and the seed are saved with the project; projects without them show the text block.
+
+**Readouts** adds a time code, bars for the loudness and the low, mid and high bands, and the beat count. **Marks** draws "+" marks in the corners, or a grid of them (**Grid**); **Frame** draws corner brackets; **Lines** draws rules beside and under the text. **Flicker** sets how often the HUD dims or drops out for a frame, and **Music** how much beats flash it and shove lines of text sideways. **Text Size**, **Text X/Y** and **Opacity** place it. The text is set in Liberation Mono, bundled under the SIL Open Font License (`third_party/fonts`).
 
 ### Branches (particle effect)
 

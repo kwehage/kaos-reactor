@@ -332,40 +332,55 @@ font_res = custom_target('font_resources',
 )
 
 # ── C++ sources ───────────────────────────────────────────────────────────────
-sources = files(
-  'kaos/reactor/main.cc',
-  'kaos/reactor/app.cc',
-  'kaos/reactor/audio_file.cc',
-  'kaos/reactor/audio_analyzer.cc',
-  'kaos/reactor/automation_lane.cc',
-  'kaos/reactor/automation_lane_widget.cc',
-  'kaos/reactor/color_auto_lane_widget.cc',
-  'kaos/reactor/preview_widget.cc',
-  'kaos/reactor/stained_glass.cc',
-  'kaos/reactor/camera_shake.cc',
-  'kaos/reactor/shake_track.cc',
-  'kaos/reactor/watercolor.cc',
-  'kaos/reactor/datamosh.cc',
-  'kaos/reactor/layer_decoder.cc',
-  'kaos/reactor/pixel_sort.cc',
-  'kaos/reactor/slit_scan.cc',
-  'kaos/reactor/hud.cc',
-  'kaos/reactor/onnx_runtime.cc',
-  'kaos/reactor/depth_model.cc',
-  'kaos/reactor/depth_pass.cc',
-  'kaos/reactor/app_depth.cc',
-  'kaos/reactor/branch_grower.cc',
-  'kaos/reactor/reorderable_effect_list.cc',
-  'kaos/reactor/video_encoder.cc',
-  'kaos/reactor/waveform_widget.cc',
-  'kaos/reactor/media_timeline_widget.cc',
-  'kaos/reactor/cinematic_target_widget.cc',
-  'kaos/reactor/image_offset_widget.cc',
-  'kaos/reactor/camera_controller.cc',
-  'kaos/reactor/scene_3d.cc',
-  'kaos/reactor/scene_loader.cc',
-  'kaos/reactor/splat_cloud.cc',
-  'kaos/reactor/gaussian_splats.cc',
+reactor_cc = [
+  'main.cc', 'app.cc', 'audio_file.cc', 'audio_analyzer.cc', 'automation_lane.cc',
+  'automation_lane_widget.cc', 'color_auto_lane_widget.cc', 'preview_widget.cc',
+  'stained_glass.cc', 'camera_shake.cc', 'shake_track.cc', 'watercolor.cc', 'datamosh.cc',
+  'layer_decoder.cc', 'pixel_sort.cc', 'slit_scan.cc', 'hud.cc', 'onnx_runtime.cc',
+  'depth_model.cc', 'depth_pass.cc', 'app_depth.cc', 'branch_grower.cc',
+  'reorderable_effect_list.cc', 'video_encoder.cc', 'waveform_widget.cc',
+  'media_timeline_widget.cc', 'cinematic_target_widget.cc', 'image_offset_widget.cc',
+  'camera_controller.cc', 'scene_3d.cc', 'scene_loader.cc', 'splat_cloud.cc',
+  'gaussian_splats.cc', 'hud_text.cc',
+]
+reactor_h = [
+  'app.h', 'audio_analysis.h', 'audio_analyzer.h', 'audio_file.h', 'audio_frame_data.h',
+  'automation_lane.h', 'automation_lane_widget.h', 'branch_grower.h',
+  'camera_controller.h', 'camera_shake.h', 'cinematic_target_widget.h',
+  'color_auto_lane_widget.h', 'datamosh.h', 'depth_model.h', 'depth_pass.h',
+  'effect_3d_params.h', 'effect_params.h', 'environment_params.h', 'gaussian_splats.h',
+  'hud.h', 'hud_text.h', 'image_offset_widget.h', 'layer_decoder.h',
+  'media_timeline_widget.h', 'onnx_runtime.h', 'particle_params.h', 'pixel_sort.h',
+  'preview_widget.h', 'reorderable_effect_list.h', 'scene_3d.h', 'scene_loader.h',
+  'shake_track.h', 'slit_scan.h', 'splat_cloud.h', 'splat_params.h', 'stained_glass.h',
+  'stained_glass_params.h', 'video_encoder.h', 'watercolor.h', 'waveform_widget.h',
+]
+sources = []
+foreach f : reactor_cc
+  sources += files('kaos/reactor' / f)
+endforeach
+
+# The HUD's "C++ code" text types out these files: every source and header,
+# embedded in the binary as :/kaos_sources/kaos/reactor/<file>.
+_source_entries = []
+_source_files   = []
+foreach f : reactor_cc + reactor_h
+  _source_entries += '        <file alias="kaos/reactor/@0@">@1@</file>'.format(
+    f, meson.project_source_root() / 'kaos' / 'reactor' / f)
+  _source_files += files('kaos/reactor' / f)
+endforeach
+_source_conf = configuration_data()
+_source_conf.set('FILES', '\n'.join(_source_entries))
+source_qrc = configure_file(
+  input         : 'kaos/reactor/kaos_sources.qrc.in',
+  output        : 'kaos_sources.qrc',
+  configuration : _source_conf,
+)
+source_res = custom_target('source_resources',
+  input        : source_qrc,
+  output       : 'qrc_kaos_sources.cpp',
+  depend_files : _source_files,
+  command      : [rcc, '@INPUT@', '--name', 'kaos_sources', '-o', '@OUTPUT@'],
 )
 
 
@@ -387,6 +402,7 @@ executable('kaos-reactor',
   moc_files,
   shader_res,
   font_res,
+  source_res,
   dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep, zlib_dep, zstd_dep,
                      avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep,
                      ort_deps, dependency('dl', required : host_machine.system() != 'windows')],

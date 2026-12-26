@@ -1,11 +1,15 @@
 #include "kaos/reactor/hud.h"
 
+#include <QColor>
 #include <QFontDatabase>
+#include <QFontMetricsF>
 #include <QPainter>
 #include <QStringList>
+#include <QTransform>
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace kaos::reactor {
 
@@ -95,7 +99,8 @@ const QImage& Hud::render(QSize size, const HudSetup& setup, const EffectParams&
         }
     }
 
-    // Text, typed out: the whole block, then a pause, then again.
+    // Text, typed out: the panel's text as a block, then a pause, then again; or
+    // code or glyphs without end, scrolling.
     QFont font(FontFamily());
     font.setPixelSize(std::max(6, int(std::lround(H * (0.011f + 0.022f * p.hud_size)))));
     font.setStyleHint(QFont::Monospace);
@@ -105,42 +110,49 @@ const QImage& Hud::render(QSize size, const HudSetup& setup, const EffectParams&
     const float x0 = std::clamp(p.hud_x, 0.f, 1.f) * W;
     float       y  = std::clamp(p.hud_y, 0.f, 1.f) * H;
 
-    const QStringList lines = setup.text.split('\n');
-    int total = 0;
-    for (const QString& l : lines) total += int(l.size()) + 1;
-    const double cps    = 4.0 + 60.0 * double(std::clamp(p.hud_typing, 0.f, 1.f));
-    const double period = total / cps + 4.0;
-    const int    typed  = std::min(total, int(std::fmod(std::max(0.0, t), period) * cps));
-    const bool   cursor = std::fmod(t * 2.0, 1.0) < 0.5;
-
     // A hit shoves a few lines sideways for a moment.
     const int   glitch_tick = int(tick / 3);
     const bool  glitching   = react > 0.f && music.beat > 0.75f && Hash(glitch_tick, 5) < react;
 
-    float block_top = y - float(fm.ascent());
-    int   shown = 0;
+    const float block_top = y - float(fm.ascent());
     float cursor_x = x0, cursor_y = y;
-    for (int li = 0; li < lines.size(); ++li) {
-        const QString& l = lines[li];
-        if (shown >= typed) break;
-        const int n = std::min(int(l.size()), typed - shown);
-        float dx = 0.f;
-        if (glitching && Hash(glitch_tick * 31 + li, 7) < 0.3f)
-            dx = (Hash(glitch_tick, li) - 0.5f) * H * 0.04f;
-        g.setPen(ink);
-        g.drawText(QPointF(x0 + dx, y), l.left(n));
-        cursor_x = x0 + dx + float(fm.horizontalAdvance(l.left(n)));
-        cursor_y = y;
-        shown += int(l.size()) + 1;
-        y += line_h;
+    bool  show_cursor = std::fmod(t * 2.0, 1.0) < 0.5;
+    bool  typed_any   = true;
+    if (setup.source == kHudSourceCode || setup.source == kHudSourceGlyphs) {
+        y = draw_stream(g, fm, setup, p, music, t, x0, y, line_h, W, H, glitch_tick, glitching,
+                        ink, dim, &cursor_x, &cursor_y);
+    } else {
+        const QStringList lines = setup.text.split('\n');
+        int total = 0;
+        for (const QString& l : lines) total += int(l.size()) + 1;
+        const double cps    = 4.0 + 60.0 * double(std::clamp(p.hud_typing, 0.f, 1.f));
+        const double period = total / cps + 4.0;
+        const int    typed  = std::min(total, int(std::fmod(std::max(0.0, t), period) * cps));
+        int shown = 0;
+        for (int li = 0; li < lines.size(); ++li) {
+            const QString& l = lines[li];
+            if (shown >= typed) break;
+            const int n = std::min(int(l.size()), typed - shown);
+            float dx = 0.f;
+            if (glitching && Hash(glitch_tick * 31 + li, 7) < 0.3f)
+                dx = (Hash(glitch_tick, li) - 0.5f) * H * 0.04f;
+            g.setPen(ink);
+            g.drawText(QPointF(x0 + dx, y), l.left(n));
+            cursor_x = x0 + dx + float(fm.horizontalAdvance(l.left(n)));
+            cursor_y = y;
+            shown += int(l.size()) + 1;
+            y += line_h;
+        }
+        show_cursor = show_cursor && typed < total;
+        typed_any   = typed > 0;
     }
-    if (cursor && typed < total)
+    if (show_cursor)
         g.fillRect(QRectF(cursor_x + 1.f, cursor_y - float(fm.ascent()) * 0.85f,
                           float(fm.horizontalAdvance('M')) * 0.6f, float(fm.ascent())), ink);
     const float block_bottom = y - line_h + float(fm.descent());
 
     // Rules beside and under the text.
-    if (setup.lines && typed > 0) {
+    if (setup.lines && typed_any) {
         g.setPen(QPen(dim, stroke));
         const float lx = x0 - float(fm.horizontalAdvance('M')) * 0.8f;
         g.drawLine(QPointF(lx, block_top), QPointF(lx, block_bottom));
@@ -177,6 +189,152 @@ const QImage& Hud::render(QSize size, const HudSetup& setup, const EffectParams&
         g.drawText(QPointF(x0, ry), QString::asprintf("BEAT %04d", music.beat_count));
     }
     return image_;
+}
+
+// ── Code and glyph streams ───────────────────────────────────────────────────
+
+double Hud::StreamTyped(const EffectParams& p, const HudMusic& music, double t) {
+    const double cps   = 4.0 + 60.0 * double(std::clamp(p.hud_typing, 0.f, 1.f));
+    const double burst = 60.0 * double(std::clamp(p.hud_react, 0.f, 1.f));
+    // Each beat types `burst` characters more, quickly at first: (count - envelope)
+    // climbs by one over the beat as its envelope falls from 1 to 0.
+    const double beats = std::max(0.0, double(music.beat_count) -
+                                           double(std::clamp(music.beat, 0.f, 1.f)));
+    return cps * std::max(0.0, t) + burst * beats;
+}
+
+// Simple C++ colouring for the code stream: what each character is.
+enum CodeKind { kCodePlain = 0, kCodeKeyword, kCodeLiteral, kCodeComment };
+
+static std::vector<unsigned char> CodeKinds(const QString& l) {
+    static const char* const kKeywords[] = {
+        "alignas", "auto", "bool", "break", "case", "catch", "char", "class", "const",
+        "constexpr", "continue", "default", "delete", "do", "double", "else", "enum",
+        "explicit", "false", "float", "for", "friend", "if", "inline", "int", "long",
+        "namespace", "new", "noexcept", "nullptr", "operator", "override", "private",
+        "protected", "public", "return", "short", "signed", "size_t", "sizeof", "static",
+        "static_cast", "struct", "switch", "template", "this", "throw", "true", "try",
+        "typename", "uint32_t", "uint64_t", "int64_t", "unsigned", "virtual", "void",
+        "volatile", "while"};
+    std::vector<unsigned char> kind(size_t(l.size()), kCodePlain);
+    if (l.trimmed().startsWith('#')) {
+        std::fill(kind.begin(), kind.end(), kCodeComment);
+        return kind;
+    }
+    const int n = int(l.size());
+    int i = 0;
+    while (i < n) {
+        const QChar c = l[i];
+        if (c == '/' && i + 1 < n && (l[i + 1] == '/' || l[i + 1] == '*')) {
+            std::fill(kind.begin() + i, kind.end(), kCodeComment);
+            break;
+        }
+        int j = i + 1;
+        unsigned char k = kCodePlain;
+        if (c == '"' || c == '\'') {
+            while (j < n && l[j] != c) j += l[j] == '\\' ? 2 : 1;
+            j = std::min(n, j + 1);
+            k = kCodeLiteral;
+        } else if (c.isDigit()) {
+            while (j < n && (l[j].isLetterOrNumber() || l[j] == '.' || l[j] == '\'')) ++j;
+            k = kCodeLiteral;
+        } else if (c.isLetter() || c == '_') {
+            while (j < n && (l[j].isLetterOrNumber() || l[j] == '_')) ++j;
+            const QStringView word = QStringView(l).mid(i, j - i);
+            for (const char* kw : kKeywords)
+                if (word == QLatin1String(kw)) { k = kCodeKeyword; break; }
+        }
+        std::fill(kind.begin() + i, kind.begin() + j, k);
+        i = j;
+    }
+    return kind;
+}
+
+float Hud::draw_stream(QPainter& g, const QFontMetricsF& fm, const HudSetup& setup,
+                       const EffectParams& p, const HudMusic& music, double t, float x0,
+                       float y, float line_h, float W, float H, int glitch_tick,
+                       bool glitching, const QColor& ink, const QColor& dim, float* cursor_x,
+                       float* cursor_y) {
+    const bool code = setup.source == kHudSourceCode;
+    HudLineStream* stream = nullptr;
+    if (code) {
+        if (!code_ || code_seed_ != setup.seed) {
+            code_      = std::make_unique<HudCodeStream>(setup.seed);
+            code_seed_ = setup.seed;
+        }
+        stream = code_.get();
+    } else {
+        if (!glyphs_ || glyph_seed_ != setup.seed) {
+            glyphs_     = std::make_unique<HudGlyphStream>(setup.seed);
+            glyph_seed_ = setup.seed;
+        }
+        stream = glyphs_.get();
+    }
+    int last = 0, column = 0;
+    stream->locate(int64_t(StreamTyped(p, music, t)), &last, &column);
+    // As many lines as fit above the bottom fifth of the frame, up to 14 of code or 9
+    // of glyphs, the newest at the bottom.
+    const int   fit   = int((H * 0.8f - y) / line_h) + 1;
+    const int   rows  = std::clamp(fit, 3, code ? 14 : 9);
+    const int   first = std::max(0, last - rows + 1);
+    const float adv   = float(fm.horizontalAdvance('M'));
+    const float right = W * 0.97f;
+    *cursor_x = x0;
+    *cursor_y = y;
+
+    // Glyphs stand as tall as the font's capitals, drawn at one stroke weight.
+    const float gh = float(fm.capHeight());
+    const QPen  glyph_pen(ink, std::max(1.f, gh * 0.11f), Qt::SolidLine, Qt::RoundCap,
+                          Qt::RoundJoin);
+    // Code: keywords at full strength, names a little dimmer, literals a cool tint,
+    // comments, preprocessor lines and the file headers dim.
+    QColor plain = ink;
+    plain.setAlpha(int(std::lround(ink.alpha() * 0.82)));
+    const QColor literal(196, 226, 236, ink.alpha());
+
+    for (int li = first; li <= last; ++li) {
+        const int n = li < last ? stream->length(li) : std::min(column, stream->length(li));
+        float dx = 0.f;
+        if (glitching && Hash(glitch_tick * 31 + li, 7) < 0.3f)
+            dx = (Hash(glitch_tick, li) - 0.5f) * H * 0.04f;
+        float x = x0 + dx;
+        if (code) {
+            const QString& l      = code_->line(li);
+            const bool     header = code_->is_header(li);
+            const int      shown  = std::clamp(int((right - x) / adv), 0, n);
+            const std::vector<unsigned char> kinds = CodeKinds(l);
+            for (int i = 0; i < shown;) {
+                int j = i + 1;
+                while (j < shown && kinds[size_t(j)] == kinds[size_t(i)]) ++j;
+                const int k = header ? int(kCodeComment) : int(kinds[size_t(i)]);
+                g.setPen(k == kCodeKeyword   ? ink
+                         : k == kCodeLiteral ? literal
+                         : k == kCodeComment ? dim
+                                             : plain);
+                g.drawText(QPointF(x + float(i) * adv, y), l.mid(i, j - i));
+                i = j;
+            }
+            x += float(shown) * adv;
+        } else {
+            const std::vector<int>& l = glyphs_->line(li);
+            for (int i = 0; i < n && i < int(l.size()); ++i) {
+                const int gi = l[size_t(i)];
+                if (gi < 0) {
+                    x += gh * 0.9f;   // a word gap
+                    continue;
+                }
+                const float w = glyphs_->width(gi) * gh;
+                if (x + w > right) break;
+                const QTransform xf(gh, 0.0, 0.0, gh, x, y);
+                g.strokePath(xf.map(glyphs_->glyph(gi)), glyph_pen);
+                x += w + gh * 0.45f;
+            }
+        }
+        *cursor_x = x;
+        *cursor_y = y;
+        y += line_h;
+    }
+    return y;
 }
 
 } // namespace kaos::reactor

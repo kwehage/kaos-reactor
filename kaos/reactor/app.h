@@ -40,6 +40,7 @@ QT_FORWARD_DECLARE_CLASS(QLineEdit)
 QT_FORWARD_DECLARE_CLASS(QPlainTextEdit)
 QT_FORWARD_DECLARE_CLASS(QNetworkAccessManager)
 QT_FORWARD_DECLARE_CLASS(QProgressDialog)
+QT_FORWARD_DECLARE_CLASS(QSpinBox)
 QT_FORWARD_DECLARE_CLASS(QListWidget)
 QT_FORWARD_DECLARE_CLASS(QListWidgetItem)
 QT_FORWARD_DECLARE_CLASS(QMediaPlayer)
@@ -538,6 +539,8 @@ private:
     QString                       layer_shown_key_[kOverlayLayers];
     QCheckBox* layers_cb_{nullptr};
     QCheckBox*      hud_cb_{nullptr};
+    QComboBox*      hud_source_combo_{nullptr};
+    QSpinBox*       hud_seed_spin_{nullptr};
     QPlainTextEdit* hud_text_edit_{nullptr};
     QCheckBox*      hud_marks_cb_{nullptr};
     QCheckBox*      hud_frame_cb_{nullptr};
@@ -576,6 +579,8 @@ private:
     // Overlay layers: their lanes, what each shows at a time, and the per-frame
     // state (fade, spin) that goes with the effect parameters.
     void update_layers(float t_seconds);
+    // A layer draws, and its lane shows, when both Layers and its own checkbox are on.
+    void sync_layer_enables();
     void set_layer_state(EffectParams& p, float t_seconds) const;
     // The clip of overlay `layer` showing at `t_seconds` (-1 for none), and how far
     // into it that is.
