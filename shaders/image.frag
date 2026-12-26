@@ -11,6 +11,7 @@ layout(binding = 4) uniform sampler2D u_voronoi_map;
 layout(binding = 5) uniform sampler2D u_lut;
 layout(binding = 6) uniform sampler2D u_layer0;   // overlay layers
 layout(binding = 7) uniform sampler2D u_layer1;
+layout(binding = 8) uniform sampler2D u_depth;    // Model Depth of the picture (white far)
 
 layout(std140, binding = 1) uniform UBO {
     float rms;
@@ -186,6 +187,7 @@ layout(std140, binding = 1) uniform UBO {
     vec4 layer_ext[2];    // aspect ratio, fit, present, react
     vec4 slice_cfg;       // Strip Offset intensity, count, direction, seed
     vec4 slice_cfg2;      // react, feedback
+    vec4 depth_cfg;       // Model Depth map present
 } u;
 
 const int FX_WAVE         = 0;
@@ -245,6 +247,7 @@ const int MASK_LUMA   = 4;
 const int MASK_EDGES  = 5;
 const int MASK_FRAME  = 6;
 const int MASK_DEPTH  = 7;   // pseudo-depth from smoothed brightness
+const int MASK_MODEL_DEPTH = 8;   // depth from the model, per clip
 
 int fx_at(int i) {
     int slot = i + 1;
@@ -412,7 +415,8 @@ vec2 mask_pos() {
 int mask_shape(int m) { return int(u.masks[m * 5].x + 0.5); }
 
 bool mask_is_field(int shape) {
-    return shape == MASK_LUMA || shape == MASK_EDGES || shape == MASK_DEPTH;
+    return shape == MASK_LUMA || shape == MASK_EDGES || shape == MASK_DEPTH ||
+           shape == MASK_MODEL_DEPTH;
 }
 
 // Signed distance (negative inside, in frame heights) to the edge of an analytic
@@ -485,6 +489,17 @@ float luma_depth(int m, vec2 uv, float extra) {
     return smoothstep(lo, hi, l);
 }
 
+// Depth from the model (0 near, 1 far), framed like the picture, mapped from
+// Luma Low (near) to Luma High (far). Without a depth map, everything is near.
+float model_depth(int m, vec2 uv, float extra) {
+    if (u.depth_cfg.x < 0.5) return 0.0;
+    vec4  b = u.masks[m * 5 + 1], c = u.masks[m * 5 + 2];
+    float d = sample_positioned(u_depth, uv, u.image_ar, u.pan_x, u.pan_y, u.zoom_scale).r;
+    float soft = max(b.y, 1e-3) + extra;
+    float lo = c.z - 0.12 * c.y * u.beat_env, hi = max(c.w, lo + 1e-3);
+    return smoothstep(lo - soft, hi + soft, d);
+}
+
 float mask_cover(int m, vec2 p, vec3 col, vec2 uv, float extra) {
     vec4  b = u.masks[m * 5 + 1], c = u.masks[m * 5 + 2];
     int   shape = mask_shape(m);
@@ -499,6 +514,7 @@ float mask_cover(int m, vec2 p, vec3 col, vec2 uv, float extra) {
         return k;
     }
     if (shape == MASK_DEPTH) return luma_depth(m, uv, extra);
+    if (shape == MASK_MODEL_DEPTH) return model_depth(m, uv, extra);
     if (shape == MASK_EDGES) {
         float e = edge_strength(uv);
         return smoothstep(b.x - soft, b.x + soft, e);
@@ -570,7 +586,7 @@ vec3 apply_gradient_map(vec3 color, vec2 p, vec2 uv) {
     float react = u.grad_cfg2.z;
     if (src >= 1 && src <= MASK_COUNT && mask_shape(src - 1) != MASK_OFF) {
         float spread = max(u.grad_cfg2.x * (1.0 + 0.6 * react * u.bass), 1e-3);
-        float e = mask_shape(src - 1) == MASK_DEPTH
+        float e = (mask_shape(src - 1) == MASK_DEPTH || mask_shape(src - 1) == MASK_MODEL_DEPTH)
                 ? pow(mask_cover(src - 1, p, color, uv, 0.0), 1.0 / spread)   // colour by depth
                 : clamp(1.0 - abs(mask_dist(src - 1, p, color, uv)) / spread, 0.0, 1.0);
         t = mix(e, e * (0.35 + 1.3 * l), u.grad_cfg2.y);

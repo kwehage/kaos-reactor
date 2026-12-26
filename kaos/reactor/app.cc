@@ -465,6 +465,7 @@ void App::build_menu() {
     auto* edit_menu    = menuBar()->addMenu("&Edit");
     auto* prefs_action = edit_menu->addAction("Preferences...");
     connect(prefs_action, &QAction::triggered, this, &App::show_preferences);
+    build_depth_menu();
 }
 
 void App::build_layout() {
@@ -3617,17 +3618,23 @@ void App::build_layout() {
                 rows_l->addWidget(head);
                 QComboBox* shape = add_combo(rows_l, "Shape",
                     {"Off", "Portal", "Circle", "Ring", "Luma Key", "Image Edges", "Frame Edge",
-                     "Luma Depth"}, 0,
+                     "Luma Depth", "Model Depth"}, 0,
                     "Portal: a circle whose rim flows with noise, an organic opening.\n"
                     "Circle, Ring: plain shapes.\nLuma Key: the picture's brightness between Luma "
                     "Low and Luma High.\nImage Edges: the picture's own outlines.\nFrame Edge: a "
                     "border around the frame.\nLuma Depth: a pseudo-depth from the brightness smoothed "
                     "over a wide area, near at Luma Low and far at Luma High (fog and haze are "
                     "brighter with distance; Invert for dark distances). Softness widens the "
-                    "smoothing. As a Gradient Map source it colours by depth.");
+                    "smoothing. As a Gradient Map source it colours by depth.\nModel Depth: depth from "
+                    "the Depth Anything model, computed once per clip (Depth > Compute Model "
+                    "Depth), near at Luma Low and far at Luma High.");
                 mask_shape_combo_[m] = shape;
                 connect(shape, &QComboBox::currentIndexChanged, this, [this, m](int i) {
                     effect_params_.masks[m].shape = float(i);
+                    if (i == kMaskModelDepth) {
+                        depth_shown_.clear();
+                        update_media_display(media_display_s_, false);
+                    }
                     update_time_label(static_cast<int>(media_player_->position()));
                 });
                 const QString lane = QString("Mask %1").arg(m + 1);
@@ -6630,6 +6637,7 @@ void App::update_media_display(float t_seconds, bool exporting) {
     update_layers(t_seconds);
 
     if (shuffle_enabled_) {  // shuffle bypasses the timeline entirely
+        update_model_depth(QString(), false, 0.0);
         preview_widget_->set_source_dim(0.f);
         video_seek_pending_ = true;  // re-sync when the timeline takes over again
         update_shuffle_display(t_seconds, exporting);
@@ -6647,6 +6655,7 @@ void App::update_media_display(float t_seconds, bool exporting) {
     preview_widget_->set_media_cut(m.a < 0 ? -1 : m.b >= 0 ? m.b : m.a);
 
     if (m.a < 0) {  // gap → black
+        update_model_depth(QString(), false, 0.0);
         media_mode_ = MediaMode::Gap;
         apply_blend(m, 0.0);
         if (media_shown_key_ != "gap") {
@@ -6659,6 +6668,7 @@ void App::update_media_display(float t_seconds, bool exporting) {
     apply_blend(m, double(t_seconds) * 1000.0);
 
     if (m.b >= 0) {  // crossfade between two overlapping clips
+        update_model_depth(QString(), false, 0.0);   // no depth across a crossfade
         media_mode_ = MediaMode::Crossfade;
         const MediaClip& ca = cl[m.a];
         const MediaClip& cb = cl[m.b];
@@ -6682,6 +6692,7 @@ void App::update_media_display(float t_seconds, bool exporting) {
             preview_widget_->set_image(media_full_image(c.path));
             media_shown_key_ = key;
         }
+        update_model_depth(c.path, false, 0.0);
         if (!exporting) video_player_->pause();
         return;
     }
@@ -6836,6 +6847,8 @@ void App::on_video_frame(const QVideoFrame& frame) {
 
     if (media_mode_ == MediaMode::Video) {
         preview_widget_->set_image(img);
+        if (media_shown_key_.startsWith("vid:"))
+            update_model_depth(media_shown_key_.mid(4), true, double(frame.startTime()) / 1000.0);
     } else if (media_mode_ == MediaMode::Crossfade) {
         // Re-push stills so the video side updates. Must not seek from here: a
         // paused player answers every seek with a frame, which would never end.
@@ -7404,6 +7417,12 @@ void App::do_save_project(const QString& path) {
             });
         }
         root["layers_setup"] = QJsonObject{{"open", layers_cb_->isChecked()}, {"layers", layers}};
+        root["model_depth_setup"] = QJsonObject{
+            {"rate",       depth_settings_.rate},
+            {"short_side", depth_settings_.short_side},
+            {"smoothing",  double(depth_settings_.smoothing)},
+            {"gpu",        depth_settings_.allow_gpu},
+        };
         root["hud_setup"] = QJsonObject{
             {"enabled",  hud_cb_->isChecked()},
             {"text",     hud_text_edit_->toPlainText()},
@@ -7679,6 +7698,13 @@ void App::do_load_project(const QString& path) {
             layer_cb_[i]->setChecked(l["enabled"].toBool(false));
         }
         layers_cb_->setChecked(layers_setup["open"].toBool(false));
+        const QJsonObject depth = root["model_depth_setup"].toObject();
+        depth_settings_ = DepthSettings{};
+        depth_settings_.rate       = depth["rate"].toInt(depth_settings_.rate);
+        depth_settings_.short_side = depth["short_side"].toInt(depth_settings_.short_side);
+        depth_settings_.smoothing  = float(depth["smoothing"].toDouble(depth_settings_.smoothing));
+        depth_settings_.allow_gpu  = depth["gpu"].toBool(depth_settings_.allow_gpu);
+        depth_shown_.clear();
         const QJsonObject hud = root["hud_setup"].toObject();
         hud_text_edit_->setPlainText(hud["text"].toString(DefaultHudText()));
         hud_marks_cb_->setChecked(hud["marks"].toBool(true));

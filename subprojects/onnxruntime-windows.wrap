@@ -1,0 +1,9 @@
+# Microsoft's official ONNX Runtime CPU release for Windows (MIT). Headers for
+# the build; onnxruntime.dll is installed next to kaos-reactor.exe and loaded at
+# run time. No GPU provider is in this package.
+[wrap-file]
+directory = onnxruntime-win-x64-1.32.0
+source_url = https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip
+source_filename = onnxruntime-win-x64-1.32.0.zip
+source_hash = aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127
+patch_directory = onnxruntime

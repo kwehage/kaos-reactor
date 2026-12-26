@@ -1,11 +1,12 @@
 project('kaos-reactor', 'cpp',
   version : '0.0.3',
   license : 'GPL-3.0-or-later',
+  meson_version : '>=1.1',
   default_options : ['cpp_std=c++20', 'warning_level=2'])
 
 qt6         = import('qt6')
 fs          = import('fs')
-qt6_dep     = dependency('qt6', modules : ['Core', 'Widgets', 'Gui', 'Concurrent', 'Multimedia'],
+qt6_dep     = dependency('qt6', modules : ['Core', 'Widgets', 'Gui', 'Concurrent', 'Multimedia', 'Network'],
                          version : '>=6.6')
 nlohmann_json_dep = dependency('nlohmann_json')
 sndfile_dep    = dependency('sndfile')
@@ -15,6 +16,31 @@ avformat_dep   = dependency('libavformat')
 avutil_dep     = dependency('libavutil')
 swscale_dep    = dependency('libswscale')
 swresample_dep = dependency('libswresample')
+
+# ── Model Depth: ONNX Runtime, loaded at run time ─────────────────────────────
+# Only the headers are used at build time; the library is opened with dlopen /
+# LoadLibrary, so a user-installed GPU-enabled ONNX Runtime is used when present
+# (onnx_runtime.h). Without a system ONNX Runtime, Microsoft's CPU-only release
+# is downloaded (pinned, with its sha256) and installed with kaos-reactor:
+# <prefix>/lib/kaos-reactor/libonnxruntime.so.1, or onnxruntime.dll next to the
+# executable. Release builds force that fallback (--force-fallback-for).
+ort_wrap  = host_machine.system() == 'windows' ? 'onnxruntime-windows' : 'onnxruntime-linux'
+ort_dep   = dependency('libonnxruntime',
+                       fallback : [ort_wrap, 'onnxruntime_dep'],
+                       default_options : ['install_lib=true'])
+ort_deps  = [ort_dep.partial_dependency(compile_args : true, includes : true)]
+ort_args  = []
+if ort_dep.type_name() == 'internal'
+  # The subproject installs the library (install_lib); run from the build
+  # tree, it is found in the subproject.
+  ort_sub = subproject(ort_wrap)
+  ort_args += '-DKAOS_ORT_DEV_CPU_DIR="' + ort_sub.get_variable('lib_dir') + '"'
+endif
+if get_option('depth_gpu') == 'cuda'
+  # Development only: never installed (see meson.options).
+  ort_gpu = subproject('onnxruntime-gpu-linux')
+  ort_args += '-DKAOS_ORT_DEV_GPU_DIR="' + ort_gpu.get_variable('lib_dir') + '"'
+endif
 
 inc           = include_directories('.')
 third_party_inc = include_directories('third_party')
@@ -309,6 +335,10 @@ sources = files(
   'kaos/reactor/pixel_sort.cc',
   'kaos/reactor/slit_scan.cc',
   'kaos/reactor/hud.cc',
+  'kaos/reactor/onnx_runtime.cc',
+  'kaos/reactor/depth_model.cc',
+  'kaos/reactor/depth_pass.cc',
+  'kaos/reactor/app_depth.cc',
   'kaos/reactor/branch_grower.cc',
   'kaos/reactor/reorderable_effect_list.cc',
   'kaos/reactor/video_encoder.cc',
@@ -341,7 +371,9 @@ executable('kaos-reactor',
   shader_res,
   font_res,
   dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep,
-                     avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep],
+                     avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep,
+                     ort_deps, dependency('dl', required : host_machine.system() != 'windows')],
+  cpp_args        : ort_args,
   include_directories : [inc, rhi_inc, third_party_inc],
   install         : true,
 )

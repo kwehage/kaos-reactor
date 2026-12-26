@@ -36,6 +36,10 @@ public:
     // returned.
     QImage frame_at(double ms, bool* changed = nullptr);
 
+    // For reading a whole video once, in order (not mixed with frame_at): the
+    // next frame and its start time. False at the end of the stream.
+    bool read_next(QImage* image, double* ms);
+
 private:
     bool   seek(double ms);
     // Decodes the next frame into frame_; its start time into *pts_ms. False at

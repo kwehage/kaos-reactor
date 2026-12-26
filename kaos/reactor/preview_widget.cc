@@ -393,6 +393,20 @@ void PreviewWidget::prepare_upload() {
 // Uploads the second crossfade source into texture_b_ if set_image_b() was
 // called since the last frame, resizing the texture (and rebinding the SRBs
 // that reference it) when the incoming image dimensions change.
+// The Model Depth map of the picture showing now (null: none). Uploaded the way
+// the picture is, so the shader frames it with the picture's own position.
+void PreviewWidget::set_depth_image(const QImage& image) {
+    if (image.isNull()) {
+        if (ubo_data_.depth_cfg[0] == 0.f && !depth_dirty_) return;
+        pending_depth_ = QImage();
+    } else {
+        const QImage rgba = image.convertToFormat(QImage::Format_RGBA8888);
+        pending_depth_ = rhi_ && rhi_->isYUpInNDC() ? rgba.flipped(Qt::Vertical) : rgba;
+    }
+    depth_dirty_ = true;
+    request_frame();
+}
+
 void PreviewWidget::set_layer_image(int i, const QImage& image) {
     if (i < 0 || i >= kOverlayLayers) return;
     if (image.isNull()) {
@@ -412,6 +426,22 @@ void PreviewWidget::set_layer_image(int i, const QImage& image) {
 void PreviewWidget::upload_layers_if_dirty(QRhiCommandBuffer* cb) {
     QRhiResourceUpdateBatch* batch = nullptr;
     bool rebind = false;
+    if (depth_dirty_ && depth_texture_) {
+        const QImage& img = pending_depth_;
+        const QSize size = img.isNull() ? QSize(1, 1) : img.size();
+        if (depth_texture_->pixelSize() != size) {
+            delete depth_texture_;
+            depth_texture_ = rhi_->newTexture(QRhiTexture::RGBA8, size, 1);
+            depth_texture_->create();
+            rebind = true;
+        }
+        if (!img.isNull()) {
+            batch = rhi_->nextResourceUpdateBatch();
+            batch->uploadTexture(depth_texture_, img);
+        }
+        ubo_data_.depth_cfg[0] = img.isNull() ? 0.f : 1.f;
+        depth_dirty_ = false;
+    }
     for (int i = 0; i < kOverlayLayers; ++i) {
         if (!layer_dirty_[i] || !layer_texture_[i]) continue;
         const QImage& img = pending_layer_[i];
@@ -654,6 +684,11 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
         layer_texture_[i] = rhi_->newTexture(QRhiTexture::RGBA8, QSize(1, 1), 1);
         layer_texture_[i]->create();
         layer_dirty_[i] = true;
+    }
+    if (!depth_texture_) {   // a 1x1 stand-in until there is a depth map
+        depth_texture_ = rhi_->newTexture(QRhiTexture::RGBA8, QSize(1, 1), 1);
+        depth_texture_->create();
+        depth_dirty_ = true;
     }
 
     rebuild_bindings();
@@ -1070,6 +1105,7 @@ void PreviewWidget::draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after,
             B::sampledTexture(5, B::FragmentStage, lut_texture_, sampler_),
             B::sampledTexture(6, B::FragmentStage, layer_texture_[0], sampler_),
             B::sampledTexture(7, B::FragmentStage, layer_texture_[1], sampler_),
+            B::sampledTexture(8, B::FragmentStage, depth_texture_, sampler_),
         });
         after.bindings->create();
         after.source_id = source->globalResourceId();
@@ -1394,6 +1430,8 @@ void PreviewWidget::releaseResources() {
     delete texture_b_;  texture_b_ = nullptr;
     delete lut_texture_; lut_texture_ = nullptr;
     for (QRhiTexture*& t : layer_texture_) { delete t; t = nullptr; }
+    delete depth_texture_;
+    depth_texture_ = nullptr;
     stained_glass_.release();
     camera_shake_.release();
     watercolor_.release();
@@ -4118,6 +4156,8 @@ void PreviewWidget::rebuild_bindings() {
             6, QRhiShaderResourceBinding::FragmentStage, layer_texture_[0], sampler_),
         QRhiShaderResourceBinding::sampledTexture(
             7, QRhiShaderResourceBinding::FragmentStage, layer_texture_[1], sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            8, QRhiShaderResourceBinding::FragmentStage, depth_texture_, sampler_),
     });
     bindings_->create();
     rebuild_rt_post_bindings();
@@ -4147,6 +4187,8 @@ void PreviewWidget::rebuild_rt_post_bindings() {
             6, QRhiShaderResourceBinding::FragmentStage, layer_texture_[0], sampler_),
         QRhiShaderResourceBinding::sampledTexture(
             7, QRhiShaderResourceBinding::FragmentStage, layer_texture_[1], sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            8, QRhiShaderResourceBinding::FragmentStage, depth_texture_, sampler_),
     });
     rt_post_effects_bindings_->create();
 }
@@ -4451,6 +4493,8 @@ void PreviewWidget::rebuild_3d_fx_bindings() {
             6, QRhiShaderResourceBinding::FragmentStage, layer_texture_[0], sampler_),
         QRhiShaderResourceBinding::sampledTexture(
             7, QRhiShaderResourceBinding::FragmentStage, layer_texture_[1], sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            8, QRhiShaderResourceBinding::FragmentStage, depth_texture_, sampler_),
     });
     bindings_3d_fx_->create();
 }

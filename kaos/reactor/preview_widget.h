@@ -65,6 +65,7 @@ public:
     void set_lut(std::vector<float> rgba, int size);
     // Overlay layer i's current picture; a null image hides the layer.
     void set_layer_image(int i, const QImage& image);
+    void set_depth_image(const QImage& image);
     void set_crossfade(float alpha);         // 0 = image A only, 1 = image B only
     void set_source_dim(float dim);          // fade to black: 0 = none, 1 = black
     void set_image_b_position(float pan_x, float pan_y, float zoom);  // source B framing
@@ -291,6 +292,9 @@ private:
     void upload_lut_if_dirty(QRhiCommandBuffer* cb);
     void upload_layers_if_dirty(QRhiCommandBuffer* cb);
     QRhiTexture* layer_texture_[kOverlayLayers]{};
+    QRhiTexture* depth_texture_{nullptr};
+    QImage       pending_depth_;
+    bool         depth_dirty_{false};
     QImage       pending_layer_[kOverlayLayers]{};
     bool         layer_dirty_[kOverlayLayers]{};
     float        layer_present_[kOverlayLayers]{};

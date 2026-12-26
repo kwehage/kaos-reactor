@@ -1,1 +1,4 @@
 build/
+# Downloaded by meson wraps
+subprojects/packagecache/
+subprojects/onnxruntime-*/

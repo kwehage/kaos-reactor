@@ -7,6 +7,7 @@
 #include "kaos/reactor/effect_3d_params.h"
 #include "kaos/reactor/effect_params.h"
 #include "kaos/reactor/environment_params.h"
+#include "kaos/reactor/depth_pass.h"
 #include "kaos/reactor/hud.h"
 #include "kaos/reactor/layer_decoder.h"
 #include "kaos/reactor/particle_params.h"
@@ -20,6 +21,7 @@
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QString>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -34,6 +36,8 @@ QT_FORWARD_DECLARE_CLASS(QFrame)
 QT_FORWARD_DECLARE_CLASS(QLabel)
 QT_FORWARD_DECLARE_CLASS(QLineEdit)
 QT_FORWARD_DECLARE_CLASS(QPlainTextEdit)
+QT_FORWARD_DECLARE_CLASS(QNetworkAccessManager)
+QT_FORWARD_DECLARE_CLASS(QProgressDialog)
 QT_FORWARD_DECLARE_CLASS(QListWidget)
 QT_FORWARD_DECLARE_CLASS(QListWidgetItem)
 QT_FORWARD_DECLARE_CLASS(QMediaPlayer)
@@ -90,6 +94,18 @@ protected:
 
 private:
     void build_menu();
+    // Model Depth (app_depth.cc).
+    void build_depth_menu();
+    void fetch_depth_model();
+    void use_downloaded_depth_model();
+    void compute_model_depth();
+    // Computes the depth of the clips that have none, with depth_settings_.
+    void start_model_depth();
+    void choose_onnx_runtime();
+    bool model_depth_in_use() const;
+    // Shows the depth of the picture on screen: `media_path` (empty: none), at the
+    // video frame starting at `frame_ms`.
+    void update_model_depth(const QString& media_path, bool is_video, double frame_ms);
     void build_layout();
     void sync_song_time(qint64 pos_ms);
     void update_time_label(int ms);
@@ -492,6 +508,14 @@ private:
     QCheckBox*      hud_lines_cb_{nullptr};
     QCheckBox*      hud_readouts_cb_{nullptr};
     HudSetup        hud_setup_;
+    DepthSettings                 depth_settings_;
+    std::unique_ptr<LayerDecoder> depth_decoder_;
+    QString                       depth_shown_;      // the depth file shown now
+    QImage                        depth_still_;
+    QFutureWatcher<void>*         depth_watcher_{nullptr};
+    std::atomic<bool>             depth_cancel_{false};
+    QProgressDialog*              depth_progress_{nullptr};
+    QNetworkAccessManager*        depth_net_{nullptr};
     QCheckBox* layer_cb_[kOverlayLayers]{};
     QComboBox* layer_blend_combo_[kOverlayLayers]{};
     QComboBox* layer_mask_combo_[kOverlayLayers]{};

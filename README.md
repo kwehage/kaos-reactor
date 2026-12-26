@@ -34,6 +34,8 @@ link below, or file bug reports and feature requests on the
   - [Datamosh](#datamosh)
   - [Pixel Sort](#pixel-sort)
   - [Slit-Scan](#slit-scan)
+  - [Model Depth](#model-depth)
+  - [GPU depth (optional)](#gpu-depth-optional)
   - [HUD](#hud)
   - [Cinematic Zoom](#cinematic-zoom)
 - [Export](#export)
@@ -161,6 +163,7 @@ Up to three masks (**Masks** in **2D EFFECTS**) limit where an effect applies. E
 - **Circle**, **Ring** — at **Centre X/Y** with **Radius**; a ring is **Width** wide.
 - **Luma Key** — the parts of the picture between **Luma Low** and **Luma High** (the sky, the fog, a light source); beats open the key wider.
 - **Luma Depth** — a pseudo-depth for scenes where haze grows with distance (fog, mist, aerial perspective): the brightness smoothed over a wide area (**Softness** widens it), near at **Luma Low** and far at **Luma High**; **Invert** for dark distances. Keying by it puts an effect only into the distance or only onto the foreground, and as the **Gradient Map** source it colours by depth (**Spread** bends the ramp). It is an estimate from brightness, not measured depth: a bright object up close reads as far.
+- **Model Depth** — depth from the Depth Anything V2 Small model, computed once per clip ([Model Depth](#model-depth)), near at **Luma Low** and far at **Luma High**; **Softness** feathers it. Unlike Luma Depth it tells a near trunk from the fog behind it, and as the **Gradient Map** source it colours by depth. On a clip whose depth has not been computed the mask is empty, and the status bar says so.
 - **Image Edges** — near the edges in the picture, **Width** wide.
 - **Frame Edge** — a band around the border of the frame.
 
@@ -211,6 +214,94 @@ Along every row or column (**Along**), runs of pixels whose brightness, hue or s
 ### Slit-Scan
 
 Time displacement: each part of the picture shows it a different time ago, so anything that moves bends and drags across the frame. **Delay By** sets which parts lag: **Rows** (the top is now and the bottom is **Delay** ago, up to a second), **Columns**, **Radial** (the centre is now), **Brightness** (bright parts lag) or **Waves** (moving bands, **Waves** of them). **Direction** swaps which end is now, and **Music** sets how much the bass and beats deepen the delay. A stage effect: it works on everything above it, and on a still picture only where something above it moves (a warp, a layer, feedback).
+
+### Model Depth
+
+Model Depth estimates how far away each part of the picture is with [Depth Anything V2 Small](https://github.com/DepthAnything/Depth-Anything-V2), run through [ONNX Runtime](https://onnxruntime.ai). It is computed once per clip, before playing or exporting, and then read back with the clip, so exports are reproducible.
+
+1. **Depth → Download Depth Model** shows the model's licence (Apache-2.0) and downloads it (99 MB) into `~/.cache/kaos-reactor/models/depth-anything-v2-small.onnx` (on Windows `%LOCALAPPDATA%\kaos-reactor\cache\models\`). The file is the onnx-community export of the official weights, pinned to [revision 4472b73](https://huggingface.co/onnx-community/depth-anything-v2-small/tree/4472b7362082ad9968fee890ca0f1e5aca36b93d), and is checked against its sha256 (`afb6a5c2…1a0df10c`). On a machine without network access, download [`onnx/model.onnx`](https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model.onnx) elsewhere and pick it with **Depth → Use a Downloaded Depth Model**. Only the Small model is accepted: Depth Anything V2 Base, Large and Giant are licensed CC-BY-NC-4.0 (non-commercial) and are refused.
+2. **Depth → Compute Model Depth** computes the depth of every clip on the media timeline that has none yet, in the background, with a progress window and **Cancel**. **Model runs** sets how often the model runs (every frame, or 15, 10 or 5 times a second; the frames between are blended from the depth either side), **Detail** the size the model sees (364, 518 or 756 pixels on the shorter side; 518 is what it was trained at), and **Smoothing** how much each depth map is blended with the one before, which takes out the frame-to-frame flicker of a single-picture model. The settings are saved in the project.
+3. Pick **Model Depth** as a mask's **Shape**.
+
+The depth of each clip is a lossless grey video (white far) in `~/.cache/kaos-reactor/depth/`, named after the clip, about 3 MB per second of video. Changing the clip file or a setting computes it again.
+
+Times on the 12 s, 854×480 fog forest test clip (360 frames), Normal detail:
+
+| | Per model run | Every frame | 10 per second |
+|---|---|---|---|
+| CPU (Intel Core i9-14900K, bundled ONNX Runtime) | 480 ms | about 3 min | 62 s |
+| GPU (NVIDIA RTX 5060 Ti, CUDA) | 50–60 ms | 22 s | 13 s |
+
+The CPU and GPU results differ by less than 0.1 of 255 grey levels.
+
+### GPU depth (optional)
+
+kaos-reactor comes with the CPU-only ONNX Runtime. When a GPU-enabled ONNX Runtime and NVIDIA's CUDA libraries are installed, it uses the GPU instead, about 8× faster, with no rebuild: install them, then restart kaos-reactor. It looks, in this order, for
+
+1. the location set in **Depth → ONNX Runtime** (a directory holding the library, or an unpacked release);
+2. an ONNX Runtime GPU release unpacked in `~/.local/share/kaos-reactor/onnxruntime-gpu/` (on Windows `%LOCALAPPDATA%\kaos-reactor\onnxruntime-gpu\`);
+3. the system's ONNX Runtime (`/usr/lib/libonnxruntime.so.1` and the like);
+4. the CPU-only ONNX Runtime it comes with.
+
+It then tries CUDA (and on Windows DirectML), and if that fails, it runs on the CPU. The window shown when Compute Model Depth finishes, and the status bar, say which was used; **Depth → ONNX Runtime** shows which library was loaded. Run from a terminal, kaos-reactor also prints a line such as
+
+```
+Model Depth runs on CUDA (ONNX Runtime 1.32.0 from /home/me/.local/share/kaos-reactor/onnxruntime-gpu/onnxruntime-linux-x64-gpu_cuda13-1.32.0/lib/libonnxruntime.so.1, user GPU directory)
+```
+
+or, without a working GPU runtime, `Model Depth runs on the CPU (...): ` and the reason, for example the CUDA library that could not be found.
+
+NVIDIA's CUDA and cuDNN libraries and Microsoft's DirectML are proprietary, so kaos-reactor cannot ship them: they are installed separately, under NVIDIA's and Microsoft's licences.
+
+**What matches what.** The ONNX Runtime 1.32.0 CUDA 13 release (`onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz`, `onnxruntime-win-x64-gpu_cuda13-1.32.0.zip`) needs the CUDA 13 runtime libraries (cudart, cuBLAS, cuFFT, cuRAND, nvJitLink), cuDNN 9 for CUDA 13, an NVIDIA driver of the R580 branch or newer, and a GPU of the Turing generation (GeForce 16/RTX 20) or newer. For older GPUs or drivers, the CUDA 12 release (`…-gpu_cuda12-1.32.0`) needs CUDA 12.8 or a later 12.x and cuDNN 9 for CUDA 12. See Microsoft's [CUDA requirements table](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements) and NVIDIA's [CUDA release notes](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/) for the driver versions. Tested with ONNX Runtime 1.32.0 (CUDA 13), CUDA 13.5 libraries, cuDNN 9.29 and driver 620.85 on an RTX 5060 Ti.
+
+**Arch Linux.** One package brings ONNX Runtime with CUDA, CUDA and cuDNN:
+
+```bash
+sudo pacman -S onnxruntime-cuda
+```
+
+**Ubuntu 24.04.** Add NVIDIA's CUDA repository and install the runtime libraries and cuDNN:
+
+```bash
+wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+sudo dpkg -i cuda-keyring_1.1-1_all.deb
+sudo apt update
+sudo apt install cuda-cudart-13-5 libcublas-13-5 libcufft-13-5 libcurand-13-5 libnvjitlink-13-5 libcudnn9-cuda-13
+```
+
+Ubuntu has no ONNX Runtime package, so unpack Microsoft's GPU release into the user GPU directory:
+
+```bash
+mkdir -p ~/.local/share/kaos-reactor/onnxruntime-gpu
+wget https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz
+tar -xzf onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz -C ~/.local/share/kaos-reactor/onnxruntime-gpu
+```
+
+**Fedora.** Add NVIDIA's CUDA repository and install the runtime libraries:
+
+```bash
+sudo dnf config-manager addrepo --from-repofile=https://developer.download.nvidia.com/compute/cuda/repos/fedora44/x86_64/cuda-fedora44.repo
+sudo dnf install cuda-cudart-13-5 libcublas-13-5 libcufft-13-5 libcurand-13-5 libnvjitlink-13-5
+```
+
+NVIDIA's Fedora repository has no cuDNN, so unpack NVIDIA's cuDNN archive and Microsoft's GPU release into the user GPU directory, where kaos-reactor finds both:
+
+```bash
+mkdir -p ~/.local/share/kaos-reactor/onnxruntime-gpu
+wget https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz
+tar -xJf cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz -C ~/.local/share/kaos-reactor/onnxruntime-gpu
+wget https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz
+tar -xzf onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz -C ~/.local/share/kaos-reactor/onnxruntime-gpu
+```
+
+The same works on any distribution, without root: NVIDIA's redistributable archives of the CUDA runtime libraries (`cuda_cudart`, `libcublas`, `libcufft`, `libcurand`, `libnvjitlink` from [developer.download.nvidia.com/compute/cuda/redist](https://developer.download.nvidia.com/compute/cuda/redist/)) can be unpacked there too. kaos-reactor also finds CUDA in `/usr/local/cuda` and `/opt/cuda`.
+
+**Windows, CUDA.** Install the NVIDIA driver and the [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) 13.x. Then unpack [`cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip`](https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip) and Microsoft's [`onnxruntime-win-x64-gpu_cuda13-1.32.0.zip`](https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-gpu_cuda13-1.32.0.zip) into `%LOCALAPPDATA%\kaos-reactor\onnxruntime-gpu\`.
+
+**Windows, DirectML** (any DirectX 12 GPU, including AMD and Intel). Microsoft publishes the DirectML build of ONNX Runtime as NuGet packages, which are zip files: from [Microsoft.ML.OnnxRuntime.DirectML 1.24.4](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML/1.24.4) take `runtimes\win-x64\native\onnxruntime.dll`, and from [Microsoft.AI.DirectML 1.15.4](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4) take `bin\x64-win\DirectML.dll`, and put both in `%LOCALAPPDATA%\kaos-reactor\onnxruntime-gpu\`. The Windows paths have not been tested yet.
+
+**Building from source.** `meson setup builddir` uses the system's ONNX Runtime headers if there are any, else downloads Microsoft's CPU-only release (pinned, with its sha256) and installs its library with kaos-reactor. For development, `-Ddepth_gpu=cuda` also downloads Microsoft's CUDA 13 release as a meson subproject and looks there first; it is never installed or packaged, and it still needs the CUDA and cuDNN libraries above. Release packages are built with `-Ddepth_gpu=none`, and their packaging step fails if any CUDA, cuDNN, TensorRT, DirectML or ONNX Runtime GPU provider library is in the package.
 
 ### HUD
 

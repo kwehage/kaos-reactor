@@ -1,0 +1,9 @@
+# Microsoft's official ONNX Runtime CPU release (MIT). Headers for the build;
+# the shared library is installed in <prefix>/lib/kaos-reactor and loaded at
+# run time. No GPU provider is in this package.
+[wrap-file]
+directory = onnxruntime-linux-x64-1.32.0
+source_url = https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz
+source_filename = onnxruntime-linux-x64-1.32.0.tgz
+source_hash = bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503
+patch_directory = onnxruntime

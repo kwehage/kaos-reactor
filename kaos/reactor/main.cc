@@ -1,4 +1,5 @@
 #include "kaos/reactor/app.h"
+#include "kaos/reactor/onnx_runtime.h"
 
 #include <QApplication>
 #include <QColor>
@@ -33,13 +34,19 @@ int main(int argc, char* argv[]) {
     qputenv("QT_LOGGING_RULES", "qt.multimedia.ffmpeg=false");
     qputenv("PIPEWIRE_DEBUG", "0");  // suppress SPA/PipeWire parse warnings on stderr
     QApplication app(argc, argv);
+    QCoreApplication::setApplicationName("kaos-reactor");   // cache and data directories
     apply_dark_theme(app);
 
     QCommandLineParser parser;
     parser.addOption({"image", "Image file to load at startup.", "path"});
     parser.addOption({"audio", "Audio file to load at startup.", "path"});
     parser.addOption({"video", "Video file to load at startup.", "path"});
+    parser.addOption({"onnxruntime",
+                      "ONNX Runtime library, or a directory holding one, for Model Depth in this run "
+                      "(instead of Depth > ONNX Runtime).", "path"});
     parser.process(app);
+    if (parser.isSet("onnxruntime"))
+        kaos::reactor::OnnxRuntime::SetOverridePath(parser.value("onnxruntime"));
 
     kaos::reactor::App window;
     window.show();

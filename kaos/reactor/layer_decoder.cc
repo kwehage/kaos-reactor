@@ -116,6 +116,15 @@ QImage LayerDecoder::convert_frame() {
     return out;
 }
 
+bool LayerDecoder::read_next(QImage* image, double* ms) {
+    if (!codec_) return false;
+    for (;;) {
+        if (!decode_next(ms)) return false;
+        *image = convert_frame();
+        if (!image->isNull()) return true;
+    }
+}
+
 QImage LayerDecoder::frame_at(double ms, bool* changed) {
     if (changed) *changed = false;
     if (!codec_) return {};

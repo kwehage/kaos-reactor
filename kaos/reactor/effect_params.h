@@ -84,6 +84,7 @@ enum MaskShape {
     kMaskImageEdges,  // the picture's own edges
     kMaskFrameEdge,   // a border around the frame
     kMaskLumaDepth,   // pseudo-depth: smoothed brightness, near at Luma Low, far at Luma High
+    kMaskModelDepth,  // depth from the Depth Anything model (computed per clip), near at Low
     kMaskShapeCount
 };
 
@@ -668,8 +669,9 @@ struct EffectUBO {
     float layer_ext[kOverlayLayers][4]{};
     float slice_cfg[4]{};    // Strip Offset intensity, count, direction, seed
     float slice_cfg2[4]{};   // react, feedback, _, _
+    float depth_cfg[4]{};    // Model Depth map present, _, _, _
 };
-static_assert(sizeof(EffectUBO) == 2160, "EffectUBO size must match GLSL std140 layout");
+static_assert(sizeof(EffectUBO) == 2176, "EffectUBO size must match GLSL std140 layout");
 static_assert(1 + FX_COUNT <= kMaxEffectOrder, "effect_order too small for FX_COUNT");
 
 } // namespace kaos::reactor
