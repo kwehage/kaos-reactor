@@ -78,6 +78,7 @@ constexpr int kAssetMesh        = 0;   // loaded .gltf/.glb/.obj
 constexpr int kAssetPrim        = 1;   // built-in primitive (sphere)
 constexpr int kAssetParticle    = 2;   // particle effect instance
 constexpr int kAssetEnvironment = 3;   // sky / cloud / floor environment
+constexpr int kAssetSplat       = 4;   // Gaussian splat scene (.ply / .splat)
 
 constexpr std::array<const char*, 29> kParticleModeNames = {
     "Dust", "Lorenz", "Plasma", "Gravity Wells",
@@ -227,6 +228,10 @@ App::App(QWidget* parent) : QMainWindow(parent) {
     scene_watcher_ = new QFutureWatcher<Scene3D>(this);
     connect(scene_watcher_, &QFutureWatcher<Scene3D>::finished,
             this, &App::on_scene_loaded);
+
+    splat_watcher_ = new QFutureWatcher<std::shared_ptr<SplatCloud>>(this);
+    connect(splat_watcher_, &QFutureWatcher<std::shared_ptr<SplatCloud>>::finished,
+            this, &App::on_splat_loaded);
 
     soundtrack_watcher_ = new QFutureWatcher<SoundtrackJob>(this);
     connect(soundtrack_watcher_, &QFutureWatcher<SoundtrackJob>::finished,
@@ -1039,7 +1044,7 @@ void App::build_layout() {
         {
             auto* asset_drop = new MediaDropFilter(asset_browser_,
                 [this](const QString& path) {
-                    static const QSet<QString> asset_exts{"gltf", "glb", "obj"};
+                    static const QSet<QString> asset_exts{"gltf", "glb", "obj", "ply", "splat"};
                     if (asset_exts.contains(QFileInfo(path).suffix().toLower()))
                         load_3d_asset(path);
                 });
@@ -1291,6 +1296,8 @@ void App::build_layout() {
                 t.roll  = live_roll_;
                 t.scale = live_scale_;
                 preview_widget_->set_object_transform(t);
+                auto splat = splat_assets_.find(selected_object_id_);
+                if (splat != splat_assets_.end()) splat->second.transform = t;
             };
 
             auto push_material = [this]() {
@@ -1390,7 +1397,14 @@ void App::build_layout() {
                 });
             }
 
-            sub_hdr(dl, "SHADING");
+            // Shading and material apply to meshes only; splat scenes hide them.
+            mesh_only_detail_ = new QWidget();
+            auto* mesh_vl = new QVBoxLayout(mesh_only_detail_);
+            mesh_vl->setContentsMargins(0, 0, 0, 0);
+            mesh_vl->setSpacing(4);
+            dl->addWidget(mesh_only_detail_);
+
+            sub_hdr(mesh_vl, "SHADING");
             {
                 auto* row = new QWidget();
                 auto* rl  = new QHBoxLayout(row);
@@ -1407,14 +1421,14 @@ void App::build_layout() {
                     preview_widget_->set_mesh_flat_shading(selected_object_id_, idx == 1);
                 });
                 rl->addWidget(mesh_shading_combo_, 1);
-                dl->addWidget(row);
+                mesh_vl->addWidget(row);
             }
 
-            sub_hdr(dl, "MATERIAL");
+            sub_hdr(mesh_vl, "MATERIAL");
             mesh_list_ = new QListWidget;
             mesh_list_->setMaximumHeight(72);
             mesh_list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-            dl->addWidget(mesh_list_);
+            mesh_vl->addWidget(mesh_list_);
             // Material albedo — color swatch replaces separate R/G/B sliders.
             {
                 auto* row = new QWidget();
@@ -1459,10 +1473,10 @@ void App::build_layout() {
                 });
                 rl->addWidget(mat_color_swatch_, 1);
                 rl->addWidget(auto_cb);
-                dl->addWidget(row);
+                mesh_vl->addWidget(row);
             }
             {
-                auto [s, _] = add_auto_row(dl, "Metallic", 0, 100, 20, "Asset: Metallic",
+                auto [s, _] = add_auto_row(mesh_vl, "Metallic", 0, 100, 20, "Asset: Metallic",
                     [this, push_material](float v) {
                         live_mat_metallic_ = v; push_material();
                     }, 1.0, 0, true);
@@ -1472,7 +1486,7 @@ void App::build_layout() {
                 });
             }
             {
-                auto [s, _] = add_auto_row(dl, "Roughness", 0, 100, 60, "Asset: Roughness",
+                auto [s, _] = add_auto_row(mesh_vl, "Roughness", 0, 100, 60, "Asset: Roughness",
                     [this, push_material](float v) {
                         live_mat_roughness_ = v; push_material();
                     }, 1.0, 0, true);
@@ -1502,6 +1516,50 @@ void App::build_layout() {
             push_transform();
         }
 
+        // Music settings of the selected Gaussian splat scene (under its transform).
+        splat_detail_ = new QWidget();
+        splat_detail_->setVisible(false);
+        assets_bl->addWidget(splat_detail_);
+        {
+            auto* svl = new QVBoxLayout(splat_detail_);
+            svl->setContentsMargins(0, 4, 0, 0);
+            svl->setSpacing(4);
+            sub_hdr(svl, "SPLAT MUSIC");
+            struct Row { const char* name; const char* lane; float SplatEffectParams::* field;
+                         int def; const char* tip; };
+            const Row rows[6] = {
+                {"Scale Pulse", "Splat: Scale Pulse", &SplatEffectParams::scale_pulse, 0,
+                 "The Gaussians swell with the bass and on beats."},
+                {"Opacity", "Splat: Opacity", &SplatEffectParams::opacity, 100,
+                 "Overall opacity of the scene."},
+                {"Opacity React", "Splat: Opacity React", &SplatEffectParams::opacity_react, 0,
+                 "Quiet passages fade the scene, loud ones fill it in."},
+                {"Breathing", "Splat: Breathing", &SplatEffectParams::breathing, 0,
+                 "The spectrum pushes the scene outward in shells: lows near the "
+                 "middle, highs at the edges."},
+                {"Scatter", "Splat: Scatter", &SplatEffectParams::scatter, 0,
+                 "Beats throw the Gaussians apart; they drift back between beats."},
+                {"Color Shift", "Splat: Color Shift", &SplatEffectParams::color_shift, 0,
+                 "Hue follows the brightness of the sound; beats flash it brighter."},
+            };
+            for (int i = 0; i < 6; ++i) {
+                const Row& r = rows[i];
+                auto field = r.field;
+                auto apply = [this, field](float v) {
+                    auto it = splat_assets_.find(selected_object_id_);
+                    if (it == splat_assets_.end()) return;
+                    it->second.fx.*field = v;
+                    preview_widget_->set_splat_params(it->first, it->second.fx);
+                };
+                auto [slider, cb] = add_auto_row(svl, r.name, 0, 100, r.def, r.lane, apply,
+                                                 0.01, 2);
+                slider->setToolTip(r.tip);
+                splat_sliders_[i] = slider;
+                connect(slider, &QSlider::valueChanged, this,
+                        [apply](int v) { apply(float(v) / 100.f); });
+            }
+        }
+
         // Shared remove action for both the Remove button and the Delete key.
         auto do_remove = [this, remove_btn]() {
             auto* item = asset_browser_->currentItem();
@@ -1515,7 +1573,14 @@ void App::build_layout() {
                 delete w;
             };
 
-            if (type == kAssetEnvironment) {
+            if (type == kAssetSplat) {
+                const int obj_id = item->data(Qt::UserRole + 3).toInt();
+                preview_widget_->remove_scene_object(obj_id);
+                splat_assets_.erase(obj_id);
+                if (selected_object_id_ == obj_id) selected_object_id_ = -1;
+                asset_detail_->setVisible(false);
+                splat_detail_->setVisible(false);
+            } else if (type == kAssetEnvironment) {
                 env_active_ = false;
                 env_params_.active = false;
                 preview_widget_->clear_environment();
@@ -1559,7 +1624,8 @@ void App::build_layout() {
                 for (int i = 0; i < asset_browser_->count(); ++i) {
                     auto* it = asset_browser_->item(i);
                     const int t = it->data(Qt::UserRole).toInt();
-                    if (it != item && t != kAssetParticle && t != kAssetEnvironment)
+                    if (it != item && t != kAssetParticle && t != kAssetEnvironment
+                            && t != kAssetSplat)
                         has_other_mesh = true;
                 }
                 if (!has_other_mesh) {
@@ -1592,10 +1658,22 @@ void App::build_layout() {
                         asset_detail_->setVisible(false);
                         ptl_detail_->setVisible(false);
                         env_detail_->setVisible(false);
+                        splat_detail_->setVisible(false);
                         return;
                     }
                     const int type = item->data(Qt::UserRole).toInt();
-                    if (type == kAssetParticle) {
+                    splat_detail_->setVisible(type == kAssetSplat);
+                    mesh_only_detail_->setVisible(type != kAssetSplat);
+                    if (type == kAssetSplat) {
+                        ptl_detail_->setVisible(false);
+                        env_detail_->setVisible(false);
+                        const int obj_id = item->data(Qt::UserRole + 3).toInt();
+                        selected_object_id_ = obj_id;
+                        preview_widget_->set_selected_object(obj_id);
+                        show_splat_settings(obj_id);
+                        asset_detail_->setVisible(true);
+                        asset_detail_->parentWidget()->adjustSize();
+                    } else if (type == kAssetParticle) {
                         const int idx = item->data(Qt::UserRole + 1).toInt();
                         asset_detail_->setVisible(false);
                         env_detail_->setVisible(false);
@@ -4720,6 +4798,7 @@ void App::update_time_label(int ms) {
         faded.perlin_intensity       *= fade;
 
         faded.beat_env       = beat_envelope(ms / 1000.f);
+        faded.splat_scatter_env = beat_envelope(ms / 1000.f, 0.45f);
         faded.hypno_beat_env = beat_envelope(ms / 1000.f, effect_params_.hypno_decay);
         faded.tv_beat_env    = beat_envelope(ms / 1000.f, effect_params_.tv_decay);
         faded.rings_beat_env = beat_envelope(ms / 1000.f, effect_params_.rings_decay);
@@ -5679,9 +5758,11 @@ void App::export_video() {
     const int crf     = export_quality_group_->checkedId();
     const int audio_k = export_audio_group_->checkedId();
 
-    QString output_path = QFileDialog::getSaveFileName(
-        this, "Export Video", QDir::homePath() + "/output.mp4",
-        "Video Files (*.mp4)", nullptr, QFileDialog::DontUseNativeDialog);
+    QString output_path = export_path_override_;
+    if (output_path.isEmpty())
+        output_path = QFileDialog::getSaveFileName(
+            this, "Export Video", QDir::homePath() + "/output.mp4",
+            "Video Files (*.mp4)", nullptr, QFileDialog::DontUseNativeDialog);
     if (output_path.isEmpty()) return;
     if (!output_path.endsWith(".mp4", Qt::CaseInsensitive))
         output_path += ".mp4";
@@ -5709,6 +5790,7 @@ void App::export_video() {
 
     preview_widget_->set_exporting(true, float(fps));
     preview_widget_->setFixedColorBufferSize(res);
+    export_camera_ = preview_widget_->camera_3d();
 
     QString enc_error;
     export_encoder_ = VideoEncoder::create({
@@ -5785,6 +5867,7 @@ void App::export_tick() {
     faded.displacement_intensity *= fade;
     faded.perlin_intensity       *= fade;
     faded.beat_env             = beat_envelope(time_s);
+    faded.splat_scatter_env    = beat_envelope(time_s, 0.45f);
     faded.hypno_beat_env       = beat_envelope(time_s, effect_params_.hypno_decay);
     faded.tv_beat_env          = beat_envelope(time_s, effect_params_.tv_decay);
     faded.rings_beat_env       = beat_envelope(time_s, effect_params_.rings_decay);
@@ -5797,6 +5880,12 @@ void App::export_tick() {
 
     preview_widget_->set_song_time(double(export_frame_) / double(export_fps_), false);
     preview_widget_->set_frame_data(frame, faded);
+    if (export_orbit_ != 0.f) {
+        Camera3D cam    = export_camera_;
+        cam.orientation = QQuaternion::fromAxisAndAngle(0.f, 1.f, 0.f, export_orbit_ * time_s)
+                          * cam.orientation;
+        preview_widget_->set_camera_3d(cam);
+    }
 
     if (cinematic_enabled_ && analysis_.duration > 0.f) {
         const float t    = std::clamp(time_s / analysis_.duration, 0.f, 1.f);
@@ -5863,8 +5952,32 @@ void App::export_do_grab() {
     QTimer::singleShot(2, this, &App::export_tick);
 }
 
+void App::export_when_ready(const QString& path, bool quit_after) {
+    // Waits for the song analysis and any splat loads a project started.
+    auto* poll = new QTimer(this);
+    connect(poll, &QTimer::timeout, this, [this, poll, path, quit_after]() {
+        if (analysis_watcher_->isRunning() || analysis_.empty() ||
+            splat_watcher_->isRunning() || !splat_queue_.empty())
+            return;
+        poll->deleteLater();
+        export_path_override_ = path;
+        quit_after_export_    = quit_after;
+        export_video();
+        export_path_override_.clear();
+        if (!export_encoder_ && quit_after_export_) QCoreApplication::exit(1);
+    });
+    poll->start(250);
+}
+
+void App::set_raster_shading() {
+    shading_mode_ = ShadingMode::Raster;
+    apply_shading();
+}
+
 void App::export_cleanup() {
     export_waiting_for_frame_ = false;
+    if (export_orbit_ != 0.f) preview_widget_->set_camera_3d(export_camera_);
+    if (quit_after_export_) QTimer::singleShot(0, qApp, &QCoreApplication::quit);
     preview_widget_->set_exporting(false);
     preview_widget_->setFixedColorBufferSize(QSize());
 
@@ -6087,6 +6200,38 @@ void App::do_save_project(const QString& path) {
         particles.append(po);
     }
     root["particles"] = particles;
+
+    // Gaussian splat scenes, in list order, and the 3D camera that frames them.
+    {
+        QJsonArray splats;
+        for (int i = 0; i < asset_browser_->count(); ++i) {
+            auto* it = asset_browser_->item(i);
+            if (it->data(Qt::UserRole).toInt() != kAssetSplat) continue;
+            auto a = splat_assets_.find(it->data(Qt::UserRole + 3).toInt());
+            if (a == splat_assets_.end()) continue;
+            const Transform3D& t = a->second.transform;
+            const SplatEffectParams& fx = a->second.fx;
+            splats.append(QJsonObject{
+                {"path",      a->second.path},
+                {"visible",   a->second.visible},
+                {"transform", QJsonObject{
+                    {"position", QJsonArray{t.position.x(), t.position.y(), t.position.z()}},
+                    {"pitch", t.pitch}, {"yaw", t.yaw}, {"roll", t.roll}, {"scale", t.scale}}},
+                {"music", QJsonObject{
+                    {"scale_pulse", fx.scale_pulse}, {"opacity", fx.opacity},
+                    {"opacity_react", fx.opacity_react}, {"breathing", fx.breathing},
+                    {"scatter", fx.scatter}, {"color_shift", fx.color_shift}}},
+            });
+        }
+        root["splats"] = splats;
+        const Camera3D& cam = preview_widget_->camera_3d();
+        const QQuaternion& q = cam.orientation;
+        root["camera_3d"] = QJsonObject{
+            {"target", QJsonArray{cam.target.x(), cam.target.y(), cam.target.z()}},
+            {"distance", cam.distance},
+            {"orientation", QJsonArray{q.scalar(), q.x(), q.y(), q.z()}},
+        };
+    }
 
     {   // Voronoi extra controls (intensity/feedback ride the effects array above)
         QJsonObject vor;
@@ -6513,6 +6658,51 @@ void App::do_load_project(const QString& path) {
         }
     }
 
+    // Gaussian splat scenes (relative paths are relative to the project file).
+    remove_all_splats();
+    splat_queue_.erase(splat_queue_.begin() + (splat_watcher_->isRunning() ? 1 : 0),
+                       splat_queue_.end());
+    for (const auto& v : root["splats"].toArray()) {
+        const QJsonObject o = v.toObject();
+        QString sp = o["path"].toString();
+        if (QFileInfo(sp).isRelative())
+            sp = QFileInfo(path).absoluteDir().filePath(sp);
+        SplatAsset a = default_splat_asset(sp);
+        a.visible = o["visible"].toBool(true);
+        const QJsonObject t = o["transform"].toObject();
+        if (!t.isEmpty()) {
+            const QJsonArray p = t["position"].toArray();
+            a.transform.position = QVector3D(float(p.at(0).toDouble()), float(p.at(1).toDouble()),
+                                             float(p.at(2).toDouble()));
+            a.transform.pitch = float(t["pitch"].toDouble(180.0));
+            a.transform.yaw   = float(t["yaw"].toDouble());
+            a.transform.roll  = float(t["roll"].toDouble());
+            a.transform.scale = float(t["scale"].toDouble(1.0));
+        }
+        const QJsonObject m = o["music"].toObject();
+        a.fx.scale_pulse   = float(m["scale_pulse"].toDouble());
+        a.fx.opacity       = float(m["opacity"].toDouble(1.0));
+        a.fx.opacity_react = float(m["opacity_react"].toDouble());
+        a.fx.breathing     = float(m["breathing"].toDouble());
+        a.fx.scatter       = float(m["scatter"].toDouble());
+        a.fx.color_shift   = float(m["color_shift"].toDouble());
+        load_splat_asset(a);
+    }
+    if (root.contains("camera_3d")) {
+        const QJsonObject c = root["camera_3d"].toObject();
+        Camera3D cam = preview_widget_->camera_3d();
+        const QJsonArray t = c["target"].toArray();
+        const QJsonArray q = c["orientation"].toArray();
+        cam.target   = QVector3D(float(t.at(0).toDouble()), float(t.at(1).toDouble()),
+                                 float(t.at(2).toDouble()));
+        cam.distance = float(c["distance"].toDouble(cam.distance));
+        if (q.size() == 4)
+            cam.orientation = QQuaternion(float(q.at(0).toDouble()), float(q.at(1).toDouble()),
+                                          float(q.at(2).toDouble()), float(q.at(3).toDouble()))
+                                  .normalized();
+        preview_widget_->set_camera_3d(cam);
+    }
+
     project_path_ = path;
     setWindowTitle("kaos::reactor - " + QFileInfo(path).baseName());
     statusBar()->showMessage("Opened: " + path);
@@ -6522,13 +6712,17 @@ void App::do_load_project(const QString& path) {
 
 void App::open_3d_asset() {
     QString path = QFileDialog::getOpenFileName(this, "Open 3D Asset", {},
-        "3D Assets (*.gltf *.glb *.obj)",
+        "3D Assets (*.gltf *.glb *.obj *.ply *.splat);;Gaussian Splats (*.ply *.splat)",
         nullptr, QFileDialog::DontUseNativeDialog);
     if (!path.isEmpty())
         load_3d_asset(path);
 }
 
 void App::load_3d_asset(const QString& path) {
+    if (SplatLoader::is_splat_file(path)) {
+        load_splat_asset(default_splat_asset(path));
+        return;
+    }
     if (scene_watcher_->isRunning()) {
         statusBar()->showMessage("Scene load already in progress...");
         return;
@@ -6624,6 +6818,104 @@ void App::on_scene_loaded() {
     preview_widget_->add_scene_object(scene, object_id);
     preview_widget_->set_selected_object(object_id);
     statusBar()->showMessage("Loaded: " + name);
+}
+
+App::SplatAsset App::default_splat_asset(const QString& path) {
+    SplatAsset a;
+    a.path            = path;
+    a.transform.pitch = 180.f;
+    return a;
+}
+
+void App::load_splat_asset(const SplatAsset& asset) {
+    splat_queue_.push_back(asset);
+    if (!splat_watcher_->isRunning()) start_next_splat_load();
+}
+
+void App::start_next_splat_load() {
+    if (splat_queue_.empty()) return;
+    const QString path = splat_queue_.front().path;
+    statusBar()->showMessage("Loading Gaussian splats: " + QFileInfo(path).fileName() + "...");
+    splat_watcher_->setFuture(QtConcurrent::run([path]() {
+        return std::make_shared<SplatCloud>(SplatLoader::load(path));
+    }));
+}
+
+void App::on_splat_loaded() {
+    std::shared_ptr<SplatCloud> cloud = splat_watcher_->result();
+    SplatAsset asset = splat_queue_.front();
+    splat_queue_.erase(splat_queue_.begin());
+    start_next_splat_load();
+
+    if (!cloud || !cloud->error.isEmpty() || cloud->empty()) {
+        const QString why = cloud ? cloud->error : QString();
+        statusBar()->showMessage("Failed to load splats: " + why);
+        QMessageBox::warning(this, "Gaussian Splats",
+                             "Could not load " + asset.path + "\n" + why);
+        return;
+    }
+    const int object_id = next_object_id_++;
+    splat_assets_[object_id] = asset;
+    preview_widget_->add_splat_object(cloud, object_id);
+    preview_widget_->set_splat_params(object_id, asset.fx);
+    preview_widget_->set_object_transform(asset.transform);   // applies to the new selection
+    preview_widget_->set_object_visible(object_id, asset.visible);
+
+    const QString name = QFileInfo(asset.path).fileName();
+    auto* item = new QListWidgetItem();
+    item->setData(Qt::UserRole,     kAssetSplat);
+    item->setData(Qt::UserRole + 1, asset.path);
+    item->setData(Qt::UserRole + 2, asset.visible);
+    item->setData(Qt::UserRole + 3, object_id);
+    auto* iw = make_asset_eye_item("⁘", "color: #fd8; font-size: 11px;", name, item,
+                                   [this, item](bool vis) {
+        const int id = item->data(Qt::UserRole + 3).toInt();
+        preview_widget_->set_object_visible(id, vis);
+        auto it = splat_assets_.find(id);
+        if (it != splat_assets_.end()) it->second.visible = vis;
+    });
+    asset_browser_->addItem(item);
+    asset_browser_->setItemWidget(item, iw);
+    item->setSizeHint(iw->sizeHint());
+    selected_object_id_ = object_id;
+    asset_browser_->setCurrentItem(item);
+    statusBar()->showMessage(QString("Loaded %1: %2 Gaussians, SH degree %3")
+                                 .arg(name).arg(cloud->count).arg(cloud->sh_degree));
+}
+
+void App::show_splat_settings(int object_id) {
+    auto it = splat_assets_.find(object_id);
+    if (it == splat_assets_.end()) return;
+    // Copy first: setting a slider pushes its value back into the asset.
+    const SplatAsset a = it->second;
+    if (sl_pos_x_) {
+        sl_pos_x_->setValue(int(std::lround(a.transform.position.x())));
+        sl_pos_y_->setValue(int(std::lround(a.transform.position.y())));
+        sl_pos_z_->setValue(int(std::lround(a.transform.position.z())));
+        sl_pitch_->setValue(int(std::lround(a.transform.pitch)));
+        sl_yaw_->setValue(int(std::lround(a.transform.yaw)));
+        sl_roll_->setValue(int(std::lround(a.transform.roll)));
+        sl_obj_scale_->setValue(int(std::lround(a.transform.scale * 100.f)));
+    }
+    const float fx[6] = {a.fx.scale_pulse, a.fx.opacity, a.fx.opacity_react,
+                         a.fx.breathing, a.fx.scatter, a.fx.color_shift};
+    for (int i = 0; i < 6; ++i)
+        if (splat_sliders_[i]) splat_sliders_[i]->setValue(int(std::lround(fx[i] * 100.f)));
+    // Sliders move in whole units; keep the stored values exact.
+    it->second = a;
+    preview_widget_->set_object_transform(a.transform);
+    preview_widget_->set_splat_params(object_id, a.fx);
+}
+
+void App::remove_all_splats() {
+    for (int i = asset_browser_->count() - 1; i >= 0; --i) {
+        auto* it = asset_browser_->item(i);
+        if (it->data(Qt::UserRole).toInt() != kAssetSplat) continue;
+        preview_widget_->remove_scene_object(it->data(Qt::UserRole + 3).toInt());
+        delete asset_browser_->takeItem(i);
+    }
+    splat_assets_.clear();
+    if (splat_detail_) splat_detail_->setVisible(false);
 }
 
 QWidget* App::make_asset_eye_item(const QString& icon_txt, const QString& icon_style,

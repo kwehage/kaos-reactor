@@ -1,4 +1,5 @@
 #include "kaos/reactor/app.h"
+#include "kaos/reactor/preview_widget.h"
 
 #include <QApplication>
 #include <QColor>
@@ -39,20 +40,34 @@ int main(int argc, char* argv[]) {
     parser.addOption({"image", "Image file to load at startup.", "path"});
     parser.addOption({"audio", "Audio file to load at startup.", "path"});
     parser.addOption({"video", "Video file to load at startup.", "path"});
+    parser.addOption({"project", "Project file to open at startup.", "path"});
+    parser.addOption({"asset", "3D asset or Gaussian splat scene (.ply, .splat) to load.", "path"});
+    parser.addOption({"export", "Export the project to this MP4 file, then quit.", "path"});
+    parser.addOption({"raster", "Use rasterized shading instead of ray tracing."});
+    parser.addOption({"orbit", "While exporting, turn the 3D camera about its target "
+                               "(degrees per second).", "degrees"});
+    parser.addOption({"profile", "Print GPU timings of the 3D frame every 120 frames."});
     parser.process(app);
 
     kaos::reactor::App window;
     window.show();
 
-    if (parser.isSet("image") || parser.isSet("audio") || parser.isSet("video")) {
-        QTimer::singleShot(200, &window, [&window, &parser]() {
-            if (parser.isSet("image"))
-                window.load_image(parser.value("image"));
-            if (parser.isSet("video"))
-                window.load_video(parser.value("video"));
-            if (parser.isSet("audio"))
-                window.load_audio(parser.value("audio"));
-        });
-    }
+    if (parser.isSet("raster")) window.set_raster_shading();
+    if (parser.isSet("profile")) window.preview()->set_profiling(true);
+    if (parser.isSet("orbit")) window.set_export_orbit(parser.value("orbit").toFloat());
+    QTimer::singleShot(200, &window, [&window, &parser]() {
+        if (parser.isSet("project"))
+            window.load_project(parser.value("project"));
+        if (parser.isSet("image"))
+            window.load_image(parser.value("image"));
+        if (parser.isSet("video"))
+            window.load_video(parser.value("video"));
+        if (parser.isSet("audio"))
+            window.load_audio(parser.value("audio"));
+        if (parser.isSet("asset"))
+            window.load_3d_asset(parser.value("asset"));
+        if (parser.isSet("export"))
+            window.export_when_ready(parser.value("export"), true);
+    });
     return app.exec();
 }
