@@ -4,7 +4,7 @@ namespace kaos::reactor {
 
 struct ParticleParams {
     bool  enabled{false};
-    int   mode{0};              // 0 = dust, 1 = lorenz, 2 = plasma
+    int   mode{0};              // index into kParticleModeNames
     float spawn_rate{1000.f};   // particles / second
     float speed_min{0.3f};
     float speed_max{1.5f};
@@ -25,5 +25,30 @@ struct ParticleParams {
     float pos_x{0.f}, pos_y{0.f}, pos_z{0.f};
     float pitch{90.f}, yaw{0.f}, roll{0.f};   // degrees
 };
+
+// Grown by BranchGrower. It reuses the shared fields: speed_max = growth, speed_min =
+// branching, lifetime_max = history, spawn_rate = density, lorenz_scale = tree size,
+// field_strength / noise_freq = how far and how finely points are displaced.
+inline constexpr int kParticleModeBranches = 28;
+
+inline ParticleParams default_particle_params(int mode) {
+    ParticleParams p;
+    p.enabled = true;
+    p.mode    = mode;
+    if (mode == kParticleModeBranches) {
+        p.spawn_rate   = 2500.f;
+        p.speed_min    = 1.f;
+        p.speed_max    = 1.f;
+        p.lifetime_max = 12.f;
+        p.size_min     = 0.002f;
+        p.size_max     = 0.007f;
+        p.spread       = 3.14f;
+        p.lorenz_scale = 0.05f;
+        p.audio_react  = 0.8f;
+        const float a[4]{1.f, 1.f, 1.f, 0.45f}, b[4]{0.7f, 0.82f, 1.f, 0.45f};
+        for (int i = 0; i < 4; ++i) { p.color_a[i] = a[i]; p.color_b[i] = b[i]; }
+    }
+    return p;
+}
 
 } // namespace kaos::reactor

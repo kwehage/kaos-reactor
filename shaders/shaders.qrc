@@ -27,6 +27,9 @@
         <file>frustum_image.frag.qsb</file>
         <file>raytrace.comp.qsb</file>
         <file>rt_blit.frag.qsb</file>
+        <file>voronoi_clear.comp.qsb</file>
+        <file>voronoi_seed.comp.qsb</file>
+        <file>voronoi_jfa.comp.qsb</file>
         <file>smoke_curl.comp.qsb</file>
         <file>smoke_force.comp.qsb</file>
         <file>smoke_divergence.comp.qsb</file>
@@ -39,8 +42,12 @@
         <file>glass_transmit.frag.qsb</file>
         <file>glass_rays.frag.qsb</file>
         <file>glass_composite.frag.qsb</file>
+        <file>camera_shake.frag.qsb</file>
         <file>watercolor_seed.frag.qsb</file>
         <file>watercolor_flow.frag.qsb</file>
         <file>watercolor_paper.frag.qsb</file>
+        <file>branches.comp.qsb</file>
+        <file>branches.vert.qsb</file>
+        <file>branches.frag.qsb</file>
     </qresource>
 </RCC>

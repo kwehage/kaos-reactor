@@ -33,7 +33,18 @@ layout(std140, binding = 1) uniform RtUBO {
     vec4  light2_col;
     vec4  ambient;      // rgb + w=intensity
     ivec4 ctrl;         // x=max_bounces, y=tri_count, z=frame_index
-    vec4  sky_col;
+    vec4  sky_col;      // fallback flat sky (used when env disabled)
+    // ── Environment (active when env_flags.x > 0) ─────────────────────────
+    ivec4 env_flags;    // x=env_enabled, y=floor_enabled, z=cloud_enabled
+    vec4  sun_dir;      // xyz=normalized sun direction (world), w=sun_intensity
+    vec4  sky_params;   // x=turbidity[1-10], y=ground_albedo, z=exposure, w=cos(sun_disk_angle)
+    vec4  sky_zenith;   // rgb=zenith color tint
+    vec4  sky_horizon;  // rgb=horizon color tint
+    vec4  cloud_params; // x=coverage, y=density, z=absorption, w=anisotropy_g
+    vec4  cloud_alt;    // x=base_y, y=top_y, z=noise_scale, w=time_offset
+    vec4  cloud_wind;   // x=wind_x drift, y=wind_y drift
+    vec4  floor_params; // x=y_pos, y=tile_scale, z=roughness, w=metallic
+    vec4  floor_albedo; // rgb=albedo color
 } ubo;
 
 layout(std430, binding = 2) readonly buffer TriangleBuf {
@@ -250,10 +261,230 @@ bool scene_occluded(vec3 ro, vec3 rd, int skip) {
     return false;
 }
 
+// ── Environment — Sky ─────────────────────────────────────────────────────────
+
+// Analytic atmospheric sky: Rayleigh gradient + Mie sun halo + sun disc.
+// sky_params: x=turbidity[1-10], y=ground_albedo, z=exposure, w=cos(sun_disk_angle)
+vec3 eval_sky(vec3 dir) {
+    float turbidity = ubo.sky_params.x;
+    float exposure  = ubo.sky_params.z;
+
+    float altitude = clamp(dir.y, 0.0, 1.0);
+    float hz_blend = pow(1.0 - altitude, 4.0 + turbidity * 0.4);
+
+    vec3 zenith  = ubo.sky_zenith.rgb;
+    vec3 horizon = ubo.sky_horizon.rgb;
+    vec3 base    = mix(zenith, horizon, hz_blend);
+
+    // Mie forward-scatter halo around sun (width grows with turbidity).
+    float sun_dot = dot(dir, ubo.sun_dir.xyz);
+    float mie     = pow(max(sun_dot, 0.0), max(1.0, 200.0 / turbidity));
+    vec3  halo    = vec3(1.0, 0.85, 0.65) * mie * turbidity * 0.15;
+
+    // Sun disc.
+    float disc = sun_dot >= ubo.sky_params.w ? ubo.sun_dir.w : 0.0;
+    vec3  sun  = vec3(1.0, 0.97, 0.85) * disc;
+
+    return (base + halo + sun) * exposure;
+}
+
+// ── Environment — Clouds ──────────────────────────────────────────────────────
+
+// Hash-based 3D value noise — no texture dependency.
+float hash3f(vec3 p) {
+    p  = fract(p * 0.3183099 + vec3(0.71, 0.113, 0.419));
+    p += dot(p, p.yxz + 19.19);
+    return fract((p.x + p.y) * p.z);
+}
+
+float smooth_noise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(mix(hash3f(i),               hash3f(i + vec3(1,0,0)), f.x),
+            mix(hash3f(i + vec3(0,1,0)), hash3f(i + vec3(1,1,0)), f.x), f.y),
+        mix(mix(hash3f(i + vec3(0,0,1)), hash3f(i + vec3(1,0,1)), f.x),
+            mix(hash3f(i + vec3(0,1,1)), hash3f(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+
+// 5-octave FBM — gives rich cumulus-like structure.
+float fbm3(vec3 p) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 5; i++) {
+        v += a * smooth_noise3(p);
+        p  = p * 2.0 + vec3(5.2, 1.3, 7.8);
+        a *= 0.5;
+    }
+    return v;
+}
+
+float cloud_density(vec3 world_p) {
+    float base_y = ubo.cloud_alt.x;
+    float top_y  = ubo.cloud_alt.y;
+
+    // Altitude gradient: smooth rise from base, rounded falloff toward top.
+    // This forces puff shapes instead of flat horizontal slabs.
+    float alt = (world_p.y - base_y) / max(top_y - base_y, 1.0);
+    if (alt < 0.0 || alt > 1.0) return 0.0;
+    float alt_grad = smoothstep(0.0, 0.07, alt) * smoothstep(1.0, 0.60, alt);
+
+    // cloud_wind.xy carries the pre-accumulated noise-space offset from C++.
+    vec3 q  = world_p * ubo.cloud_alt.z;
+    q.x    += ubo.cloud_wind.x;
+    q.z    += ubo.cloud_wind.y;
+
+    // Domain warp: distort the lookup point to break horizontal layering.
+    float warp = smooth_noise3(q * 2.7 + vec3(3.7, 1.1, 5.3)) * 2.0 - 1.0;
+    vec3  qw   = q + vec3(warp * 0.9, warp * 0.35, warp * 0.7);
+
+    float n        = fbm3(qw);
+    float coverage = ubo.cloud_params.x;
+    n = max(0.0, n - (1.0 - coverage));
+    return n * ubo.cloud_params.y * alt_grad;
+}
+
+float hg_phase(float cos_theta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * PI * pow(1.0 + g2 - 2.0 * g * cos_theta, 1.5));
+}
+
+// Cheap transmittance estimate from world point P toward dir through cloud slab.
+// Used to cast cloud shadows onto geometry and the floor.
+float cloud_transmittance(vec3 P, vec3 dir) {
+    if (ubo.env_flags.z == 0) return 1.0;
+    if (abs(dir.y) < 0.001) return 1.0;
+
+    float base_y = ubo.cloud_alt.x;
+    float top_y  = ubo.cloud_alt.y;
+    float t0     = (base_y - P.y) / dir.y;
+    float t1     = (top_y  - P.y) / dir.y;
+    if (t0 > t1) { float tmp = t0; t0 = t1; t1 = tmp; }
+    if (t1 <= 0.0) return 1.0;
+    t0 = max(t0, 0.0);
+
+    const int N = 8;
+    float step_sz = (t1 - t0) / float(N);
+    float tau = 0.0;
+    for (int i = 0; i < N; i++) {
+        vec3 sp = P + dir * (t0 + (float(i) + 0.5) * step_sz);
+        tau += cloud_density(sp) * ubo.cloud_params.z * step_sz;
+    }
+    return exp(-tau);
+}
+
+// Volume march through the cloud slab. Returns (rgb scattered light, transmittance).
+// Crepuscular rays emerge from the per-step shadow cone toward the sun.
+vec4 march_clouds(vec3 ro, vec3 rd) {
+    if (ubo.env_flags.z == 0) return vec4(0.0, 0.0, 0.0, 1.0);
+
+    float base_y = ubo.cloud_alt.x;
+    float top_y  = ubo.cloud_alt.y;
+
+    if (abs(rd.y) < 0.001) return vec4(0.0, 0.0, 0.0, 1.0);
+    float t0 = (base_y - ro.y) / rd.y;
+    float t1 = (top_y  - ro.y) / rd.y;
+    if (t0 > t1) { float tmp = t0; t0 = t1; t1 = tmp; }
+    if (t1 <= 0.0) return vec4(0.0, 0.0, 0.0, 1.0);
+    t0 = max(t0, 0.0);
+
+    const int STEPS = 48;
+    float step_size = (t1 - t0) / float(STEPS);
+    // Jitter the first sample to break discrete-layer banding artifacts.
+    float jitter    = rand1() * step_size;
+
+    vec3  sun_L   = ubo.sun_dir.xyz;
+    float cos_t   = dot(rd, sun_L);
+    float g       = ubo.cloud_params.w;
+    // Dual-lobe HG: strong forward peak + soft backward scatter.
+    float phase   = 0.7 * hg_phase(cos_t, g) + 0.3 * hg_phase(cos_t, -0.3);
+    vec3  sun_col = vec3(ubo.cloud_wind.z, ubo.cloud_wind.w, ubo.cloud_alt.w) * ubo.sun_dir.w;
+    vec3  sky_amb = eval_sky(vec3(0.0, 1.0, 0.0)) * 0.35;
+
+    float transmittance = 1.0;
+    vec3  scattered     = vec3(0.0);
+
+    for (int i = 0; i < STEPS; i++) {
+        float t = t0 + jitter + float(i) * step_size;
+        if (t > t1) break;
+        vec3  P = ro + rd * t;
+        float d = cloud_density(P);
+        if (d < 0.001) continue;
+
+        float sigma_t = d * ubo.cloud_params.z;
+        float sigma_s = sigma_t * 0.9;
+
+        // 8-step shadow cone toward sun — longer reach and more samples
+        // produce sharper crepuscular ray contrast.
+        float shadow      = 1.0;
+        float shadow_step = step_size * 3.0;
+        for (int si = 0; si < 8; si++) {
+            vec3 sp = P + sun_L * float(si + 1) * shadow_step;
+            shadow *= exp(-cloud_density(sp) * ubo.cloud_params.z * shadow_step);
+        }
+
+        vec3 in_scatter = sigma_s * (sun_col * shadow * phase + sky_amb) * transmittance;
+        scattered       += in_scatter * step_size;
+        transmittance   *= exp(-sigma_t * step_size);
+        if (transmittance < 0.01) break;
+    }
+
+    return vec4(scattered, transmittance);
+}
+
+// ── Environment — Floor ───────────────────────────────────────────────────────
+
+// Analytic ray–plane intersection. Only accepts downward hits from above the floor.
+bool floor_intersect(vec3 ro, vec3 rd, out float t) {
+    if (ubo.env_flags.y == 0) return false;
+    if (abs(rd.y) < 1e-6) return false;
+    float floor_y = ubo.floor_params.x;
+    t = (floor_y - ro.y) / rd.y;
+    return t > 1e-4 && ro.y > floor_y;
+}
+
+vec3 shade_floor(vec3 P, vec3 V) {
+    vec3  albedo    = ubo.floor_albedo.rgb;
+    float roughness = ubo.floor_params.z;
+    float metallic  = ubo.floor_params.w;
+    vec3  N         = vec3(0.0, 1.0, 0.0);
+    vec3  F0        = mix(vec3(0.04), albedo, metallic);
+
+    // Procedural 1 m grid via fract — fades with distance.
+    float tile = ubo.floor_params.y;
+    vec2  gd   = abs(fract(P.xz * tile) - 0.5);
+    float lw   = 0.04;
+    float line = 1.0 - smoothstep(0.5 - lw, 0.5, max(gd.x, gd.y));
+    float dist = length(P - ubo.cam_pos.xyz);
+    float fade = 1.0 - smoothstep(40.0, 120.0, dist);
+    albedo = mix(albedo, albedo * 0.35, line * fade);
+
+    // Ambient.
+    vec3 radiance = ubo.ambient.rgb * ubo.ambient.w * albedo * (1.0 - metallic);
+
+    // Direct lights — BVH shadow + volumetric cloud shadow.
+    vec3 L1 = ubo.light1_dir.xyz;
+    if (dot(N, L1) > 0.0 && !scene_occluded(P + N * 0.002, L1, -1)) {
+        float cs1 = cloud_transmittance(P + N * 0.002, L1);
+        radiance += brdf_direct(N, V, L1, albedo, metallic, roughness, F0,
+                                ubo.light1_col.rgb * ubo.light1_col.w * cs1);
+    }
+
+    vec3 L2 = ubo.light2_dir.xyz;
+    if (dot(N, L2) > 0.0 && !scene_occluded(P + N * 0.002, L2, -1)) {
+        float cs2 = cloud_transmittance(P + N * 0.002, L2);
+        radiance += brdf_direct(N, V, L2, albedo, metallic, roughness, F0,
+                                ubo.light2_col.rgb * ubo.light2_col.w * cs2);
+    }
+
+    return radiance;
+}
+
 // ── Path tracing ──────────────────────────────────────────────────────────────
 
 // Returns accumulated radiance. primary_hit is true iff the primary ray hit
-// geometry; false means the background (composite will use bg_texture_ instead).
+// geometry or environment; false means the background (composite will use
+// bg_texture_ instead).
 vec3 path_trace(vec3 ro, vec3 rd, out bool primary_hit) {
     vec3 throughput = vec3(1.0);
     vec3 radiance   = vec3(0.0);
@@ -262,12 +493,41 @@ vec3 path_trace(vec3 ro, vec3 rd, out bool primary_hit) {
     int max_b = max(ubo.ctrl.x, 1);
 
     for (int bounce = 0; bounce < max_b; ++bounce) {
+        // Analytic floor is checked alongside BVH traversal.
+        float floor_t;
+        bool  hit_floor = floor_intersect(ro, rd, floor_t);
+
         HitInfo hit;
-        if (!scene_intersect(ro, rd, -1, hit)) {
-            // Sky / miss — only add sky contribution on secondary bounces.
-            if (bounce > 0) radiance += throughput * ubo.sky_col.rgb;
+        bool    hit_geo = scene_intersect(ro, rd, -1, hit);
+
+        // Floor wins if it is the closest intersection.
+        if (hit_floor && (!hit_geo || floor_t < hit.t)) {
+            if (bounce == 0) primary_hit = true;
+            vec3 P = ro + rd * floor_t;
+            radiance += throughput * shade_floor(P, -rd);
             break;
         }
+
+        if (!hit_geo) {
+            // Miss — sky / environment.
+            if (ubo.env_flags.x > 0) {
+                // Environment: sky rays count as "hits" so alpha=1 replaces bg_texture_.
+                if (bounce == 0) primary_hit = true;
+                if (bounce == 0) {
+                    // Cloud volume march only on primary ray for performance.
+                    vec4 clouds = march_clouds(ro, rd);
+                    vec3 sky    = eval_sky(rd);
+                    radiance += throughput * (clouds.rgb + sky * clouds.a);
+                } else {
+                    radiance += throughput * eval_sky(rd);
+                }
+            } else {
+                // No environment: secondary bounces sample the flat sky colour.
+                if (bounce > 0) radiance += throughput * ubo.sky_col.rgb;
+            }
+            break;
+        }
+
         if (bounce == 0) primary_hit = true;
 
         RtTri tri = tris[hit.tri_id];
@@ -291,23 +551,27 @@ vec3 path_trace(vec3 ro, vec3 rd, out bool primary_hit) {
         // Ambient (diffuse only)
         radiance += throughput * ubo.ambient.rgb * ubo.ambient.w * albedo * (1.0 - metallic);
 
-        // Direct light 1 (hard shadow)
+        // Direct light 1 (hard shadow + cloud shadow)
         {
-            vec3 L = ubo.light1_dir.xyz;
-            if (!scene_occluded(P + N * 1e-3, L, hit.tri_id)) {
+            vec3 L    = ubo.light1_dir.xyz;
+            vec3 bias = P + N * 1e-3;
+            if (!scene_occluded(bias, L, hit.tri_id)) {
+                float cs = cloud_transmittance(bias, L);
                 radiance += throughput * brdf_direct(
                     N, V, L, albedo, metallic, roughness, F0,
-                    ubo.light1_col.rgb * ubo.light1_col.w);
+                    ubo.light1_col.rgb * ubo.light1_col.w * cs);
             }
         }
 
-        // Direct light 2 (hard shadow)
+        // Direct light 2 (hard shadow + cloud shadow)
         {
-            vec3 L = ubo.light2_dir.xyz;
-            if (!scene_occluded(P + N * 1e-3, L, hit.tri_id)) {
+            vec3 L    = ubo.light2_dir.xyz;
+            vec3 bias = P + N * 1e-3;
+            if (!scene_occluded(bias, L, hit.tri_id)) {
+                float cs = cloud_transmittance(bias, L);
                 radiance += throughput * brdf_direct(
                     N, V, L, albedo, metallic, roughness, F0,
-                    ubo.light2_col.rgb * ubo.light2_col.w);
+                    ubo.light2_col.rgb * ubo.light2_col.w * cs);
             }
         }
 
@@ -333,14 +597,11 @@ vec3 path_trace(vec3 ro, vec3 rd, out bool primary_hit) {
             float VdH = max(dot(V, H),      0.0);
             float G   = geometry_smith(NdV, NdL, roughness);
             vec3  F   = fresnel_schlick(VdH, F0);
-            // PDF of GGX sample: D(H)*NdH / (4*VdH)
-            // BRDF*cos / PDF = G*F*VdH / (NdH*NdV)  (simplified)
             throughput *= G * F * VdH / max(NdH * NdV * p_spec, 1e-4);
             ro = P + N * 1e-3;
             rd = next_d;
         } else {
             // Diffuse: cosine-weighted hemisphere
-            // BRDF = albedo*(1-m)/PI, PDF = cos/PI, weight = albedo*(1-m)
             throughput *= albedo * (1.0 - metallic) / max(1.0 - p_spec, 1e-4);
             ro = P + N * 1e-3;
             rd = cosine_hemisphere(N);
@@ -375,11 +636,9 @@ void main() {
     vec3 color = path_trace(ray_orig, ray_dir, primary_hit);
 
     // Progressive accumulation — blend this sample into the running mean.
-    // Accumulate raw linear radiance so tonemapping is applied to the average.
-    // ctrl.z is reset to 0 whenever the camera or scene changes, which causes
-    // the accumulation to restart (no imageLoad on frame 0 avoids reading
-    // uninitialised texels).
-    float n = float(ubo.ctrl.z);
+    // Cap at 16 frames so animated content (wind, audio-driven clouds) stays
+    // responsive without being washed out by an unbounded running average.
+    float n = min(float(ubo.ctrl.z), 16.0);
     vec4  new_val = vec4(color, primary_hit ? 1.0 : 0.0);
     vec4  blended;
     if (n > 0.0) {
@@ -394,7 +653,6 @@ void main() {
     vec3 display = blended.rgb / (blended.rgb + vec3(1.0));
     display = pow(display, vec3(1.0 / 2.2));
 
-    // alpha carries coverage: 1 = geometry hit, 0 = background.
-    // Accumulated alpha gives smooth, anti-aliased edges over time.
+    // alpha=1 means "geometry or environment hit"; alpha=0 means "use bg_texture_".
     imageStore(out_image, px, vec4(display, blended.a));
 }

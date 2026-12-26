@@ -2,8 +2,11 @@
 
 #include "kaos/reactor/audio_frame_data.h"
 #include "kaos/reactor/camera_controller.h"
+#include "kaos/reactor/branch_grower.h"
+#include "kaos/reactor/camera_shake.h"
 #include "kaos/reactor/effect_3d_params.h"
 #include "kaos/reactor/effect_params.h"
+#include "kaos/reactor/environment_params.h"
 #include "kaos/reactor/particle_params.h"
 #include "kaos/reactor/scene_3d.h"
 #include "kaos/reactor/stained_glass.h"
@@ -13,7 +16,11 @@
 #include <QImage>
 #include <QPoint>
 #include <QRhiWidget>
+#include <QTimer>
+#include <qopengl.h>
+#include <deque>
 #include <iterator>
+#include <memory>
 #include <vector>
 
 class QRhiBuffer;
@@ -47,10 +54,19 @@ public:
     explicit PreviewWidget(QWidget* parent = nullptr);
 
     void set_image(const QImage& image);
+    void set_image_b(const QImage& image);   // second crossfade source
+    void set_crossfade(float alpha);         // 0 = image A only, 1 = image B only
+    void set_source_dim(float dim);          // fade to black: 0 = none, 1 = black
+    void set_image_b_position(float pan_x, float pan_y, float zoom);  // source B framing
     void set_frame_data(const FrameData& frame, const EffectParams& params);
     void set_exporting(bool exporting, float fps = 60.f);
     void set_stained_glass(const StainedGlassSetup& setup);
+    void set_amp_shake(bool enabled);
     void set_watercolor(bool enabled);
+    void set_shake_track(std::shared_ptr<const ShakeTrack> track);
+    // Song time of the current frame. While `running`, frames drawn before the next
+    // call advance with the wall clock: the player reports its position too rarely.
+    void set_song_time(double seconds, bool running);
     void set_export_resolution(QSize res);
     void set_cinematic(float zoom, float pan_x, float pan_y);
     void set_image_position(float pan_x, float pan_y, float zoom);
@@ -81,6 +97,8 @@ public:
     void set_fill_light(const Light3D& light);
     void set_ambient_light(QVector3D color, float intensity);
     void update_2d_params(const EffectParams& params);
+    void set_environment(const EnvironmentParams& env);
+    void clear_environment();
 
     void begin_grab();
     void end_grab();
@@ -106,7 +124,18 @@ protected:
 
 private:
     void cleanup();
+
+    // Use instead of update(): holds the next frame back while the GPU is behind.
+    void request_frame();
+    void pump_frame();
+    bool gpu_is_behind();
+    void release_fences();
+    static constexpr size_t kMaxFramesInFlight = 3;
+    QTimer             frame_timer_;
+    QElapsedTimer      last_frame_;
+    std::deque<GLsync> gpu_fences_;
     void prepare_upload();
+    void upload_image_b_if_dirty(QRhiResourceUpdateBatch* batch);
     void rebuild_bindings();
     void rebuild_pipeline();
     void rebuild_composite_bindings();
@@ -140,6 +169,7 @@ private:
     // Image + effect resources
     QRhi*                       rhi_{nullptr};
     QRhiTexture*                texture_{nullptr};
+    QRhiTexture*                texture_b_{nullptr};  // second crossfade source
     QRhiSampler*                sampler_{nullptr};
     QRhiBuffer*                 uniform_buffer_{nullptr};
     QRhiBuffer*                 uniform_buffer_3d_fx_{nullptr}; // pan/zoom-free UBO for 3D FX pass
@@ -157,6 +187,9 @@ private:
 
     QImage    source_image_{};
     QImage    pending_image_{};  // possibly Y-flipped for current backend
+    QImage    source_image_b_{};
+    QImage    pending_image_b_{}; // second crossfade source, Y-flipped as needed
+    bool      image_b_dirty_{false};
     QSize     export_resolution_{};
     float     image_ar_{1.f};
     float     viewport_ar_{1.f};
@@ -178,6 +211,13 @@ private:
     Watercolor    watercolor_;
     bool          watercolor_enabled_{false};
     QElapsedTimer watercolor_clock_;
+
+    CameraShake                       camera_shake_;
+    bool                              shake_enabled_{false};
+    std::shared_ptr<const ShakeTrack> shake_track_;
+    double                            song_time_{0.0};
+    bool                              song_running_{false};
+    QElapsedTimer                     song_clock_;
 
     // The effect order cut at each active stage: `stage` runs on the picture so far
     // (0 for the main pass, which renders it), then `effects` in one image.frag pass.
@@ -203,6 +243,8 @@ private:
 
     // ubo_data_ restricted to the effects that run before the first active stage.
     EffectUBO main_pass_ubo() const;
+    // Source framing and crossfade only, no effects.
+    EffectUBO background_ubo() const;
 
     // Runs the active stages and the effects ordered after them on scene_texture_, and
     // returns the bindings the final blit should sample.
@@ -340,6 +382,24 @@ private:
     int                         last_particle_modes_[kMaxParticleEffects]{};
     ParticleComputeUBO          particle_cubos_[kMaxParticleEffects]{};
 
+    // Mode 28: the CPU grows the tree and hands each frame's new growth to the GPU,
+    // which scatters points along it. They live in the slot's ordinary particle buffer.
+    struct Branches {
+        BranchGrower                grower;
+        QElapsedTimer               clock;
+        QRhiBuffer*                 segments{nullptr};
+        QRhiShaderResourceBindings* bindings{nullptr};
+    };
+    Branches              branches_[kMaxParticleEffects];
+    QRhiComputePipeline*  branches_compute_{nullptr};
+    QRhiGraphicsPipeline* branches_pipeline_{nullptr};
+    void rebuild_branch_bindings(int slot);
+    // Fills in the growth part of `c`; `restart` starts from a bare root.
+    void grow_branches(int slot, ParticleComputeUBO& c, bool restart, QRhiResourceUpdateBatch* batch);
+    bool is_branches(int slot) const {
+        return particle_effects_[slot].mode == kParticleModeBranches && branches_compute_;
+    }
+
     // Time covered by this frame for a simulation stepped once per frame.
     float step_seconds(QElapsedTimer& clock) const;
     bool  music_is_live() const;
@@ -458,9 +518,20 @@ private:
         float    light2_col[4];
         float    ambient[4];      // w=intensity
         int32_t  ctrl[4];         // x=max_bounces, y=tri_count, z=frame_index
-        float    sky_col[4];
+        float    sky_col[4];      // fallback flat sky
+        // Environment (active when env_flags[0] > 0)
+        int32_t  env_flags[4];    // x=env_enabled, y=floor_enabled, z=cloud_enabled
+        float    sun_dir[4];      // xyz=sun direction (world), w=sun_intensity
+        float    sky_params[4];   // x=turbidity, y=ground_albedo, z=exposure, w=cos(disk_angle)
+        float    sky_zenith[4];   // rgb=zenith tint
+        float    sky_horizon[4];  // rgb=horizon tint
+        float    cloud_params[4]; // x=coverage, y=density, z=absorption, w=anisotropy_g
+        float    cloud_alt[4];    // x=base_y, y=top_y, z=noise_scale, w=cloud_color.b
+        float    cloud_wind[4];   // x=accum_offset_x, y=accum_offset_y, z=cloud_color.r, w=cloud_color.g
+        float    floor_params[4]; // x=y_pos, y=tile_scale, z=roughness, w=metallic
+        float    floor_albedo[4]; // rgb=albedo color
     };
-    static_assert(sizeof(RtUBO) == 256);
+    static_assert(sizeof(RtUBO) == 416);
 
     QRhiBuffer*                 rt_ubo_{nullptr};
     QRhiBuffer*                 rt_tri_ssbo_{nullptr};
@@ -488,10 +559,59 @@ private:
     static constexpr int kRtMaxBounces = 1;
     static constexpr int kRtStride     = 1;
 
+    // ── Environment ───────────────────────────────────────────────────────────
+    EnvironmentParams env_params_{};
+    bool              env_dirty_{false};
+    float             cloud_time_{0.f};   // elapsed seconds (kept for legacy)
+    float             cloud_off_x_{0.f}; // accumulated noise-space wind offset X
+    float             cloud_off_y_{0.f}; // accumulated noise-space wind offset Y
+
+    // Dedicated floor depth mesh — renders the floor into the raster depth
+    // buffer so particles are correctly occluded by the floor plane.
+    QRhiBuffer*                 floor_vbuf_{nullptr};
+    QRhiBuffer*                 floor_ibuf_{nullptr};
+    QRhiBuffer*                 floor_mesh_ubo_{nullptr};
+    QRhiShaderResourceBindings* floor_bindings_3d_{nullptr};
+    bool                        floor_mesh_valid_{false};
+    float                       floor_mesh_y_{0.f};  // Y position when last built
+
+    void init_floor_mesh(QRhiCommandBuffer* cb);
+    void rebuild_floor_mesh(float y_pos);
+    void cleanup_floor_mesh();
+
     void init_raytrace_resources(QRhiCommandBuffer* cb);
     void cleanup_raytrace_resources();
     void rebuild_raytrace_bindings();
     void rebuild_rt_post_bindings();
+
+    // ── Voronoi Jump-Flood (density-independent nearest-seed field) ────────────
+    // Seeds persist in vor_seed_ssbo_; voronoi_seed.comp integrates them (random
+    // walk or image-feature tracking) and splats them into vor_map_a_. Then
+    // kVorJfaPasses of voronoi_jfa.comp ping-pong A↔B, leaving the nearest-seed
+    // field in vor_map_a_, which image.frag samples at binding 4.
+    static constexpr int   kVorMapDim    = 1024;   // must be a power of two
+    static constexpr int   kVorJfaPasses = 10;     // log2(kVorMapDim)
+    static constexpr int   kVorMaxSeeds  = 8192;   // matches SEED_TOTAL in shader
+    struct alignas(16) VorSeedUBO { float p0[4]; float p1[4]; float p2[4]; };
+    struct alignas(16) VorJfaUBO  { float p[4]; };
+    QRhiTexture*                vor_map_a_{nullptr};
+    QRhiTexture*                vor_map_b_{nullptr};
+    QRhiSampler*                vor_map_sampler_{nullptr};  // nearest, clamp
+    QRhiBuffer*                 vor_seed_ssbo_{nullptr};
+    QRhiBuffer*                 vor_seed_ubo_{nullptr};
+    QRhiBuffer*                 vor_jfa_ubo_[kVorJfaPasses]{};
+    QRhiShaderResourceBindings* vor_clear_bindings_{nullptr};
+    QRhiShaderResourceBindings* vor_seed_bindings_{nullptr};
+    QRhiShaderResourceBindings* vor_jfa_bindings_[kVorJfaPasses]{};
+    QRhiComputePipeline*        vor_clear_pipeline_{nullptr};
+    QRhiComputePipeline*        vor_seed_pipeline_{nullptr};
+    QRhiComputePipeline*        vor_jfa_pipeline_{nullptr};
+    bool                        vor_reseed_{true};
+    float                       vor_time_{0.f};   // own clock so drift advances in every render mode
+    void init_voronoi_resources();
+    void cleanup_voronoi_resources();
+    void rebuild_voronoi_seed_bindings();
+    void run_voronoi_compute(QRhiCommandBuffer* cb);
     void build_rt_triangles();
     void build_bvh();
     void process_pending_scene(QRhiResourceUpdateBatch* batch);

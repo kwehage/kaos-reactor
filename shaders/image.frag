@@ -5,6 +5,8 @@ layout(location = 0) out vec4 out_color;
 
 layout(binding = 0) uniform sampler2D u_image;
 layout(binding = 2) uniform sampler2D u_feedback;
+layout(binding = 3) uniform sampler2D u_image_b;
+layout(binding = 4) uniform sampler2D u_voronoi_map;
 
 layout(std140, binding = 1) uniform UBO {
     float rms;
@@ -99,7 +101,75 @@ layout(std140, binding = 1) uniform UBO {
     float julia_scale;
     float burning_ship_scale;
     float newton_scale;
-    vec4 effect_order[9];
+    float crossfade;
+    float image_ar_b;
+    float pan_x_b;
+    float pan_y_b;
+    float zoom_scale_b;
+    float hypno_intensity;
+    float hypno_feedback;
+    float hypno_overlay;
+    float voronoi_intensity;
+    float voronoi_feedback;
+    float voronoi_density;
+    float voronoi_mode;
+    float voronoi_edge;
+    float voronoi_motion;
+    float tv_beat;
+    float beat_env;
+    float invert_intensity;
+    float invert_feedback;
+    float greyscale_intensity;
+    float greyscale_feedback;
+    float greyscale_contrast;
+    float tv_intensity;
+    float tv_feedback;
+    float tv_reactivity;
+    float hypno_arms;
+    float hypno_twist;
+    float hypno_phase;
+    float hypno_pulse;
+    float hypno_beat_env;
+    float tv_beat_env;
+    float rings_intensity;
+    float rings_feedback;
+    float rings_overlay;
+    float rings_count;
+    float rings_offset;
+    float rings_drift;
+    float rings_phase;
+    float rings_pulse;
+    float rings_beat_env;
+    float rings_seed;
+    float checker_intensity;
+    float checker_feedback;
+    float checker_overlay;
+    float checker_segments;
+    float checker_depth;
+    float checker_twist;
+    float checker_curve;
+    float checker_fog;
+    float checker_phase;
+    float checker_pulse;
+    float checker_beat_env;
+    float source_dim;
+    float melt_intensity;
+    float melt_feedback;
+    float melt_size;
+    float melt_smear;
+    float melt_density;
+    float melt_phase;
+    float y_up;
+    float _melt_pad;
+    float bleed_intensity;
+    float bleed_feedback;
+    float bleed_sens;
+    float bleed_length;
+    float bleed_width;
+    float bleed_ink;
+    float bleed_phase;
+    float _bleed_pad;
+    vec4 effect_order[11];
 } u;
 
 const int FX_WAVE         = 0;
@@ -135,11 +205,58 @@ const int FX_TUNNEL       = 29;
 const int FX_JULIA        = 30;
 const int FX_BURNING_SHIP = 31;
 const int FX_NEWTON       = 32;
-const int FX_COUNT        = 33;
+const int FX_VORONOI      = 33;
+const int FX_INVERT       = 34;
+const int FX_GREYSCALE    = 35;
+const int FX_TV           = 36;
+const int FX_HYPNO        = 37;
+const int FX_RINGS        = 38;
+const int FX_CHECKER      = 39;
+const int FX_MELT         = 40;
+const int FX_BLEED        = 41;
+const int FX_COUNT        = 42;
 
 int fx_at(int i) {
     int slot = i + 1;
     return int(u.effect_order[slot / 4][slot % 4]);
+}
+
+// Neighbourhood effects (glow / edge glow / emboss / erode-dilate) sample the
+// image at offset UVs. In a single pass there is no intermediate texture, so
+// without help their taps would read the RAW source and discard any colour
+// effect (greyscale, invert, hue, …) applied earlier in the chain. graded_tap()
+// reconstructs a tap as those earlier pointwise colour effects would have left
+// it, so e.g. erode/dilate correctly operates on the greyscaled/inverted output.
+// `before` = the sampling effect's slot index, so only effects ordered before it
+// are applied (an effect placed AFTER the neighbourhood effect is not). Defined
+// below main's helpers; forward-declared here for the neighbourhood functions.
+vec3 graded_tap(vec2 uv, int before);
+
+// Frames a source into the viewport with its own pan/zoom + cover-fit aspect
+// ratio, then samples it. Each source is positioned independently so a crossfade
+// never changes an image's size or aspect ratio.
+vec4 sample_positioned(sampler2D tex, vec2 uv, float ar, float px, float py, float z) {
+    uv = (uv - 0.5) / z + 0.5;
+    uv -= vec2(px, py);
+    if (ar > u.viewport_ar) {
+        float frac = u.viewport_ar / ar;
+        uv.x = (1.0 - frac) * 0.5 + uv.x * frac;
+    } else {
+        float frac = ar / u.viewport_ar;
+        uv.y = (1.0 - frac) * 0.5 + uv.y * frac;
+    }
+    return texture(tex, uv);
+}
+
+// Samples the active background source: a crossfade blend of image A (u_image)
+// and image B (u_image_b), each independently framed. crossfade == 0 → A only
+// (the common case), so the second sample is skipped.
+vec4 src_sample(vec2 uv) {
+    vec4 a = sample_positioned(u_image, uv, u.image_ar, u.pan_x, u.pan_y, u.zoom_scale);
+    if (u.crossfade <= 0.0) return vec4(a.rgb * (1.0 - u.source_dim), a.a);
+    vec4 b = sample_positioned(u_image_b, uv, u.image_ar_b, u.pan_x_b, u.pan_y_b, u.zoom_scale_b);
+    vec4 ab = mix(a, b, u.crossfade);
+    return vec4(ab.rgb * (1.0 - u.source_dim), ab.a);
 }
 
 // ── Colour helpers ────────────────────────────────────────────────────────────
@@ -260,19 +377,19 @@ vec4 apply_chromatic(vec2 uv, vec2 uv_fb) {
     float fb     = u.chromatic_feedback;
     float r, g, b, a;
     if (fb > 0.0) {
-        r = mix(texture(u_image,    clamp(uv    + dir, 0.0, 1.0)).r,
+        r = mix(src_sample(    clamp(uv    + dir, 0.0, 1.0)).r,
                 texture(u_feedback, clamp(uv_fb + dir, 0.0, 1.0)).r, fb);
-        g = mix(texture(u_image,    clamp(uv,          0.0, 1.0)).g,
+        g = mix(src_sample(    clamp(uv,          0.0, 1.0)).g,
                 texture(u_feedback, clamp(uv_fb,        0.0, 1.0)).g, fb);
-        b = mix(texture(u_image,    clamp(uv    - dir, 0.0, 1.0)).b,
+        b = mix(src_sample(    clamp(uv    - dir, 0.0, 1.0)).b,
                 texture(u_feedback, clamp(uv_fb - dir, 0.0, 1.0)).b, fb);
-        a = mix(texture(u_image,    clamp(uv,          0.0, 1.0)).a,
+        a = mix(src_sample(    clamp(uv,          0.0, 1.0)).a,
                 texture(u_feedback, clamp(uv_fb,        0.0, 1.0)).a, fb);
     } else {
-        r = texture(u_image, clamp(uv + dir, 0.0, 1.0)).r;
-        g = texture(u_image, clamp(uv,       0.0, 1.0)).g;
-        b = texture(u_image, clamp(uv - dir, 0.0, 1.0)).b;
-        a = texture(u_image, clamp(uv,       0.0, 1.0)).a;
+        r = src_sample( clamp(uv + dir, 0.0, 1.0)).r;
+        g = src_sample( clamp(uv,       0.0, 1.0)).g;
+        b = src_sample( clamp(uv - dir, 0.0, 1.0)).b;
+        a = src_sample( clamp(uv,       0.0, 1.0)).a;
     }
     return vec4(r, g, b, a);
 }
@@ -317,6 +434,17 @@ vec3 apply_solarize(vec3 color) {
     return mix(color, 1.0 - color, step(thresh, luma));
 }
 
+vec3 apply_invert(vec3 color) {
+    return mix(color, 1.0 - color, u.invert_intensity);
+}
+
+vec3 apply_greyscale(vec3 color) {
+    float luma = dot(color, vec3(0.299, 0.587, 0.114));
+    // Contrast pivots around mid-grey: 0 = flat, 1 = neutral, 2 = punchy.
+    luma = clamp((luma - 0.5) * u.greyscale_contrast + 0.5, 0.0, 1.0);
+    return mix(color, vec3(luma), u.greyscale_intensity);
+}
+
 vec3 apply_duotone(vec3 color) {
     float luma  = dot(color, vec3(0.299, 0.587, 0.114));
     float hue_a = mod(u.spectral_centroid * 0.5 + u.time * 0.02 * u.duotone_intensity, 1.0);
@@ -332,20 +460,20 @@ vec3 apply_channel_swap(vec3 color) {
 }
 
 // Emboss: blends neighbor samples between u_image and u_feedback.
-vec3 apply_emboss(vec3 color, vec2 uv, vec2 uv_fb) {
+vec3 apply_emboss(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
     float strength = u.emboss_intensity * (0.4 + u.treble * 0.6);
     float angle    = u.time * 0.3;
     vec2  dir      = vec2(cos(angle), sin(angle)) * 0.003;
     float fb       = u.emboss_feedback;
     vec3  hi, lo;
     if (fb > 0.0) {
-        hi = mix(texture(u_image,    clamp(uv    + dir, 0.0, 1.0)).rgb,
+        hi = mix(graded_tap(clamp(uv    + dir, 0.0, 1.0), idx),
                  texture(u_feedback, clamp(uv_fb + dir, 0.0, 1.0)).rgb, fb);
-        lo = mix(texture(u_image,    clamp(uv    - dir, 0.0, 1.0)).rgb,
+        lo = mix(graded_tap(clamp(uv    - dir, 0.0, 1.0), idx),
                  texture(u_feedback, clamp(uv_fb - dir, 0.0, 1.0)).rgb, fb);
     } else {
-        hi = texture(u_image, clamp(uv + dir, 0.0, 1.0)).rgb;
-        lo = texture(u_image, clamp(uv - dir, 0.0, 1.0)).rgb;
+        hi = graded_tap(clamp(uv + dir, 0.0, 1.0), idx);
+        lo = graded_tap(clamp(uv - dir, 0.0, 1.0), idx);
     }
     vec3 emboss = (hi - lo) * 0.5 + 0.5;
     return mix(color, emboss, strength);
@@ -359,7 +487,7 @@ vec3 apply_scanlines(vec3 color, vec2 uv) {
 }
 
 // Morph (dilate/erode): blends neighbor samples between u_image and u_feedback.
-vec3 apply_morph(vec3 color, vec2 uv, vec2 uv_fb) {
+vec3 apply_morph(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
     // loud (high rms+bass) → dilate (max of neighbourhood, bright areas grow)
     // quiet (low rms+bass) → erode  (min of neighbourhood, bright areas shrink)
     float drive = u.rms * 0.6 + u.bass * 0.4;
@@ -369,23 +497,23 @@ vec3 apply_morph(vec3 color, vec2 uv, vec2 uv_fb) {
 
     vec3 hi = color, lo = color, s;
     if (fb > 0.0) {
-        s = mix(texture(u_image, clamp(uv + vec2( r,  0.0), 0.0, 1.0)).rgb, texture(u_feedback, clamp(uv_fb + vec2( r,  0.0), 0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
-        s = mix(texture(u_image, clamp(uv + vec2(-r,  0.0), 0.0, 1.0)).rgb, texture(u_feedback, clamp(uv_fb + vec2(-r,  0.0), 0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
-        s = mix(texture(u_image, clamp(uv + vec2( 0.0,  r), 0.0, 1.0)).rgb, texture(u_feedback, clamp(uv_fb + vec2( 0.0,  r), 0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
-        s = mix(texture(u_image, clamp(uv + vec2( 0.0, -r), 0.0, 1.0)).rgb, texture(u_feedback, clamp(uv_fb + vec2( 0.0, -r), 0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
-        s = mix(texture(u_image, clamp(uv + vec2( d,   d),  0.0, 1.0)).rgb, texture(u_feedback, clamp(uv_fb + vec2( d,   d),  0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
-        s = mix(texture(u_image, clamp(uv + vec2(-d,   d),  0.0, 1.0)).rgb, texture(u_feedback, clamp(uv_fb + vec2(-d,   d),  0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
-        s = mix(texture(u_image, clamp(uv + vec2( d,  -d),  0.0, 1.0)).rgb, texture(u_feedback, clamp(uv_fb + vec2( d,  -d),  0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
-        s = mix(texture(u_image, clamp(uv + vec2(-d,  -d),  0.0, 1.0)).rgb, texture(u_feedback, clamp(uv_fb + vec2(-d,  -d),  0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
+        s = mix(graded_tap(clamp(uv + vec2( r,  0.0), 0.0, 1.0), idx), texture(u_feedback, clamp(uv_fb + vec2( r,  0.0), 0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
+        s = mix(graded_tap(clamp(uv + vec2(-r,  0.0), 0.0, 1.0), idx), texture(u_feedback, clamp(uv_fb + vec2(-r,  0.0), 0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
+        s = mix(graded_tap(clamp(uv + vec2( 0.0,  r), 0.0, 1.0), idx), texture(u_feedback, clamp(uv_fb + vec2( 0.0,  r), 0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
+        s = mix(graded_tap(clamp(uv + vec2( 0.0, -r), 0.0, 1.0), idx), texture(u_feedback, clamp(uv_fb + vec2( 0.0, -r), 0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
+        s = mix(graded_tap(clamp(uv + vec2( d,   d),  0.0, 1.0), idx), texture(u_feedback, clamp(uv_fb + vec2( d,   d),  0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
+        s = mix(graded_tap(clamp(uv + vec2(-d,   d),  0.0, 1.0), idx), texture(u_feedback, clamp(uv_fb + vec2(-d,   d),  0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
+        s = mix(graded_tap(clamp(uv + vec2( d,  -d),  0.0, 1.0), idx), texture(u_feedback, clamp(uv_fb + vec2( d,  -d),  0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
+        s = mix(graded_tap(clamp(uv + vec2(-d,  -d),  0.0, 1.0), idx), texture(u_feedback, clamp(uv_fb + vec2(-d,  -d),  0.0, 1.0)).rgb, fb); hi = max(hi, s); lo = min(lo, s);
     } else {
-        s = texture(u_image, clamp(uv + vec2( r,  0.0), 0.0, 1.0)).rgb; hi = max(hi, s); lo = min(lo, s);
-        s = texture(u_image, clamp(uv + vec2(-r,  0.0), 0.0, 1.0)).rgb; hi = max(hi, s); lo = min(lo, s);
-        s = texture(u_image, clamp(uv + vec2( 0.0,  r), 0.0, 1.0)).rgb; hi = max(hi, s); lo = min(lo, s);
-        s = texture(u_image, clamp(uv + vec2( 0.0, -r), 0.0, 1.0)).rgb; hi = max(hi, s); lo = min(lo, s);
-        s = texture(u_image, clamp(uv + vec2( d,   d),  0.0, 1.0)).rgb; hi = max(hi, s); lo = min(lo, s);
-        s = texture(u_image, clamp(uv + vec2(-d,   d),  0.0, 1.0)).rgb; hi = max(hi, s); lo = min(lo, s);
-        s = texture(u_image, clamp(uv + vec2( d,  -d),  0.0, 1.0)).rgb; hi = max(hi, s); lo = min(lo, s);
-        s = texture(u_image, clamp(uv + vec2(-d,  -d),  0.0, 1.0)).rgb; hi = max(hi, s); lo = min(lo, s);
+        s = graded_tap(clamp(uv + vec2( r,  0.0), 0.0, 1.0), idx); hi = max(hi, s); lo = min(lo, s);
+        s = graded_tap(clamp(uv + vec2(-r,  0.0), 0.0, 1.0), idx); hi = max(hi, s); lo = min(lo, s);
+        s = graded_tap(clamp(uv + vec2( 0.0,  r), 0.0, 1.0), idx); hi = max(hi, s); lo = min(lo, s);
+        s = graded_tap(clamp(uv + vec2( 0.0, -r), 0.0, 1.0), idx); hi = max(hi, s); lo = min(lo, s);
+        s = graded_tap(clamp(uv + vec2( d,   d),  0.0, 1.0), idx); hi = max(hi, s); lo = min(lo, s);
+        s = graded_tap(clamp(uv + vec2(-d,   d),  0.0, 1.0), idx); hi = max(hi, s); lo = min(lo, s);
+        s = graded_tap(clamp(uv + vec2( d,  -d),  0.0, 1.0), idx); hi = max(hi, s); lo = min(lo, s);
+        s = graded_tap(clamp(uv + vec2(-d,  -d),  0.0, 1.0), idx); hi = max(hi, s); lo = min(lo, s);
     }
 
     float t = clamp((drive - 0.5) * 2.0, -1.0, 1.0);
@@ -393,7 +521,7 @@ vec3 apply_morph(vec3 color, vec2 uv, vec2 uv_fb) {
 }
 
 // Edge glow: blends corner samples between u_image and u_feedback.
-vec3 apply_edge_glow(vec3 color, vec2 uv, vec2 uv_fb) {
+vec3 apply_edge_glow(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
     // Bass and beat drive the kernel radius so edges physically expand on hits.
     float drive    = u.bass * 0.6 + u.beat * 0.3 + u.onset * 0.1;
     float r        = 0.002 + drive * u.edge_glow_intensity * 0.025;
@@ -401,19 +529,19 @@ vec3 apply_edge_glow(vec3 color, vec2 uv, vec2 uv_fb) {
     float fb       = u.edge_glow_feedback;
     vec3 tl, tr, bl, br;
     if (fb > 0.0) {
-        tl = mix(texture(u_image,    clamp(uv    + vec2(-r, -r), 0.0, 1.0)).rgb,
+        tl = mix(graded_tap(clamp(uv    + vec2(-r, -r), 0.0, 1.0), idx),
                  texture(u_feedback, clamp(uv_fb + vec2(-r, -r), 0.0, 1.0)).rgb, fb);
-        tr = mix(texture(u_image,    clamp(uv    + vec2( r, -r), 0.0, 1.0)).rgb,
+        tr = mix(graded_tap(clamp(uv    + vec2( r, -r), 0.0, 1.0), idx),
                  texture(u_feedback, clamp(uv_fb + vec2( r, -r), 0.0, 1.0)).rgb, fb);
-        bl = mix(texture(u_image,    clamp(uv    + vec2(-r,  r), 0.0, 1.0)).rgb,
+        bl = mix(graded_tap(clamp(uv    + vec2(-r,  r), 0.0, 1.0), idx),
                  texture(u_feedback, clamp(uv_fb + vec2(-r,  r), 0.0, 1.0)).rgb, fb);
-        br = mix(texture(u_image,    clamp(uv    + vec2( r,  r), 0.0, 1.0)).rgb,
+        br = mix(graded_tap(clamp(uv    + vec2( r,  r), 0.0, 1.0), idx),
                  texture(u_feedback, clamp(uv_fb + vec2( r,  r), 0.0, 1.0)).rgb, fb);
     } else {
-        tl = texture(u_image, clamp(uv + vec2(-r, -r), 0.0, 1.0)).rgb;
-        tr = texture(u_image, clamp(uv + vec2( r, -r), 0.0, 1.0)).rgb;
-        bl = texture(u_image, clamp(uv + vec2(-r,  r), 0.0, 1.0)).rgb;
-        br = texture(u_image, clamp(uv + vec2( r,  r), 0.0, 1.0)).rgb;
+        tl = graded_tap(clamp(uv + vec2(-r, -r), 0.0, 1.0), idx);
+        tr = graded_tap(clamp(uv + vec2( r, -r), 0.0, 1.0), idx);
+        bl = graded_tap(clamp(uv + vec2(-r,  r), 0.0, 1.0), idx);
+        br = graded_tap(clamp(uv + vec2( r,  r), 0.0, 1.0), idx);
     }
     vec3 gx   = (tr + br) - (tl + bl);
     vec3 gy   = (bl + br) - (tl + tr);
@@ -428,25 +556,25 @@ vec3 hue_shift(vec3 rgb) {
 }
 
 // Glow: blends neighbor samples between u_image and u_feedback.
-vec3 apply_glow(vec3 color, vec2 uv, vec2 uv_fb) {
+vec3 apply_glow(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
     float strength = u.glow_intensity * (0.4 + u.rms * 0.6);
     float r        = 0.008 * strength;
     float fb       = u.glow_feedback;
     vec3  s        = vec3(0.0);
     if (fb > 0.0) {
-        s += mix(texture(u_image,    clamp(uv    + vec2( r,  0.0), 0.0, 1.0)).rgb,
+        s += mix(graded_tap(clamp(uv    + vec2( r,  0.0), 0.0, 1.0), idx),
                  texture(u_feedback, clamp(uv_fb + vec2( r,  0.0), 0.0, 1.0)).rgb, fb);
-        s += mix(texture(u_image,    clamp(uv    + vec2(-r,  0.0), 0.0, 1.0)).rgb,
+        s += mix(graded_tap(clamp(uv    + vec2(-r,  0.0), 0.0, 1.0), idx),
                  texture(u_feedback, clamp(uv_fb + vec2(-r,  0.0), 0.0, 1.0)).rgb, fb);
-        s += mix(texture(u_image,    clamp(uv    + vec2( 0.0,  r), 0.0, 1.0)).rgb,
+        s += mix(graded_tap(clamp(uv    + vec2( 0.0,  r), 0.0, 1.0), idx),
                  texture(u_feedback, clamp(uv_fb + vec2( 0.0,  r), 0.0, 1.0)).rgb, fb);
-        s += mix(texture(u_image,    clamp(uv    + vec2( 0.0, -r), 0.0, 1.0)).rgb,
+        s += mix(graded_tap(clamp(uv    + vec2( 0.0, -r), 0.0, 1.0), idx),
                  texture(u_feedback, clamp(uv_fb + vec2( 0.0, -r), 0.0, 1.0)).rgb, fb);
     } else {
-        s += texture(u_image, clamp(uv + vec2( r,  0.0), 0.0, 1.0)).rgb;
-        s += texture(u_image, clamp(uv + vec2(-r,  0.0), 0.0, 1.0)).rgb;
-        s += texture(u_image, clamp(uv + vec2( 0.0,  r), 0.0, 1.0)).rgb;
-        s += texture(u_image, clamp(uv + vec2( 0.0, -r), 0.0, 1.0)).rgb;
+        s += graded_tap(clamp(uv + vec2( r,  0.0), 0.0, 1.0), idx);
+        s += graded_tap(clamp(uv + vec2(-r,  0.0), 0.0, 1.0), idx);
+        s += graded_tap(clamp(uv + vec2( 0.0,  r), 0.0, 1.0), idx);
+        s += graded_tap(clamp(uv + vec2( 0.0, -r), 0.0, 1.0), idx);
     }
     vec3 bloom = max(s / 4.0 - 0.4, vec3(0.0));
     return min(color + bloom * strength * 4.0, vec3(1.0));
@@ -467,19 +595,19 @@ vec4 apply_glitch(vec2 uv, vec2 uv_fb) {
     float fb    = u.glitch_feedback;
     float rv, gv, bv, av;
     if (fb > 0.0) {
-        rv = mix(texture(u_image,    clamp(uv    + vec2(shift + split, 0.0), 0.0, 1.0)).r,
+        rv = mix(src_sample(    clamp(uv    + vec2(shift + split, 0.0), 0.0, 1.0)).r,
                  texture(u_feedback, clamp(uv_fb + vec2(shift + split, 0.0), 0.0, 1.0)).r, fb);
-        gv = mix(texture(u_image,    clamp(uv    + vec2(shift,          0.0), 0.0, 1.0)).g,
+        gv = mix(src_sample(    clamp(uv    + vec2(shift,          0.0), 0.0, 1.0)).g,
                  texture(u_feedback, clamp(uv_fb + vec2(shift,          0.0), 0.0, 1.0)).g, fb);
-        bv = mix(texture(u_image,    clamp(uv    + vec2(shift - split, 0.0), 0.0, 1.0)).b,
+        bv = mix(src_sample(    clamp(uv    + vec2(shift - split, 0.0), 0.0, 1.0)).b,
                  texture(u_feedback, clamp(uv_fb + vec2(shift - split, 0.0), 0.0, 1.0)).b, fb);
-        av = mix(texture(u_image,    clamp(uv    + vec2(shift,          0.0), 0.0, 1.0)).a,
+        av = mix(src_sample(    clamp(uv    + vec2(shift,          0.0), 0.0, 1.0)).a,
                  texture(u_feedback, clamp(uv_fb + vec2(shift,          0.0), 0.0, 1.0)).a, fb);
     } else {
-        rv = texture(u_image, clamp(uv + vec2(shift + split, 0.0), 0.0, 1.0)).r;
-        gv = texture(u_image, clamp(uv + vec2(shift,          0.0), 0.0, 1.0)).g;
-        bv = texture(u_image, clamp(uv + vec2(shift - split, 0.0), 0.0, 1.0)).b;
-        av = texture(u_image, clamp(uv + vec2(shift,          0.0), 0.0, 1.0)).a;
+        rv = src_sample( clamp(uv + vec2(shift + split, 0.0), 0.0, 1.0)).r;
+        gv = src_sample( clamp(uv + vec2(shift,          0.0), 0.0, 1.0)).g;
+        bv = src_sample( clamp(uv + vec2(shift - split, 0.0), 0.0, 1.0)).b;
+        av = src_sample( clamp(uv + vec2(shift,          0.0), 0.0, 1.0)).a;
     }
     return vec4(rv, gv, bv, av);
 }
@@ -613,22 +741,377 @@ vec2 newton_warp_uv(vec2 uv) {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
+// ── Voronoi (stained-glass mosaic) ──────────────────────────────────────────
+// The nearest-seed field is precomputed on the GPU each frame by the Jump-Flood
+// compute passes into u_voronoi_map: .xy = nearest seed uv, .z = seed id. Seeds
+// live in a persistent buffer that either random-walks (Random mode) or tracks
+// image features (Image modes), so the network genuinely rebuilds every frame and
+// the per-pixel cost here is a handful of texture fetches regardless of density.
+const float VOR_MAP_DIM = 1024.0;
+
+vec3 vor_src(vec2 p, int mode) {
+    p = clamp(p, 0.0, 1.0);
+    // mode 2 = composite (previous frame's fully-composited output, the closest
+    // sampleable "image + 3D + effects so far"); else the raw base image.
+    return (mode >= 2) ? texture(u_feedback, p).rgb : src_sample(p).rgb;
+}
+
+vec3 apply_voronoi(vec3 base, vec2 uv) {
+    int  mode = int(u.voronoi_mode + 0.5);
+    vec2 s    = clamp(uv, 0.0, 1.0);
+    vec4 m    = texture(u_voronoi_map, s);   // nearest-filtered
+    if (m.z < 0.0) return base;              // no seed reached this pixel
+
+    vec3  cell_col = vor_src(m.xy, mode);
+
+    // Cell borders: a pixel is on an edge if any 4-neighbour in the map belongs to
+    // a different seed. u_voronoi_map uses nearest filtering so the id compares
+    // exactly.
+    float texel = 1.0 / VOR_MAP_DIM;
+    float id    = m.z;
+    float e = 0.0;
+    e += float(texture(u_voronoi_map, clamp(s + vec2( texel, 0.0), 0.0, 1.0)).z != id);
+    e += float(texture(u_voronoi_map, clamp(s + vec2(-texel, 0.0), 0.0, 1.0)).z != id);
+    e += float(texture(u_voronoi_map, clamp(s + vec2(0.0,  texel), 0.0, 1.0)).z != id);
+    e += float(texture(u_voronoi_map, clamp(s + vec2(0.0, -texel), 0.0, 1.0)).z != id);
+    float border = mix(1.0, 1.0 - clamp(e, 0.0, 1.0), clamp(u.voronoi_edge, 0.0, 1.0));
+
+    vec3 vor = cell_col * border;
+    return mix(base, vor, clamp(u.voronoi_intensity, 0.0, 1.0));
+}
+
+// See the forward declaration near fx_at() for the rationale. Applies the pure
+// pointwise colour effects that are ordered before slot `before` to a freshly
+// sampled tap, so neighbourhood effects operate on the graded image. Only
+// position-independent colour ops are reapplied (warps ran in Phase 1; sampling
+// and neighbourhood effects — glitch, chroma, glow, edge, emboss, morph, voronoi,
+// scanlines, vignette, grain, trails — are intentionally skipped).
+vec3 graded_tap(vec2 uv, int before) {
+    vec3 c = src_sample(uv).rgb;
+    for (int j = 0; j < FX_COUNT; j++) {
+        if (j >= before) break;
+        int fx = fx_at(j);
+        if      (fx == FX_HUE_SHIFT    && u.hue_shift_intensity    > 0.0) c = hue_shift(c);
+        else if (fx == FX_SATURATION   && u.saturation_intensity   > 0.0) c = apply_saturation(c);
+        else if (fx == FX_BRIGHTNESS   && u.brightness_intensity   > 0.0) c = apply_brightness(c);
+        else if (fx == FX_POSTERIZE    && u.posterize_intensity    > 0.0) c = apply_posterize(c);
+        else if (fx == FX_SOLARIZE     && u.solarize_intensity     > 0.0) c = apply_solarize(c);
+        else if (fx == FX_DUOTONE      && u.duotone_intensity      > 0.0) c = apply_duotone(c);
+        else if (fx == FX_CHANNEL_SWAP && u.channel_swap_intensity > 0.0) c = apply_channel_swap(c);
+        else if (fx == FX_INVERT       && u.invert_intensity       > 0.0) c = apply_invert(c);
+        else if (fx == FX_GREYSCALE    && u.greyscale_intensity    > 0.0) c = apply_greyscale(c);
+    }
+    return c;
+}
+
+// Hypnosis spiral: the image swirls back and forth around the centre while
+// Archimedean spiral bands rotate over it. hypno_phase (turns, mod 4) is
+// integrated on the CPU from loudness + beats, so the spin speeds up with the
+// music; beats also breathe the image inward and flash the centre.
+vec3 apply_hypno(vec3 color, vec2 uv, int idx) {
+    const float TAU = 6.2831853;
+    float k = u.hypno_intensity;
+    vec2  p = (uv - 0.5) * vec2(u.viewport_ar, 1.0);
+    float r = length(p);
+    float a = atan(p.y, p.x);
+
+    float falloff = 1.0 - smoothstep(0.0, 0.9, r);
+    float swirl   = k * (0.8 + 2.4 * u.hypno_twist) * falloff * falloff
+                  * sin(TAU * u.hypno_phase * 0.25);
+    // Beat pulse: env is 1 on the beat and decays, so everything below snaps
+    // out on the hit and relaxes back.
+    float env     = u.hypno_beat_env;
+    float pulse   = u.hypno_pulse * env;
+    float breathe = 1.0 - k * (env * 0.12 + pulse * 0.22 + u.bass * 0.04);
+    float ang = a + swirl;
+    vec2  q   = vec2(cos(ang), sin(ang)) * (r * breathe) / vec2(u.viewport_ar, 1.0) + 0.5;
+    vec3  img = graded_tap(clamp(q, 0.0, 1.0), idx);
+
+    // Shrinking r in the band lookup pushes the spiral rings outward on the hit.
+    float rs   = r * (1.0 - pulse * 0.35);
+    float s    = u.hypno_arms * (a / TAU - u.hypno_phase) + rs * mix(2.0, 16.0, u.hypno_twist);
+    float band = smoothstep(0.3, 0.7, 0.5 + 0.5 * sin(TAU * s));
+    float contrast = clamp(u.hypno_overlay * (0.75 + 0.35 * env + 0.4 * pulse), 0.0, 1.0);
+    vec3  sig = mix(img, img * mix(0.06 - 0.05 * pulse, 1.35 + 0.6 * pulse, band), contrast);
+    sig += k * (env * 0.3 + pulse * 0.35) * (1.0 - smoothstep(0.0, 0.22 + 0.15 * pulse, r));
+
+    // Shockwave ring that travels outward as the beat envelope decays.
+    float ring_r = (1.0 - env) * 0.9;
+    float ring   = exp(-pow((r - ring_r) / 0.035, 2.0)) * pulse;
+    sig += k * ring * 0.6;
+
+    return mix(color, clamp(sig, 0.0, 1.0), k);
+}
+
+// Hypno rings: concentric rings whose centres each orbit the (drifting) pivot
+// on a random off-centre axis at their own rate/direction, so rings slide
+// against and through each other. The band is the smooth parity of how many
+// rings enclose the pixel, giving clean alternating stripes even where they cross.
+vec3 apply_rings(vec3 color, vec2 uv, int idx) {
+    const float TAU = 6.2831853;
+    float k     = u.rings_intensity;
+    vec2  p     = (uv - 0.5) * vec2(u.viewport_ar, 1.0);
+    float pulse = u.rings_pulse * u.rings_beat_env;
+    float t     = u.time;
+    float seed  = u.rings_seed;
+
+    vec2 pivot = u.rings_drift * 0.06
+               * vec2(sin(t * 0.23 + seed * 1.7), cos(t * 0.19 + seed * 2.3));
+    int   n       = int(u.rings_count + 0.5);
+    float spacing = 1.05 / float(max(n, 1));
+    float w       = 0.0015 + spacing * 0.04;
+
+    float sum  = 0.0;
+    float near = 1e9;
+    for (int i = 0; i < 32; i++) {
+        if (i >= n) break;
+        float fi = float(i);
+        float h1 = hash21(vec2(fi, seed));
+        float h2 = hash21(vec2(fi + 17.3, seed));
+        float h3 = hash21(vec2(fi + 41.9, seed));
+        float rate = (h3 < 0.5 ? -1.0 : 1.0) * (0.5 + 1.5 * h2);
+        float wob  = 1.0 + 0.3 * u.rings_drift * sin(t * (0.3 + h1) + fi * 1.3);
+        float off  = u.rings_offset * spacing * (0.6 + 1.4 * h1) * (fi + 1.0) * 0.5 * wob;
+        float ang  = TAU * (u.rings_phase * rate + h2);
+        vec2  c    = pivot + off * vec2(cos(ang), sin(ang));
+        float rad  = (fi + 1.0) * spacing * (1.0 + pulse * 0.25 * (fi + 1.0) / float(n));
+        float d    = rad - length(p - c);
+        sum  += smoothstep(-w, w, d);
+        near  = min(near, abs(d));
+    }
+    float band = 0.5 - 0.5 * cos(3.14159265 * sum);
+
+    vec2 dirp = p / max(length(p), 1e-4);
+    vec2 q    = uv + dirp / vec2(u.viewport_ar, 1.0) * (band - 0.5) * 0.02 * k;
+    vec3 img  = graded_tap(clamp(q, 0.0, 1.0), idx);
+
+    float contrast = clamp(u.rings_overlay * (0.8 + 0.4 * pulse), 0.0, 1.0);
+    vec3  sig = mix(img, img * mix(0.06 - 0.05 * pulse, 1.35 + 0.6 * pulse, band), contrast);
+    sig += k * pulse * 0.5 * (1.0 - smoothstep(0.0, w * 4.0, near));
+
+    return mix(color, clamp(sig, 0.0, 1.0), k);
+}
+
+// Checkerboard tunnel: polar checks mapped through 1/r so they recede to a
+// vanishing point and stream toward the viewer as checker_phase (integrated on
+// the CPU like hypno_phase) advances. The image is zoom-warped into the tunnel;
+// beats bulge the walls toward the viewer, throb the contrast and send a bright
+// ring rushing outward.
+vec3 apply_checker(vec3 color, vec2 uv, int idx) {
+    const float TAU = 6.2831853;
+    const float PI  = 3.14159265;
+    float k     = u.checker_intensity;
+    float env   = u.checker_beat_env;
+    float pulse = u.checker_pulse * env;
+    float t     = u.time;
+
+    vec2 c = u.checker_curve * 0.18
+           * vec2(sin(t * 0.37) + 0.4 * sin(t * 0.91), cos(t * 0.29) + 0.4 * sin(t * 0.73));
+    vec2  p = (uv - 0.5) * vec2(u.viewport_ar, 1.0);
+    vec2  d = p - c;
+    float r = max(length(d), 1e-4);
+    float a = atan(d.y, d.x);
+
+    float bulge = 1.0 + pulse * 0.35 + u.bass * 0.08;
+    float z     = mix(0.25, 2.5, u.checker_depth) / (r * bulge) + 2.0 * u.checker_phase;
+    float segs  = 2.0 * floor(u.checker_segments * 0.5 + 0.5);
+    float ua    = segs * (a / TAU) + u.checker_twist * z * 2.0;
+    float s     = sin(PI * ua) * sin(PI * z * 2.0);
+    float aa    = fwidth(s) * 1.5 + 1e-3;
+    float check = smoothstep(-aa, aa, s);
+
+    // Fade checks into the vanishing point where they alias.
+    float vis = smoothstep(0.015, 0.12, r);
+    float fog = mix(1.0, smoothstep(0.0, 0.45, r), u.checker_fog);
+
+    float zoom = 1.0 - k * (0.15 + 0.12 * env + 0.25 * pulse);
+    vec2  q    = (c + d * zoom) / vec2(u.viewport_ar, 1.0) + 0.5;
+    vec3  img  = graded_tap(clamp(q, 0.0, 1.0), idx);
+
+    float contrast = clamp(u.checker_overlay * (0.8 + 0.3 * env + 0.4 * pulse), 0.0, 1.0) * vis;
+    vec3  sig = mix(img, img * mix(0.05 - 0.04 * pulse, 1.4 + 0.6 * pulse, check), contrast);
+    sig *= fog;
+    sig += k * (env * 0.25 + pulse * 0.4) * (1.0 - smoothstep(0.0, 0.08 + 0.1 * pulse, r));
+
+    float ring_r = (1.0 - env) * 1.1;
+    sig += k * pulse * 0.6 * exp(-pow((r - ring_r) / (0.03 + 0.05 * (1.0 - env)), 2.0));
+
+    return mix(color, clamp(sig, 0.0, 1.0), k);
+}
+
+// Screen-down coordinates: on OpenGL uv.y = 0 is the bottom of the picture, on
+// Vulkan the top. Effects with a real "down" work in to_down() space (its own
+// inverse) and sample through down_tap().
+vec2 to_down(vec2 uv) { return vec2(uv.x, u.y_up > 0.5 ? 1.0 - uv.y : uv.y); }
+vec3 down_tap(vec2 p, int before) { return graded_tap(to_down(p), before); }
+
+// Pixel melt: the image is quantised to square blocks, then randomly chosen
+// blocks stretch into streaks that ooze down their column, fade and restart from
+// a new block. Progress is a pure function of melt_phase (integrated on the CPU
+// like hypno_phase) rather than of the previous frame, so scrubbing and export
+// match the preview.
+vec3 apply_melt(vec3 color, vec2 uv, int idx) {
+    uv = to_down(uv);
+    float k    = u.melt_intensity;
+    float rows = floor(mix(120.0, 12.0, u.melt_size) + 0.5);
+    vec2  grid = vec2(max(1.0, floor(rows * u.viewport_ar + 0.5)), rows);
+    vec2  cell = min(floor(uv * grid), grid - 1.0);
+    vec3  sig  = down_tap((cell + 0.5) / grid, idx);
+
+    float reach = k * u.melt_smear * 1.2;
+    int   drips = int(mix(3.0, 16.0, u.melt_density) + 0.5);
+    for (int i = 0; i < 16; i++) {
+        if (i >= drips) break;
+        // Irrational stride: hash21 repeats every 10 columns on integer input.
+        vec2  id   = vec2(cell.x * 0.618034 + 0.37, float(i) * 7.0 + 1.3);
+        float life = 2.0 * u.melt_phase * mix(0.6, 1.4, hash21(id)) + hash21(id + 31.7);
+        float t    = fract(life);
+        vec2  roll = id + vec2(0.0, 131.0 + mod(floor(life), 997.0) * 0.173);
+
+        float row   = floor(pow(hash21(roll), 1.3) * rows);
+        float below = uv.y - (row + 1.0) / rows;
+        float len   = reach * mix(0.35, 1.0, hash21(roll + 57.1)) * smoothstep(0.0, 0.8, t);
+        if (cell.y < row || below > len) continue;
+
+        // Solid at the source block, thinning toward the tip.
+        float along = max(below, 0.0) / max(len, 1e-4);
+        float alpha = smoothstep(0.0, 0.1, t) * (1.0 - smoothstep(0.75, 1.0, t))
+                    * mix(1.0, 0.4, along);
+        sig = mix(sig, down_tap((vec2(cell.x, row) + 0.5) / grid, idx), alpha);
+    }
+    return mix(color, sig, smoothstep(0.0, 0.25, k));
+}
+
+float vivid(vec3 c) {
+    float hi = max(c.r, max(c.g, c.b));
+    return 2.0 * hi - min(c.r, min(c.g, c.b)) + dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// Edge bleed: the screen is split into narrow lanes; each pixel looks up its lane
+// for image edges and is painted with their colour if the run from that edge has
+// reached it. Every lane crossfades two generations of runs half a cycle apart,
+// so runs only ever flow downward and never visibly reset.
+vec3 apply_bleed(vec3 color, vec2 uv, int idx) {
+    const float STEP  = 1.0 / 72.0;
+    const int   STEPS = 35;
+    uv = to_down(uv);
+    float k     = u.bleed_intensity;
+    float lanes = floor(mix(260.0, 40.0, u.bleed_width) * u.viewport_ar / 1.78 + 0.5);
+    float lane  = min(floor(uv.x * lanes), lanes - 1.0);
+    float cx    = (lane + 0.5) / lanes;
+    float lx    = (uv.x * lanes - lane) * 2.0 - 1.0;
+    float tip   = sqrt(max(1.0 - lx * lx, 0.0));   // rounded drip ends
+
+    float id    = lane * 0.618034 + 0.41;   // irrational stride, see apply_melt
+    float life  = 1.5 * u.bleed_phase * mix(0.6, 1.4, hash21(vec2(id, 3.7)))
+                + hash21(vec2(id, 11.3));
+    float reach = 0.45 * mix(0.3, 1.0, k) * u.bleed_length;
+    vec2  len, wt;
+    for (int g = 0; g < 2; g++) {
+        float l = life + 0.5 * float(g);
+        float t = fract(l);
+        float h = hash21(vec2(id, mod(floor(l), 997.0) + 71.0 * float(g)));
+        len[g]  = reach * mix(0.12, 1.0, h) * mix(0.2, 1.0, t) * mix(0.8, 1.0, tip);
+        wt[g]   = 0.5 - 0.5 * cos(6.2831853 * t);
+    }
+    float max_len = max(len.x, len.y);
+
+    float th   = mix(0.6, 0.06, u.bleed_sens);
+    float dx   = 0.003;
+    float base = floor(uv.y / STEP);
+    vec3  sig  = color;
+    vec3  prev = vec3(0.0);
+    bool  have_prev = false;
+    // Farthest edge first, so nearer runs paint over older ones.
+    // i = -1 looks one row ahead for a horizontal edge just above this pixel.
+    for (int i = STEPS; i >= -1; i--) {
+        float y = (base - float(i)) * STEP;
+        float d = uv.y - y;
+        if (y < 0.0 || d > max_len + 2.0 * STEP) continue;
+        vec3 a = down_tap(vec2(clamp(cx - dx, 0.0, 1.0), min(y, 1.0)), idx);
+        vec3 b = down_tap(vec2(clamp(cx + dx, 0.0, 1.0), min(y, 1.0)), idx);
+        vec3 c = 0.5 * (a + b);
+        // Side edge: run in the stronger of the two colours. Horizontal edge: run
+        // in the colour above it, starting a step up so no gap shows below it.
+        vec3  src = vivid(a) > vivid(b) ? a : b;
+        float e   = distance(a, b);
+        float ev  = have_prev ? distance(c, prev) : 0.0;
+        if (ev > e) { e = ev; src = prev; d += STEP; }
+        prev = c;
+        have_prev = true;
+
+        float s = smoothstep(th, th + 0.2, e);
+        if (s <= 0.0) continue;
+        vec2  f     = 1.0 - smoothstep(len * 0.7, len + 1e-4, vec2(d));
+        float alpha = s * dot(wt, f) * smoothstep(0.0, STEP, d);
+        float luma  = dot(src, vec3(0.299, 0.587, 0.114));
+        vec3  ink   = clamp(mix(vec3(luma), src, 1.0 + u.bleed_ink) * (1.0 - 0.65 * u.bleed_ink), 0.0, 1.0);
+        sig = mix(sig, ink, alpha);
+    }
+    return mix(color, sig, smoothstep(0.0, 0.25, k));
+}
+
+// Bad analogue TV reception. `bad` grows with the music's energy (scaled by
+// reactivity) and every artefact — line jitter, tearing, multipath ghost,
+// chroma loss, snow, rolling interference bar, signal dropouts — scales with it.
+// Taps go through graded_tap() so earlier pointwise colour effects survive.
+vec3 apply_tv(vec3 color, vec2 uv, int idx) {
+    float energy = clamp(u.rms * 0.7 + u.bass * 0.35 + u.onset * 0.35, 0.0, 1.5);
+    // Beats add a sharp burst on top that decays over ~a quarter second.
+    float hit    = u.tv_intensity * u.tv_beat * u.tv_beat_env;
+    float bad    = u.tv_intensity * mix(1.0, energy, u.tv_reactivity) + hit * 1.3;
+    if (bad <= 0.001) return color;
+
+    float t  = u.time;
+    float tf = floor(t * 30.0);
+
+    // Beats knock the vertical hold: the frame slips/rolls for the hit.
+    float vjit = (hash21(vec2(tf, 3.1)) - 0.5) * 0.03 * bad * bad
+               + u.onset * bad * 0.06 * (hash21(vec2(tf, 5.7)) - 0.5)
+               + hit * hit * 0.25 * (hash21(vec2(tf, 8.3)) - 0.5);
+
+    float line   = floor(uv.y * 240.0);
+    float jit    = (hash21(vec2(line, tf)) - 0.5) * 0.008 * bad;
+    float wob    = sin(uv.y * 18.0 + t * 7.0) * 0.004 * bad;
+    float band_y = fract(t * 0.23);
+    float band   = 1.0 - smoothstep(0.0, 0.07, abs(uv.y - band_y));
+    float tear   = (band * bad + hit * 0.6) * (hash21(vec2(line, tf + 1.0)) - 0.3) * 0.06;
+
+    vec2 suv = vec2(clamp(uv.x + jit + wob + tear, 0.0, 1.0), fract(uv.y + vjit));
+    vec3 sig = graded_tap(suv, idx);
+
+    vec3 ghost = graded_tap(clamp(suv + vec2(0.015 + 0.012 * bad, 0.0), 0.0, 1.0), idx);
+    sig = mix(sig, sig * 0.7 + ghost * 0.45, clamp(bad * 0.6, 0.0, 0.6));
+
+    const vec3 kLuma = vec3(0.299, 0.587, 0.114);
+    vec3  csmp   = graded_tap(clamp(suv + vec2(0.006 * bad, 0.0), 0.0, 1.0), idx);
+    float luma   = dot(sig, kLuma);
+    vec3  chroma = csmp - vec3(dot(csmp, kLuma));
+    sig = vec3(luma) + chroma * clamp(1.0 - bad * 0.55, 0.0, 1.0);
+
+    vec2  g    = floor(uv * vec2(u.viewport_ar * 360.0, 360.0));
+    float snow = hash21(g + vec2(tf * 17.0, tf * 31.0));
+    float drop = step(hash21(vec2(tf, 91.7)),
+                      bad * bad * 0.06 + u.onset * bad * 0.12 + hit * hit * 0.5);
+    float snow_amt = max(clamp(bad * 0.4 + band * bad * 0.3, 0.0, 0.95), drop * 0.9);
+    sig = mix(sig, vec3(snow), snow_amt);
+
+    float bar = 1.0 - smoothstep(0.0, 0.12, abs(fract(uv.y + t * 0.12) - 0.5));
+    sig += bar * 0.12 * bad;
+    sig *= mix(1.0, 0.82 + 0.18 * sin(gl_FragCoord.y * 3.14159), clamp(bad * 0.5, 0.0, 1.0));
+    sig  = sig * (1.0 - 0.15 * bad) + 0.05 * bad;
+
+    return mix(color, clamp(sig, 0.0, 1.0), smoothstep(0.0, 0.15, bad));
+}
+
 void main() {
     vec2 uv = frag_uv;
 
+    // Cinematic (global animated) zoom/pan stays here; per-source pan/zoom and
+    // aspect-fit are applied inside sample_positioned() so each image (and each
+    // side of a crossfade) is framed independently.
     uv = (uv - 0.5) / u.cinematic_zoom + 0.5;
     uv -= vec2(u.cinematic_pan_x, u.cinematic_pan_y);
-
-    uv = (uv - 0.5) / u.zoom_scale + 0.5;
-    uv -= vec2(u.pan_x, u.pan_y);
-
-    if (u.image_ar > u.viewport_ar) {
-        float frac = u.viewport_ar / u.image_ar;
-        uv.x = (1.0 - frac) * 0.5 + uv.x * frac;
-    } else {
-        float frac = u.image_ar / u.viewport_ar;
-        uv.y = (1.0 - frac) * 0.5 + uv.y * frac;
-    }
 
     vec2 fb_uv = vec2(u.fb_uv_offset_x + frag_uv.x * u.fb_uv_scale_x,
                       u.fb_uv_offset_y + frag_uv.y * u.fb_uv_scale_y);
@@ -717,7 +1200,7 @@ void main() {
     bool sampled = false;
 
 #define ENSURE_SAMPLED() \
-    if (!sampled) { color = mix(texture(u_image, uv), texture(u_feedback, uv_fb), warp_fb); sampled = true; }
+    if (!sampled) { color = mix(src_sample( uv), texture(u_feedback, uv_fb), warp_fb); sampled = true; }
 
 #define FB_BLEND(fb_param) \
     if ((fb_param) > 0.0) color.rgb = mix(color.rgb, texture(u_feedback, uv_fb).rgb, (fb_param));
@@ -754,16 +1237,43 @@ void main() {
             ENSURE_SAMPLED() FB_BLEND(u.channel_swap_feedback) color.rgb = apply_channel_swap(color.rgb);
         }
         else if (fx == FX_GLOW && u.glow_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.glow_feedback) color.rgb = apply_glow(color.rgb, uv, uv_fb);
+            ENSURE_SAMPLED() FB_BLEND(u.glow_feedback) color.rgb = apply_glow(color.rgb, uv, uv_fb, i);
         }
         else if (fx == FX_EDGE_GLOW && u.edge_glow_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.edge_glow_feedback) color.rgb = apply_edge_glow(color.rgb, uv, uv_fb);
+            ENSURE_SAMPLED() FB_BLEND(u.edge_glow_feedback) color.rgb = apply_edge_glow(color.rgb, uv, uv_fb, i);
         }
         else if (fx == FX_EMBOSS && u.emboss_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.emboss_feedback) color.rgb = apply_emboss(color.rgb, uv, uv_fb);
+            ENSURE_SAMPLED() FB_BLEND(u.emboss_feedback) color.rgb = apply_emboss(color.rgb, uv, uv_fb, i);
         }
         else if (fx == FX_MORPH && u.morph_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.morph_feedback) color.rgb = apply_morph(color.rgb, uv, uv_fb);
+            ENSURE_SAMPLED() FB_BLEND(u.morph_feedback) color.rgb = apply_morph(color.rgb, uv, uv_fb, i);
+        }
+        else if (fx == FX_VORONOI && u.voronoi_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.voronoi_feedback) color.rgb = apply_voronoi(color.rgb, uv);
+        }
+        else if (fx == FX_INVERT && u.invert_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.invert_feedback) color.rgb = apply_invert(color.rgb);
+        }
+        else if (fx == FX_GREYSCALE && u.greyscale_intensity > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.greyscale_feedback) color.rgb = apply_greyscale(color.rgb);
+        }
+        else if (fx == FX_TV && u.tv_intensity > 0.0) {
+            ENSURE_SAMPLED() color.rgb = apply_tv(color.rgb, uv, i); FB_BLEND(u.tv_feedback)
+        }
+        else if (fx == FX_HYPNO && u.hypno_intensity > 0.0) {
+            ENSURE_SAMPLED() color.rgb = apply_hypno(color.rgb, uv, i); FB_BLEND(u.hypno_feedback)
+        }
+        else if (fx == FX_RINGS && u.rings_intensity > 0.0) {
+            ENSURE_SAMPLED() color.rgb = apply_rings(color.rgb, uv, i); FB_BLEND(u.rings_feedback)
+        }
+        else if (fx == FX_CHECKER && u.checker_intensity > 0.0) {
+            ENSURE_SAMPLED() color.rgb = apply_checker(color.rgb, uv, i); FB_BLEND(u.checker_feedback)
+        }
+        else if (fx == FX_MELT && u.melt_intensity > 0.0) {
+            ENSURE_SAMPLED() color.rgb = apply_melt(color.rgb, uv, i); FB_BLEND(u.melt_feedback)
+        }
+        else if (fx == FX_BLEED && u.bleed_intensity > 0.0) {
+            ENSURE_SAMPLED() color.rgb = apply_bleed(color.rgb, uv, i); FB_BLEND(u.bleed_feedback)
         }
         else if (fx == FX_SCANLINES && u.scanline_intensity > 0.0) {
             ENSURE_SAMPLED() FB_BLEND(u.scanline_feedback) color.rgb = apply_scanlines(color.rgb, uv);

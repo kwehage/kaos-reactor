@@ -6,13 +6,18 @@
 #include <QFileInfo>
 #include <QMimeData>
 #include <QMouseEvent>
+#include <QOpenGLContext>
+#include <QOpenGLExtraFunctions>
+#include <QScreen>
 #include <QSet>
 #include <QSizePolicy>
+#include <QTimer>
 #include <QWheelEvent>
 #include <rhi/qrhi.h>
 #include <rhi/qshader.h>
 
 #include <algorithm>
+#include <utility>
 #include <cmath>
 
 namespace kaos::reactor {
@@ -62,21 +67,24 @@ PreviewWidget::PreviewWidget(QWidget* parent) : QRhiWidget(parent) {
     setAcceptDrops(true);
     ubo_data_.zoom_scale = 1.f;
     camera2_ctrl_.set_distance_limits(0.1f, 200.f);
+    frame_timer_.setSingleShot(true);
+    frame_timer_.setTimerType(Qt::PreciseTimer);
+    connect(&frame_timer_, &QTimer::timeout, this, &PreviewWidget::pump_frame);
 }
 
 void PreviewWidget::set_view_mode(ViewMode mode) {
     view_mode_ = mode;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_frustum_depth(float depth) {
     frustum_depth_ = depth;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_camera1_fov(float fov_y) {
     camera1_fov_ = fov_y;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_image(const QImage& image) {
@@ -86,7 +94,36 @@ void PreviewWidget::set_image(const QImage& image) {
     ubo_data_.image_ar = image_ar_;
     prepare_upload();
     image_dirty_ = true;
-    update();
+    request_frame();
+}
+
+void PreviewWidget::set_image_b(const QImage& image) {
+    if (image.isNull()) return;
+    source_image_b_ = image.convertToFormat(QImage::Format_RGBA8888);
+    ubo_data_.image_ar_b = source_image_b_.height() > 0
+        ? float(source_image_b_.width()) / float(source_image_b_.height()) : 1.f;
+    prepare_upload();
+    image_b_dirty_ = true;
+    request_frame();
+}
+
+void PreviewWidget::set_crossfade(float alpha) {
+    ubo_data_.crossfade = std::clamp(alpha, 0.f, 1.f);
+    request_frame();
+}
+
+void PreviewWidget::set_source_dim(float dim) {
+    dim = std::clamp(dim, 0.f, 1.f);
+    if (ubo_data_.source_dim == dim) return;
+    ubo_data_.source_dim = dim;
+    request_frame();
+}
+
+void PreviewWidget::set_image_b_position(float pan_x, float pan_y, float zoom) {
+    ubo_data_.pan_x_b      = pan_x;
+    ubo_data_.pan_y_b      = y_up_in_ndc_ ? -pan_y : pan_y;
+    ubo_data_.zoom_scale_b = std::clamp(zoom, 0.1f, 20.f);
+    request_frame();
 }
 
 void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& params) {
@@ -171,6 +208,65 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_data_.julia_scale                = params.julia_scale;
     ubo_data_.burning_ship_scale         = params.burning_ship_scale;
     ubo_data_.newton_scale               = params.newton_scale;
+    ubo_data_.voronoi_intensity          = params.voronoi_intensity;
+    ubo_data_.voronoi_feedback           = params.voronoi_feedback;
+    ubo_data_.voronoi_density            = params.voronoi_density;
+    ubo_data_.voronoi_mode               = params.voronoi_mode;
+    ubo_data_.voronoi_edge               = params.voronoi_edge;
+    ubo_data_.voronoi_motion             = params.voronoi_motion;
+    ubo_data_.invert_intensity           = params.invert_intensity;
+    ubo_data_.invert_feedback            = params.invert_feedback;
+    ubo_data_.greyscale_intensity        = params.greyscale_intensity;
+    ubo_data_.greyscale_feedback         = params.greyscale_feedback;
+    ubo_data_.greyscale_contrast         = params.greyscale_contrast;
+    ubo_data_.tv_intensity               = params.tv_intensity;
+    ubo_data_.tv_feedback                = params.tv_feedback;
+    ubo_data_.tv_reactivity              = params.tv_reactivity;
+    ubo_data_.tv_beat                    = params.tv_beat;
+    ubo_data_.beat_env                = params.beat_env;
+    ubo_data_.hypno_intensity            = params.hypno_intensity;
+    ubo_data_.hypno_feedback             = params.hypno_feedback;
+    ubo_data_.hypno_overlay              = params.hypno_overlay;
+    ubo_data_.hypno_arms                 = params.hypno_arms;
+    ubo_data_.hypno_twist                = params.hypno_twist;
+    ubo_data_.hypno_phase                = params.hypno_phase;
+    ubo_data_.hypno_pulse                = params.hypno_pulse;
+    ubo_data_.hypno_beat_env                = params.hypno_beat_env;
+    ubo_data_.tv_beat_env = params.tv_beat_env;
+    ubo_data_.rings_intensity = params.rings_intensity;
+    ubo_data_.rings_feedback = params.rings_feedback;
+    ubo_data_.rings_overlay = params.rings_overlay;
+    ubo_data_.rings_count = params.rings_count;
+    ubo_data_.rings_offset = params.rings_offset;
+    ubo_data_.rings_drift = params.rings_drift;
+    ubo_data_.rings_phase = params.rings_phase;
+    ubo_data_.rings_pulse = params.rings_pulse;
+    ubo_data_.rings_beat_env = params.rings_beat_env;
+    ubo_data_.rings_seed = params.rings_seed;
+    ubo_data_.checker_intensity = params.checker_intensity;
+    ubo_data_.checker_feedback = params.checker_feedback;
+    ubo_data_.checker_overlay = params.checker_overlay;
+    ubo_data_.checker_segments = params.checker_segments;
+    ubo_data_.checker_depth = params.checker_depth;
+    ubo_data_.checker_twist = params.checker_twist;
+    ubo_data_.checker_curve = params.checker_curve;
+    ubo_data_.checker_fog = params.checker_fog;
+    ubo_data_.checker_phase = params.checker_phase;
+    ubo_data_.checker_pulse = params.checker_pulse;
+    ubo_data_.checker_beat_env = params.checker_beat_env;
+    ubo_data_.melt_intensity = params.melt_intensity;
+    ubo_data_.melt_feedback = params.melt_feedback;
+    ubo_data_.melt_size = params.melt_size;
+    ubo_data_.melt_smear = params.melt_smear;
+    ubo_data_.melt_density = params.melt_density;
+    ubo_data_.melt_phase = params.melt_phase;
+    ubo_data_.bleed_intensity = params.bleed_intensity;
+    ubo_data_.bleed_feedback = params.bleed_feedback;
+    ubo_data_.bleed_sens = params.bleed_sens;
+    ubo_data_.bleed_length = params.bleed_length;
+    ubo_data_.bleed_width = params.bleed_width;
+    ubo_data_.bleed_ink = params.bleed_ink;
+    ubo_data_.bleed_phase = params.bleed_phase;
 
     ubo_3d_.audio[0] = frame.rms;
     ubo_3d_.audio[1] = frame.bass;
@@ -229,6 +325,52 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
 
 // ── QRhiWidget lifecycle ──────────────────────────────────────────────────────
 
+void PreviewWidget::request_frame() {
+    if (frame_timer_.isActive()) return;
+    // Spacing below the refresh interval, so on screen it is still vsync that sets the pace.
+    const double hz       = screen() ? std::max(screen()->refreshRate(), 30.0) : 60.0;
+    const qint64 interval = qint64(750.0 / hz);
+    const qint64 since    = last_frame_.isValid() ? last_frame_.elapsed() : interval;
+    frame_timer_.start(int(std::max<qint64>(0, interval - since)));
+}
+
+void PreviewWidget::pump_frame() {
+    if (gpu_is_behind()) {
+        frame_timer_.start(4);
+        return;
+    }
+    last_frame_.start();
+    QRhiWidget::update();
+}
+
+// OpenGL queues work without limit when nothing blocks on vsync (hidden window) or
+// another program hogs the GPU. The backlog eats video memory until allocations fail.
+bool PreviewWidget::gpu_is_behind() {
+    if (!rhi_ || rhi_->backend() != QRhi::OpenGLES2 || rhi_->isRecordingFrame() ||
+        !rhi_->makeThreadLocalNativeContextCurrent())
+        return false;
+    auto* gl = QOpenGLContext::currentContext()->extraFunctions();
+    while (!gpu_fences_.empty()) {
+        const GLenum state = gl->glClientWaitSync(gpu_fences_.front(), 0, 0);
+        if (state == GL_TIMEOUT_EXPIRED) break;
+        gl->glDeleteSync(gpu_fences_.front());
+        gpu_fences_.pop_front();
+    }
+    if (gpu_fences_.size() >= kMaxFramesInFlight) return true;
+    if (GLsync fence = gl->glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)) {
+        gpu_fences_.push_back(fence);
+        gl->glFlush();
+    }
+    return false;
+}
+
+void PreviewWidget::release_fences() {
+    if (!gpu_fences_.empty() && rhi_ && rhi_->makeThreadLocalNativeContextCurrent())
+        for (GLsync fence : gpu_fences_)
+            QOpenGLContext::currentContext()->extraFunctions()->glDeleteSync(fence);
+    gpu_fences_.clear();
+}
+
 void PreviewWidget::prepare_upload() {
     // Y-flip: Vulkan NDC has Y-down so (0,0) is top-left — no flip needed.
     // OpenGL NDC has Y-up so (0,0) maps to bottom-left — flip required.
@@ -238,11 +380,35 @@ void PreviewWidget::prepare_upload() {
             : source_image_;
     else
         pending_image_ = source_image_;
+
+    if (!source_image_b_.isNull() && rhi_)
+        pending_image_b_ = rhi_->isYUpInNDC()
+            ? source_image_b_.flipped(Qt::Vertical)
+            : source_image_b_;
+    else
+        pending_image_b_ = source_image_b_;
+}
+
+// Uploads the second crossfade source into texture_b_ if set_image_b() was
+// called since the last frame, resizing the texture (and rebinding the SRBs
+// that reference it) when the incoming image dimensions change.
+void PreviewWidget::upload_image_b_if_dirty(QRhiResourceUpdateBatch* batch) {
+    if (!image_b_dirty_ || pending_image_b_.isNull() || !texture_b_) return;
+    if (texture_b_->pixelSize() != pending_image_b_.size()) {
+        delete texture_b_;
+        texture_b_ = rhi_->newTexture(QRhiTexture::RGBA8, pending_image_b_.size(), 1);
+        texture_b_->create();
+        rebuild_bindings();        // rebinds texture_b_ at binding 3 (+ rt_post)
+        rebuild_3d_fx_bindings();  // rebinds texture_b_ at binding 3
+    }
+    batch->uploadTexture(texture_b_, pending_image_b_);
+    image_b_dirty_ = false;
 }
 
 void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
     rhi_ = rhi();
     y_up_in_ndc_ = rhi_->isYUpInNDC();
+    ubo_data_.y_up = y_up_in_ndc_ ? 1.f : 0.f;
     cleanup();
 
     // Re-compute Y-flip now that we know the backend.
@@ -250,8 +416,29 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
 
     const QImage& initial = pending_image_.isNull() ? make_placeholder() : pending_image_;
 
-    texture_ = rhi_->newTexture(QRhiTexture::RGBA8, initial.size(), 1);
-    texture_->create();
+    // The sources outlive a resize. Uploading them again at the start of every export
+    // is wasteful, and with the GPU far behind the driver can lose that upload, which
+    // makes the whole video black.
+    const bool new_a    = !texture_ || texture_->pixelSize() != initial.size();
+    const bool upload_a = new_a || image_dirty_;
+    if (new_a) {
+        delete texture_;
+        texture_ = rhi_->newTexture(QRhiTexture::RGBA8, initial.size(), 1);
+        texture_->create();
+    }
+
+    // Second crossfade source. Starts as a copy of the initial image so it is a
+    // valid sampler target even before set_image_b() is ever called (crossfade
+    // defaults to 0, so its contribution is discarded until a transition runs).
+    const QImage& initial_b = pending_image_b_.isNull() ? initial : pending_image_b_;
+    const bool new_b = !texture_b_ || (!pending_image_b_.isNull() &&
+                                       texture_b_->pixelSize() != initial_b.size());
+    const bool upload_b = new_b || (image_b_dirty_ && !pending_image_b_.isNull());
+    if (new_b) {
+        delete texture_b_;
+        texture_b_ = rhi_->newTexture(QRhiTexture::RGBA8, initial_b.size(), 1);
+        texture_b_->create();
+    }
 
     sampler_ = rhi_->newSampler(QRhiSampler::Linear, QRhiSampler::Linear,
                                 QRhiSampler::None,
@@ -301,6 +488,8 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
     scene_rt_->setRenderPassDescriptor(scene_rp_desc_);
     scene_rt_->create();
 
+    init_voronoi_resources();
+
     rebuild_bindings();
     rebuild_pipeline();
     rebuild_composite_bindings();
@@ -315,7 +504,8 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
     scene_3d_cap_->create();
 
     auto* batch = rhi_->nextResourceUpdateBatch();
-    batch->uploadTexture(texture_, initial);
+    if (upload_a) batch->uploadTexture(texture_, initial);
+    if (upload_b) batch->uploadTexture(texture_b_, initial_b);
     batch->uploadTexture(feedback_texture_, black);
     batch->uploadTexture(scene_3d_cap_, black);
     batch->uploadTexture(bg_texture_, black);
@@ -323,6 +513,7 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
     cb->resourceUpdate(batch);
 
     image_dirty_ = false;
+    image_b_dirty_ = false;
 
     init_3d_resources(cb);
     rebuild_3d_fx_bindings();
@@ -331,7 +522,7 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
 namespace {
 
 void pack_effect_order(EffectUBO& ubo, const std::vector<int>& order) {
-    const int n = std::min(static_cast<int>(order.size()), 35);
+    const int n = std::min(static_cast<int>(order.size()), 43);
     ubo.effect_order[0] = static_cast<float>(n);
     for (int i = 0; i < n; i++)
         ubo.effect_order[i + 1] = static_cast<float>(order[i]);
@@ -357,6 +548,7 @@ std::vector<PreviewWidget::Segment> PreviewWidget::segments() const {
     std::vector<Segment> out(1);
     for (int fx : effect_order_) {
         const bool active = fx == FX_STAINED_GLASS ? glass_setup_.enabled
+                          : fx == FX_AMP_SHAKE     ? shake_enabled_ && shake_track_ != nullptr
                           : fx == FX_WATERCOLOR    ? watercolor_enabled_
                                                    : false;
         if (fx < FX_COUNT)          out.back().effects.push_back(fx);
@@ -388,7 +580,7 @@ void PreviewWidget::set_image_position(float pan_x, float pan_y, float zoom) {
     ubo_data_.pan_x     = pan_x_;
     ubo_data_.pan_y     = pan_y_;
     ubo_data_.zoom_scale = zoom_scale_;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::begin_grab() { grab_in_progress_ = true; }
@@ -408,7 +600,7 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
             render_raytrace(cb, scene_size, rt_size);
         else
             render_3d(cb, scene_size, rt_size);
-        if (!exporting_) update();
+        if (!exporting_) request_frame();
         return;
     }
 
@@ -463,9 +655,14 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
         batch->uploadTexture(texture_, pending_image_);
         image_dirty_ = false;
     }
+    upload_image_b_if_dirty(batch);
 
     const EffectUBO main_ubo = main_pass_ubo();
     batch->updateDynamicBuffer(uniform_buffer_, 0, sizeof(EffectUBO), &main_ubo);
+
+    // Precompute the Voronoi nearest-seed field (own compute pass, must be outside
+    // the render pass) so image.frag can sample it at binding 4 this frame.
+    run_voronoi_compute(cb);
 
     // ── Pass 1: render scene (effects + feedback) into scene_texture_ ────────────
     cb->beginPass(scene_rt_, QColor(0, 0, 0), {1.0f, 0}, batch);
@@ -493,13 +690,18 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
     cb->endPass();
 
     if (!exporting_)
-        update();
+        request_frame();
 }
 
 void PreviewWidget::set_stained_glass(const StainedGlassSetup& setup) {
     if (setup.enabled && !glass_setup_.enabled) glass_clock_.invalidate();
     glass_setup_ = setup;
-    update();
+    request_frame();
+}
+
+void PreviewWidget::set_amp_shake(bool enabled) {
+    shake_enabled_ = enabled;
+    request_frame();
 }
 
 void PreviewWidget::set_watercolor(bool enabled) {
@@ -508,7 +710,42 @@ void PreviewWidget::set_watercolor(bool enabled) {
         watercolor_clock_.invalidate();
     }
     watercolor_enabled_ = enabled;
-    update();
+    request_frame();
+}
+
+void PreviewWidget::set_shake_track(std::shared_ptr<const ShakeTrack> track) {
+    shake_track_ = std::move(track);
+    request_frame();
+}
+
+void PreviewWidget::set_song_time(double seconds, bool running) {
+    song_time_    = seconds;
+    song_running_ = running;
+    song_clock_.start();
+}
+
+EffectUBO PreviewWidget::background_ubo() const {
+    EffectUBO bg_ubo{};
+    bg_ubo.crossfade       = ubo_data_.crossfade;
+    bg_ubo.source_dim      = ubo_data_.source_dim;
+    bg_ubo.image_ar_b      = ubo_data_.image_ar_b;
+    bg_ubo.pan_x_b         = ubo_data_.pan_x_b;
+    bg_ubo.pan_y_b         = ubo_data_.pan_y_b;
+    bg_ubo.zoom_scale_b    = ubo_data_.zoom_scale_b;
+    bg_ubo.image_ar        = ubo_data_.image_ar;
+    bg_ubo.viewport_ar     = ubo_data_.viewport_ar;
+    bg_ubo.pan_x           = ubo_data_.pan_x;
+    bg_ubo.pan_y           = ubo_data_.pan_y;
+    bg_ubo.zoom_scale      = ubo_data_.zoom_scale;
+    bg_ubo.warp_scale      = 1.f;
+    bg_ubo.cinematic_zoom  = ubo_data_.cinematic_zoom;
+    bg_ubo.cinematic_pan_x = ubo_data_.cinematic_pan_x;
+    bg_ubo.cinematic_pan_y = ubo_data_.cinematic_pan_y;
+    bg_ubo.fb_uv_offset_x  = ubo_data_.fb_uv_offset_x;
+    bg_ubo.fb_uv_offset_y  = ubo_data_.fb_uv_offset_y;
+    bg_ubo.fb_uv_scale_x   = ubo_data_.fb_uv_scale_x;
+    bg_ubo.fb_uv_scale_y   = ubo_data_.fb_uv_scale_y;
+    return bg_ubo;
 }
 
 float PreviewWidget::step_seconds(QElapsedTimer& clock) const {
@@ -541,7 +778,7 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
             stained_glass_.render(rhi_, cb, {picture, region, size, y_up_in_ndc_, dt},
                 stage_params_, glass_setup_,
                 {ubo_data_.rms, ubo_data_.bass, ubo_data_.mid, ubo_data_.treble,
-                 live ? stage_params_.beat_env : 0.f});
+                 live ? ubo_data_.beat_env : 0.f});
             picture  = stained_glass_.output_texture();
             bindings = stained_glass_.output_bindings();
         } else if (chain[i].stage == FX_WATERCOLOR) {
@@ -549,9 +786,17 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
             watercolor_.render(rhi_, cb, {picture, bg_texture_, region, size,
                                           step_seconds(watercolor_clock_)},
                                stage_params_, {live ? ubo_data_.bass : 0.f,
-                                               live ? stage_params_.beat_env : 0.f});
+                                               live ? ubo_data_.beat_env : 0.f});
             picture  = watercolor_.output_texture();
             bindings = watercolor_.output_bindings();
+        } else {
+            double t = song_time_;
+            if (song_running_ && !exporting_)
+                t += std::min(double(song_clock_.nsecsElapsed()) * 1e-9, 0.2);
+            camera_shake_.render(rhi_, cb, {picture, bg_texture_, region, size, y_up_in_ndc_},
+                                 stage_params_, *shake_track_, t);
+            picture  = camera_shake_.output_texture();
+            bindings = camera_shake_.output_bindings();
         }
 
         if (chain[i].effects.empty()) continue;
@@ -578,6 +823,8 @@ void PreviewWidget::draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after,
             B::sampledTexture(0, B::FragmentStage, source, sampler_),
             B::uniformBuffer (1, B::FragmentStage, after.ubo),
             B::sampledTexture(2, B::FragmentStage, after.feedback, sampler_),
+            B::sampledTexture(3, B::FragmentStage, texture_b_, sampler_),
+            B::sampledTexture(4, B::FragmentStage, vor_map_a_, vor_map_sampler_),
         });
         after.bindings->create();
         after.source_id = source->globalResourceId();
@@ -597,6 +844,8 @@ void PreviewWidget::draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after,
     ubo.cinematic_zoom  = 1.f;
     ubo.cinematic_pan_x = 0.f;
     ubo.cinematic_pan_y = 0.f;
+    ubo.crossfade       = 0.f;
+    ubo.source_dim      = 0.f;
     ubo.fb_uv_offset_x  = float(region.x());
     ubo.fb_uv_offset_y  = float(region.y());
     ubo.fb_uv_scale_x   = float(region.width());
@@ -625,10 +874,12 @@ void PreviewWidget::set_exporting(bool exporting, float fps) {
     if (exporting) {   // identical simulations on every export
         stained_glass_.reset_smoke();
         watercolor_.start_over();
+        for (int i = 0; i < particle_effect_count_; ++i)
+            if (is_branches(i)) last_particle_modes_[i] = -1;
     }
     setUpdatesEnabled(!exporting);
     if (!exporting)
-        update();
+        request_frame();
 }
 
 void PreviewWidget::set_export_resolution(QSize res) {
@@ -636,7 +887,7 @@ void PreviewWidget::set_export_resolution(QSize res) {
     viewport_ar_ = (res.isValid() && res.height() > 0)
         ? float(res.width()) / float(res.height()) : image_ar_;
     ubo_data_.viewport_ar = viewport_ar_;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::dragEnterEvent(QDragEnterEvent* event) {
@@ -699,11 +950,11 @@ void PreviewWidget::mouseMoveEvent(QMouseEvent* event) {
         Camera3D& cam = (view_mode_ == ViewMode::kWorld) ? camera2_ : scene_3d_.camera;
         if (event->buttons() & Qt::LeftButton) {
             ctrl.mouse_move(event->pos(), cam);
-            update();
+            request_frame();
         }
         if (event->buttons() & Qt::RightButton) {
             ctrl.mouse_move_right(event->pos(), cam);
-            update();
+            request_frame();
         }
     }
 }
@@ -725,18 +976,18 @@ void PreviewWidget::wheelEvent(QWheelEvent* event) {
         CameraController& ctrl = (view_mode_ == ViewMode::kWorld) ? camera2_ctrl_ : camera_ctrl_;
         Camera3D& cam = (view_mode_ == ViewMode::kWorld) ? camera2_ : scene_3d_.camera;
         ctrl.wheel(float(event->angleDelta().y()) / 120.f, cam);
-        update();
+        request_frame();
     }
 }
 
 void PreviewWidget::set_render_mode(RenderMode mode) {
     mode_ = mode;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_scene_visible(bool visible) {
     scene_3d_visible_ = visible;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_scene(Scene3D scene) {
@@ -755,7 +1006,7 @@ void PreviewWidget::set_scene(Scene3D scene) {
     }
     scene_3d_dirty_ = true;
     rt_scene_dirty_ = true;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::add_scene_object(const Scene3D& scene, int object_id) {
@@ -769,7 +1020,7 @@ void PreviewWidget::add_scene_object(const Scene3D& scene, int object_id) {
     pending_ops_.push_back({PendingOp::Type::Add, object_id, scene});
     scene_3d_dirty_ = true;
     rt_scene_dirty_ = true;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::remove_scene_object(int object_id) {
@@ -783,7 +1034,7 @@ void PreviewWidget::remove_scene_object(int object_id) {
     if (selected_object_id_ == object_id) selected_object_id_ = -1;
     scene_3d_dirty_ = true;
     rt_scene_dirty_ = true;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::clear_all_objects() {
@@ -792,7 +1043,7 @@ void PreviewWidget::clear_all_objects() {
     selected_object_id_ = -1;
     scene_3d_dirty_     = true;
     rt_scene_dirty_     = true;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_selected_object(int object_id) {
@@ -805,7 +1056,7 @@ void PreviewWidget::set_object_visible(int object_id, bool visible) {
             gm.visible = visible;
     }
     rt_scene_dirty_ = true;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_selected_light(int idx) {
@@ -823,7 +1074,7 @@ void PreviewWidget::set_object_transform(const Transform3D& t) {
             gm.transform = t;
     }
     rt_scene_dirty_ = true;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_mesh_material(int idx, const Material3D& mat) {
@@ -835,7 +1086,7 @@ void PreviewWidget::set_mesh_material(int idx, const Material3D& mat) {
         }
     }
     rt_scene_dirty_ = true;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_mesh_flat_shading(int object_id, bool flat) {
@@ -852,19 +1103,19 @@ void PreviewWidget::set_mesh_flat_shading(int object_id, bool flat) {
     if (changed) {
         scene_3d_dirty_ = true;
         rt_scene_dirty_ = true;
-        update();
+        request_frame();
     }
 }
 
 void PreviewWidget::set_particle_effects(const std::vector<ParticleParams>& effects) {
     pending_particle_effects_ = effects;
     pending_particle_effects_valid_ = true;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_key_light(const Light3D& light) {
     scene_3d_.light = light;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_fill_light(const Light3D& light) {
@@ -877,7 +1128,7 @@ void PreviewWidget::set_fill_light(const Light3D& light) {
     ubo_3d_.light2_color[1] = light.color.y();
     ubo_3d_.light2_color[2] = light.color.z();
     ubo_3d_.light2_color[3] = light.intensity * (1.f + effect_3d_.fill_light_intensity);
-    update();
+    request_frame();
 }
 
 void PreviewWidget::set_ambient_light(QVector3D color, float intensity) {
@@ -885,12 +1136,16 @@ void PreviewWidget::set_ambient_light(QVector3D color, float intensity) {
     ubo_3d_.ambient[1] = color.y();
     ubo_3d_.ambient[2] = color.z();
     ubo_3d_.ambient[3] = intensity;
-    update();
+    request_frame();
 }
 
 void PreviewWidget::releaseResources() {
+    release_fences();
     cleanup();
+    delete texture_;    texture_   = nullptr;
+    delete texture_b_;  texture_b_ = nullptr;
     stained_glass_.release();
+    camera_shake_.release();
     watercolor_.release();
     rhi_ = nullptr;
 }
@@ -931,6 +1186,16 @@ void PreviewWidget::init_3d_resources(QRhiCommandBuffer* cb) {
     if (particles_supported_) {
         init_particle_resources(cb);
         init_raytrace_resources(cb);
+
+        // cleanup() (via cleanup_particle_resources) zeroed particle_effect_count_
+        // and freed every per-slot resource. init_particle_resources only rebuilds
+        // slot 0 and the shared pipelines, so the active effect configuration must
+        // be re-applied. Re-arm the pending effects (retained across cleanup) so the
+        // next render restores them. Without this, any render-target resize — most
+        // notably setFixedColorBufferSize() at export start, or an export
+        // resolution/aspect-ratio change — permanently drops all particle systems.
+        if (!pending_particle_effects_.empty())
+            pending_particle_effects_valid_ = true;
     }
 
     // Mark scene dirty so the pending_ops_ queue (or context-restore GPU rebuild)
@@ -949,7 +1214,7 @@ void PreviewWidget::set_particle_budget_bytes(qint64 bytes) {
     if (count < kParticleGroup) count = kParticleGroup;
     if (int(count) == max_particles_) return;
     pending_max_particles_ = int(count);
-    update();
+    request_frame();
 }
 
 void PreviewWidget::init_particle_slot(int slot, QRhiCommandBuffer* cb) {
@@ -976,6 +1241,8 @@ void PreviewWidget::init_particle_slot(int slot, QRhiCommandBuffer* cb) {
 }
 
 void PreviewWidget::cleanup_particle_slot(int slot) {
+    delete branches_[slot].bindings;             branches_[slot].bindings              = nullptr;
+    delete branches_[slot].segments;             branches_[slot].segments              = nullptr;
     delete particle_compute_bindings_arr_[slot]; particle_compute_bindings_arr_[slot] = nullptr;
     delete particle_render_bindings_arr_[slot];  particle_render_bindings_arr_[slot]  = nullptr;
     delete particle_render_ubos_[slot];          particle_render_ubos_[slot]           = nullptr;
@@ -1003,6 +1270,71 @@ void PreviewWidget::rebuild_particle_slot_bindings(int slot) {
             1, QRhiShaderResourceBinding::VertexStage, particle_render_ubos_[slot]),
     });
     particle_render_bindings_arr_[slot]->create();
+
+    rebuild_branch_bindings(slot);
+}
+
+void PreviewWidget::rebuild_branch_bindings(int slot) {
+    using B = QRhiShaderResourceBinding;
+    Branches& b = branches_[slot];
+    if (!b.segments) {
+        b.segments = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::StorageBuffer,
+                                     quint32(BranchGrower::kMaxSegments * sizeof(BranchGrower::Segment)));
+        b.segments->create();
+    }
+    delete b.bindings;
+    b.bindings = rhi_->newShaderResourceBindings();
+    b.bindings->setBindings({
+        B::uniformBuffer  (0, B::ComputeStage, particle_compute_ubos_[slot]),
+        B::bufferLoadStore(1, B::ComputeStage, particle_ssbos_[slot]),
+        B::bufferLoad     (2, B::ComputeStage, b.segments),
+    });
+    b.bindings->create();
+}
+
+void PreviewWidget::grow_branches(int slot, ParticleComputeUBO& c, bool restart,
+                                  QRhiResourceUpdateBatch* batch) {
+    const auto& pp = particle_effects_[slot];
+    Branches&   b  = branches_[slot];
+    if (restart) {
+        b.grower.reset();
+        b.clock.invalidate();
+        particle_elapsed_arr_[slot] = 0.f;
+        particle_write_heads_[slot] = 0;
+    }
+    const float dt      = step_seconds(b.clock);
+    const float history = std::max(pp.lifetime_max, 0.2f);
+    const float radius  = pp.lorenz_scale * 25.f;
+    const bool  live    = music_is_live();
+    particle_elapsed_arr_[slot] += dt;
+
+    b.grower.step(dt, {pp.speed_max, pp.speed_min, history, pp.audio_react,
+                       {c.emitter_dir[0], c.emitter_dir[1], c.emitter_dir[2]}, pp.spread},
+                  live ? BranchGrower::Music{ubo_data_.rms, ubo_data_.bass, ubo_data_.treble,
+                                             ubo_data_.beat_env}
+                       : BranchGrower::Music{});
+    // Density counts for a 256K buffer; larger particle budgets fill in proportionally.
+    const float    per_length = pp.spawn_rate * 0.55f * float(max_particles_) / float(1 << 18);
+    const uint32_t spawn_n    = b.grower.assign_points(per_length, uint32_t(max_particles_), history);
+    const auto&    segments   = b.grower.segments();
+    if (spawn_n > 0)
+        batch->updateDynamicBuffer(b.segments, 0,
+                                   quint32(segments.size() * sizeof(BranchGrower::Segment)),
+                                   segments.data());
+
+    c.write_head  = particle_write_heads_[slot];
+    c.spawn_count = spawn_n;
+    particle_write_heads_[slot] = (c.write_head + spawn_n) % uint32_t(max_particles_);
+    c.speed[2]  = dt;
+    c.speed[3]  = particle_elapsed_arr_[slot];
+    c.fluid0[0] = radius;
+    c.fluid0[1] = pp.field_strength;
+    c.fluid0[2] = pp.noise_freq;
+    c.fluid0[3] = history;
+    c.fluid1[0] = b.grower.level() * pp.audio_react;
+    c.fluid1[1] = b.grower.kick() * pp.audio_react;
+    c.fluid1[2] = restart ? 1.f : 0.f;
+    c.fluid1[3] = float(segments.size());
 }
 
 void PreviewWidget::rebuild_fluid_slot_bindings(int slot) {
@@ -1074,6 +1406,24 @@ void PreviewWidget::init_particle_resources(QRhiCommandBuffer* cb) {
     blend.dstAlpha = QRhiGraphicsPipeline::OneMinusSrcAlpha;
     particle_pipeline_->setTargetBlends({blend});
     particle_pipeline_->create();
+
+    branches_compute_ = rhi_->newComputePipeline();
+    branches_compute_->setShaderStage({QRhiShaderStage::Compute, load_shader("branches.comp.qsb")});
+    branches_compute_->setShaderResourceBindings(branches_[0].bindings);
+    branches_compute_->create();
+
+    branches_pipeline_ = rhi_->newGraphicsPipeline();
+    branches_pipeline_->setShaderStages({
+        {QRhiShaderStage::Vertex,   load_shader("branches.vert.qsb")},
+        {QRhiShaderStage::Fragment, load_shader("branches.frag.qsb")},
+    });
+    branches_pipeline_->setVertexInputLayout({});
+    branches_pipeline_->setShaderResourceBindings(particle_render_bindings_arr_[0]);
+    branches_pipeline_->setRenderPassDescriptor(scene_3d_rp_desc_);
+    branches_pipeline_->setDepthTest(true);
+    branches_pipeline_->setDepthWrite(false);
+    branches_pipeline_->setTargetBlends({blend});
+    branches_pipeline_->create();
 
     // Mode-27 oil billboard: extra UBO carries live colour-picker values.
     fluid_billboard_ubo_ = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
@@ -1482,6 +1832,8 @@ void PreviewWidget::cleanup_particle_resources() {
     delete fluid_billboard_bindings_; fluid_billboard_bindings_ = nullptr;
     delete fluid_billboard_ubo_;      fluid_billboard_ubo_      = nullptr;
     delete particle_pipeline_;        particle_pipeline_        = nullptr;
+    delete branches_pipeline_;        branches_pipeline_        = nullptr;
+    delete branches_compute_;         branches_compute_         = nullptr;
     delete particle_compute_;         particle_compute_         = nullptr;
     for (int i = 0; i < kMaxParticleEffects; ++i)
         cleanup_particle_slot(i);
@@ -1646,6 +1998,7 @@ void PreviewWidget::cleanup_frustum_resources() {
 }
 
 void PreviewWidget::cleanup_3d() {
+    cleanup_floor_mesh();
     cleanup_raytrace_resources();
     cleanup_particle_resources();
     cleanup_frustum_resources();
@@ -1881,12 +2234,27 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         cb->resourceUpdate(upload_batch);
         image_dirty_ = false;
     }
+    if (image_b_dirty_ && !pending_image_b_.isNull()) {
+        auto* upload_batch_b = rhi_->nextResourceUpdateBatch();
+        upload_image_b_if_dirty(upload_batch_b);
+        cb->resourceUpdate(upload_batch_b);
+    }
+
+    run_voronoi_compute(cb);
 
     // When an image is loaded, render it letterboxed into scene_texture_ then
     // copy to bg_texture_ before the 3D pass overwrites scene_texture_.
     if (has_image()) {
         auto* pre_batch = rhi_->nextResourceUpdateBatch();
-        pre_batch->updateDynamicBuffer(uniform_buffer_, 0, sizeof(EffectUBO), &ubo_data_);
+        // Camera view runs the effects (and cinematic move) on the whole scene in Pass 2,
+        // so the background must stay clean here. World view has no Pass 2.
+        EffectUBO pre_ubo = is_world_view ? main_pass_ubo() : background_ubo();
+        if (!is_world_view) {
+            pre_ubo.cinematic_zoom  = 1.f;
+            pre_ubo.cinematic_pan_x = 0.f;
+            pre_ubo.cinematic_pan_y = 0.f;
+        }
+        pre_batch->updateDynamicBuffer(uniform_buffer_, 0, sizeof(EffectUBO), &pre_ubo);
         cb->beginPass(scene_rt_, QColor(0, 0, 0), {1.0f, 0}, pre_batch);
         cb->setGraphicsPipeline(pipeline_);
         cb->setViewport({0.f, 0.f, float(scene_size.width()), float(scene_size.height())});
@@ -1954,7 +2322,9 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
             const auto& pp = particle_effects_[ei];
             if (!pp.enabled) continue;
 
-            particle_elapsed_arr_[ei] += kDt;
+            const bool branches = is_branches(ei);
+            const bool restart  = last_particle_modes_[ei] != pp.mode;
+            if (!branches) particle_elapsed_arr_[ei] += kDt;
             const bool fluid = (pp.mode == 27) && (ei == fluid_effect_slot_);
 
             if (fluid && last_particle_modes_[ei] != 27) {
@@ -2003,8 +2373,9 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
             c.spawn_count   = spawn_n;
             c.mode          = uint32_t(pp.mode);
             c.max_particles = uint32_t(max_particles_);
-            particle_write_heads_[ei] = (particle_write_heads_[ei] + spawn_n)
-                                        % uint32_t(max_particles_);
+            if (!branches)
+                particle_write_heads_[ei] = (particle_write_heads_[ei] + spawn_n)
+                                            % uint32_t(max_particles_);
 
             if (fluid) {
                 c.fluid0[0] = 1.5f; c.fluid0[1] = 10.0f;
@@ -2014,6 +2385,7 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
                 c.field[0]  = 0.08f;
             }
 
+            if (branches) grow_branches(ei, c, restart, batch);
             batch->updateDynamicBuffer(particle_compute_ubos_[ei], 0,
                                        sizeof(ParticleComputeUBO), &c);
 
@@ -2058,8 +2430,9 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         cb->beginComputePass(batch);
         for (int ei = 0; ei < particle_effect_count_; ++ei) {
             if (!particle_effects_[ei].enabled) continue;
-            cb->setComputePipeline(particle_compute_);
-            cb->setShaderResources(particle_compute_bindings_arr_[ei]);
+            cb->setComputePipeline(is_branches(ei) ? branches_compute_ : particle_compute_);
+            cb->setShaderResources(is_branches(ei) ? branches_[ei].bindings
+                                                   : particle_compute_bindings_arr_[ei]);
             cb->dispatch(max_particles_ / kParticleGroup, 1, 1);
 
             if (particle_effects_[ei].mode == 27 && ei == fluid_effect_slot_ && fluid_predict_) {
@@ -2128,7 +2501,7 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
                 cb->setGraphicsPipeline(fluid_billboard_pipeline_);
                 cb->setShaderResources(fluid_billboard_bindings_);
             } else {
-                cb->setGraphicsPipeline(particle_pipeline_);
+                cb->setGraphicsPipeline(is_branches(ei) ? branches_pipeline_ : particle_pipeline_);
                 cb->setShaderResources(particle_render_bindings_arr_[ei]);
             }
             cb->draw(6, max_particles_);
@@ -2226,6 +2599,8 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         fx_ubo.pan_x       = 0.f;
         fx_ubo.pan_y       = 0.f;
         fx_ubo.zoom_scale  = 1.f;
+        fx_ubo.crossfade   = 0.f;  // this pass samples the composite, not the sources
+        fx_ubo.source_dim  = 0.f;
         auto* cap_batch = rhi_->nextResourceUpdateBatch();
         cap_batch->copyTexture(scene_3d_cap_, scene_texture_);
         cap_batch->updateDynamicBuffer(uniform_buffer_3d_fx_, 0, sizeof(EffectUBO), &fx_ubo);
@@ -2468,6 +2843,95 @@ void PreviewWidget::build_bvh() {
     rt_triangles_ = std::move(sorted);
 }
 
+// ── Environment ───────────────────────────────────────────────────────────────
+
+void PreviewWidget::set_environment(const EnvironmentParams& env) {
+    env_params_ = env;
+    rt_frame_   = 0;  // reset accumulation — scene content changed
+    request_frame();
+}
+
+void PreviewWidget::clear_environment() {
+    env_params_  = EnvironmentParams{};
+    cloud_time_  = 0.f;
+    cloud_off_x_ = 0.f;
+    cloud_off_y_ = 0.f;
+    rt_frame_    = 0;
+    request_frame();
+}
+
+static constexpr float kFloorHalfExtent = 500.f;
+
+void PreviewWidget::init_floor_mesh(QRhiCommandBuffer* cb) {
+    if (!rhi_ || !fft_ssbo_ || ubo_stride_3d_ == 0) return;
+
+    // Dynamic VBO: allows Y position to be updated without buffer recreation.
+    floor_vbuf_ = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer,
+                                  4 * qint64(sizeof(Vertex3D)));
+    floor_vbuf_->create();
+
+    // Static index buffer — two triangles, never changes.
+    const uint32_t idx[6] = {0, 1, 2,  0, 2, 3};
+    floor_ibuf_ = rhi_->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::IndexBuffer,
+                                  sizeof(idx));
+    floor_ibuf_->create();
+
+    // Dedicated UBO (1 slot, same stride as per-mesh UBOs) for the floor material.
+    floor_mesh_ubo_ = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
+                                      ubo_stride_3d_);
+    floor_mesh_ubo_->create();
+
+    // Bindings compatible with pipeline_3d_ (same layout: dynamic-offset UBO at
+    // slot 0, FFT SSBO at slot 1).
+    delete floor_bindings_3d_;
+    floor_bindings_3d_ = rhi_->newShaderResourceBindings();
+    floor_bindings_3d_->setBindings({
+        QRhiShaderResourceBinding::uniformBufferWithDynamicOffset(
+            0,
+            QRhiShaderResourceBinding::VertexStage |
+            QRhiShaderResourceBinding::FragmentStage,
+            floor_mesh_ubo_,
+            sizeof(Scene3DUBO)),
+        QRhiShaderResourceBinding::bufferLoad(
+            1,
+            QRhiShaderResourceBinding::VertexStage,
+            fft_ssbo_),
+    });
+    floor_bindings_3d_->create();
+
+    auto* batch = rhi_->nextResourceUpdateBatch();
+    batch->uploadStaticBuffer(floor_ibuf_, idx);
+    // Initial VBO upload with Y=0; updated in render_raytrace when floor Y changes.
+    const float E = kFloorHalfExtent;
+    const Vertex3D verts[4] = {
+        {-E, 0.f, -E,  0.f, 1.f, 0.f,  0.f, 0.f},
+        { E, 0.f, -E,  0.f, 1.f, 0.f,  1.f, 0.f},
+        { E, 0.f,  E,  0.f, 1.f, 0.f,  1.f, 1.f},
+        {-E, 0.f,  E,  0.f, 1.f, 0.f,  0.f, 1.f},
+    };
+    batch->updateDynamicBuffer(floor_vbuf_, 0, sizeof(verts), verts);
+    cb->resourceUpdate(batch);
+
+    floor_mesh_y_     = 0.f;
+    floor_mesh_valid_ = true;
+}
+
+// Writes updated floor Y vertices into an existing resource-update batch.
+// Called from render_raytrace() when floor_y changes.
+void PreviewWidget::rebuild_floor_mesh(float y_pos) {
+    floor_mesh_y_ = y_pos;
+    // Actual GPU upload is done in render_raytrace() via the scene_batch so we
+    // stay within a valid resource update window.
+}
+
+void PreviewWidget::cleanup_floor_mesh() {
+    delete floor_bindings_3d_; floor_bindings_3d_ = nullptr;
+    delete floor_mesh_ubo_;    floor_mesh_ubo_    = nullptr;
+    delete floor_ibuf_;        floor_ibuf_        = nullptr;
+    delete floor_vbuf_;        floor_vbuf_        = nullptr;
+    floor_mesh_valid_ = false;
+}
+
 void PreviewWidget::init_raytrace_resources(QRhiCommandBuffer* cb) {
     const QSize fb_size = renderTarget()->pixelSize();
 
@@ -2598,6 +3062,8 @@ void PreviewWidget::init_raytrace_resources(QRhiCommandBuffer* cb) {
 
     rt_scene_dirty_ = true;
     rt_frame_       = 0;
+
+    init_floor_mesh(cb);
 }
 
 void PreviewWidget::cleanup_raytrace_resources() {
@@ -2772,25 +3238,19 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
         cb->resourceUpdate(upload_batch);
         image_dirty_ = false;
     }
+    if (image_b_dirty_ && !pending_image_b_.isNull()) {
+        auto* upload_batch_b = rhi_->nextResourceUpdateBatch();
+        upload_image_b_if_dirty(upload_batch_b);
+        cb->resourceUpdate(upload_batch_b);
+    }
+
+    run_voronoi_compute(cb);
 
     // Background pass: position the image (pan/zoom/letterbox/cinematic) without
     // applying any screen-space effects. Effects are deferred until after the RT
     // composite so that warp, trails, and color grading cover the full scene.
     if (has_image()) {
-        EffectUBO bg_ubo{};
-        bg_ubo.image_ar        = ubo_data_.image_ar;
-        bg_ubo.viewport_ar     = ubo_data_.viewport_ar;
-        bg_ubo.pan_x           = ubo_data_.pan_x;
-        bg_ubo.pan_y           = ubo_data_.pan_y;
-        bg_ubo.zoom_scale      = ubo_data_.zoom_scale;
-        bg_ubo.warp_scale      = 1.f;
-        bg_ubo.cinematic_zoom  = ubo_data_.cinematic_zoom;
-        bg_ubo.cinematic_pan_x = ubo_data_.cinematic_pan_x;
-        bg_ubo.cinematic_pan_y = ubo_data_.cinematic_pan_y;
-        bg_ubo.fb_uv_offset_x  = ubo_data_.fb_uv_offset_x;
-        bg_ubo.fb_uv_offset_y  = ubo_data_.fb_uv_offset_y;
-        bg_ubo.fb_uv_scale_x   = ubo_data_.fb_uv_scale_x;
-        bg_ubo.fb_uv_scale_y   = ubo_data_.fb_uv_scale_y;
+        const EffectUBO bg_ubo = background_ubo();
         auto* pre_batch = rhi_->nextResourceUpdateBatch();
         pre_batch->updateDynamicBuffer(uniform_buffer_, 0, sizeof(EffectUBO), &bg_ubo);
         cb->beginPass(scene_rt_, QColor(0, 0, 0), {1.0f, 0}, pre_batch);
@@ -2846,8 +3306,10 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
         rt_scene_dirty_ = false;
     }
 
-    // Select the active camera based on view mode.
-    const bool is_world_view = (view_mode_ == ViewMode::kWorld);
+    // Select the active camera based on view mode. During export, always render
+    // camera 1's perspective (ignore the tab selection) so particles — which are
+    // only simulated/drawn in the Camera-view branch — are present in the video.
+    const bool is_world_view = (view_mode_ == ViewMode::kWorld) && !exporting_;
     const Camera3D& active_cam = is_world_view ? camera2_ : scene_3d_.camera;
     const float cam_dist = std::max(active_cam.distance, 0.1f);
     const float fov_y    = is_world_view ? camera2_.fov_y : camera1_fov_;
@@ -2905,11 +3367,89 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
 
     rt_ubo_data_.ctrl[2] = rt_frame_++;
 
-    // Dark blue sky default.
+    // Dark blue sky default (used when env is disabled).
     rt_ubo_data_.sky_col[0] = 0.02f;
     rt_ubo_data_.sky_col[1] = 0.03f;
     rt_ubo_data_.sky_col[2] = 0.08f;
     rt_ubo_data_.sky_col[3] = 1.f;
+
+    // ── Environment params ────────────────────────────────────────────────
+    static constexpr float kDegToRad = 3.14159265f / 180.f;
+
+    if (env_params_.active) {
+        const auto& sky = env_params_.sky;
+        const auto& cld = env_params_.clouds;
+        const auto& flo = env_params_.floor;
+
+        rt_ubo_data_.env_flags[0] = 1;
+        rt_ubo_data_.env_flags[1] = flo.enabled ? 1 : 0;
+        rt_ubo_data_.env_flags[2] = cld.enabled ? 1 : 0;
+        rt_ubo_data_.env_flags[3] = 0;
+
+        // Sun direction from elevation + azimuth.
+        float el  = sky.sun_elevation * kDegToRad;
+        float az  = sky.sun_azimuth   * kDegToRad;
+        rt_ubo_data_.sun_dir[0] =  std::sin(az) * std::cos(el);
+        rt_ubo_data_.sun_dir[1] =  std::sin(el);
+        rt_ubo_data_.sun_dir[2] = -std::cos(az) * std::cos(el);
+        rt_ubo_data_.sun_dir[3] = sky.sun_intensity;
+
+        rt_ubo_data_.sky_params[0] = sky.turbidity;
+        rt_ubo_data_.sky_params[1] = 0.1f;  // ground albedo (reserved)
+        rt_ubo_data_.sky_params[2] = sky.exposure;
+        // cos(angular radius): rays within this cone are drawn as the sun disc.
+        rt_ubo_data_.sky_params[3] = std::cos(sky.sun_disk_degrees * kDegToRad);
+
+        rt_ubo_data_.sky_zenith[0]  = sky.zenith_r;
+        rt_ubo_data_.sky_zenith[1]  = sky.zenith_g;
+        rt_ubo_data_.sky_zenith[2]  = sky.zenith_b;
+        rt_ubo_data_.sky_zenith[3]  = 0.f;
+        rt_ubo_data_.sky_horizon[0] = sky.horizon_r;
+        rt_ubo_data_.sky_horizon[1] = sky.horizon_g;
+        rt_ubo_data_.sky_horizon[2] = sky.horizon_b;
+        rt_ubo_data_.sky_horizon[3] = 0.f;
+
+        // Audio automation: coverage and density pulse with RMS.
+        const float rms      = ubo_3d_.audio[0];
+        const float eff_cov  = std::clamp(cld.coverage + cld.coverage_auto * rms, 0.f, 1.f);
+        const float eff_dens = std::clamp(cld.density  + cld.density_auto  * rms, 0.f, 8.f);
+
+        rt_ubo_data_.cloud_params[0] = eff_cov;
+        rt_ubo_data_.cloud_params[1] = eff_dens;
+        rt_ubo_data_.cloud_params[2] = cld.absorption;
+        rt_ubo_data_.cloud_params[3] = cld.anisotropy_g;
+        rt_ubo_data_.cloud_alt[0]    = cld.base_altitude;
+        rt_ubo_data_.cloud_alt[1]    = cld.top_altitude;
+        rt_ubo_data_.cloud_alt[2]    = cld.scale;
+        // cloud_alt[3] = cloud_color.b, written below with cloud_wind
+
+        // Accumulate wind offset in noise space so changing wind_x changes rate,
+        // not the instantaneous position (fixes back-and-forth on slider adjust).
+        const float dt = 1.f / 60.f;
+        cloud_off_x_ += cld.wind_x * dt;
+        cloud_off_y_ += cld.wind_y * dt;
+        rt_ubo_data_.cloud_wind[0]   = cloud_off_x_;     // accumulated noise-space offset
+        rt_ubo_data_.cloud_wind[1]   = cloud_off_y_;
+        rt_ubo_data_.cloud_wind[2]   = cld.cloud_color_r;
+        rt_ubo_data_.cloud_wind[3]   = cld.cloud_color_g;
+        rt_ubo_data_.cloud_alt[3]    = cld.cloud_color_b;
+
+        rt_ubo_data_.floor_params[0] = flo.y_pos;
+        rt_ubo_data_.floor_params[1] = flo.tile_scale;
+        rt_ubo_data_.floor_params[2] = flo.roughness;
+        rt_ubo_data_.floor_params[3] = flo.metallic;
+        rt_ubo_data_.floor_albedo[0] = flo.albedo_r;
+        rt_ubo_data_.floor_albedo[1] = flo.albedo_g;
+        rt_ubo_data_.floor_albedo[2] = flo.albedo_b;
+        rt_ubo_data_.floor_albedo[3] = 0.f;
+
+        cloud_time_ += 1.f / 60.f;  // advance wind by one frame
+    } else {
+        rt_ubo_data_.env_flags[0] = 0;
+        rt_ubo_data_.env_flags[1] = 0;
+        rt_ubo_data_.env_flags[2] = 0;
+        rt_ubo_data_.env_flags[3] = 0;
+    }
 
     auto* batch = rhi_->nextResourceUpdateBatch();
     batch->updateDynamicBuffer(rt_ubo_, 0, sizeof(RtUBO), &rt_ubo_data_);
@@ -2996,7 +3536,9 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
                 const auto& pp = particle_effects_[ei];
                 if (!pp.enabled) continue;
 
-                particle_elapsed_arr_[ei] += kDt;
+                const bool branches = is_branches(ei);
+                const bool restart  = last_particle_modes_[ei] != pp.mode;
+                if (!branches) particle_elapsed_arr_[ei] += kDt;
                 const bool fluid = (pp.mode == 27) && (ei == fluid_effect_slot_);
                 if (fluid && last_particle_modes_[ei] != 27) {
                     fluid_fill_remaining_     = max_particles_ / 4;
@@ -3043,8 +3585,9 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
                 c.spawn_count   = spawn_n;
                 c.mode          = uint32_t(pp.mode);
                 c.max_particles = uint32_t(max_particles_);
-                particle_write_heads_[ei] = (particle_write_heads_[ei] + spawn_n)
-                                            % uint32_t(max_particles_);
+                if (!branches)
+                    particle_write_heads_[ei] = (particle_write_heads_[ei] + spawn_n)
+                                                % uint32_t(max_particles_);
 
                 if (fluid) {
                     c.fluid0[0] = 1.5f; c.fluid0[1] = 10.0f;
@@ -3054,6 +3597,7 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
                     c.field[0]  = 0.08f;
                 }
 
+                if (branches) grow_branches(ei, c, restart, ptl_batch);
                 ptl_batch->updateDynamicBuffer(particle_compute_ubos_[ei], 0,
                                                sizeof(ParticleComputeUBO), &c);
                 ParticleRenderUBO pru{};
@@ -3069,14 +3613,54 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
         auto* mesh_batch = rhi_->nextResourceUpdateBatch();
         upload_mesh_ubos(mesh_batch, view, proj, cam_pos);
 
+        // Floor depth mesh: update VBO/UBO each frame so particles depth-test correctly.
+        const bool draw_floor = env_params_.active && env_params_.floor.enabled
+                                && pipeline_3d_ && floor_bindings_3d_
+                                && floor_vbuf_ && floor_ibuf_ && floor_mesh_ubo_;
+        if (draw_floor) {
+            // Update VBO when floor Y position changes.
+            if (floor_mesh_y_ != env_params_.floor.y_pos) {
+                const float E = kFloorHalfExtent;
+                const float y = env_params_.floor.y_pos;
+                const Vertex3D fverts[4] = {
+                    {-E, y, -E,  0.f, 1.f, 0.f,  0.f, 0.f},
+                    { E, y, -E,  0.f, 1.f, 0.f,  1.f, 0.f},
+                    { E, y,  E,  0.f, 1.f, 0.f,  1.f, 1.f},
+                    {-E, y,  E,  0.f, 1.f, 0.f,  0.f, 1.f},
+                };
+                mesh_batch->updateDynamicBuffer(floor_vbuf_, 0, sizeof(fverts), fverts);
+                floor_mesh_y_ = y;
+            }
+            // Upload floor UBO with current camera matrices and floor material.
+            Scene3DUBO fubo = ubo_3d_;
+            const float* vd = view.constData(); std::copy(vd, vd + 16, fubo.view);
+            const float* pd = proj.constData(); std::copy(pd, pd + 16, fubo.proj);
+            QMatrix4x4 fmodel; fmodel.setToIdentity();
+            const float* md = fmodel.constData(); std::copy(md, md + 16, fubo.model);
+            fubo.camera_pos[0] = cam_pos.x();
+            fubo.camera_pos[1] = cam_pos.y();
+            fubo.camera_pos[2] = cam_pos.z();
+            fubo.camera_pos[3] = 0.f;
+            fubo.albedo[0] = env_params_.floor.albedo_r;
+            fubo.albedo[1] = env_params_.floor.albedo_g;
+            fubo.albedo[2] = env_params_.floor.albedo_b;
+            fubo.albedo[3] = 1.f;
+            fubo.material[0] = env_params_.floor.metallic;
+            fubo.material[1] = env_params_.floor.roughness;
+            fubo.material[2] = 1.f;
+            fubo.material[3] = 0.f;
+            mesh_batch->updateDynamicBuffer(floor_mesh_ubo_, 0, sizeof(Scene3DUBO), &fubo);
+        }
+
         cb->resourceUpdate(ptl_batch);
 
         if (any_particles) {
             cb->beginComputePass(nullptr);
             for (int ei = 0; ei < particle_effect_count_; ++ei) {
                 if (!particle_effects_[ei].enabled) continue;
-                cb->setComputePipeline(particle_compute_);
-                cb->setShaderResources(particle_compute_bindings_arr_[ei]);
+                cb->setComputePipeline(is_branches(ei) ? branches_compute_ : particle_compute_);
+                cb->setShaderResources(is_branches(ei) ? branches_[ei].bindings
+                                                       : particle_compute_bindings_arr_[ei]);
                 cb->dispatch(max_particles_ / kParticleGroup, 1, 1);
             }
             cb->endComputePass();
@@ -3100,6 +3684,19 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
             cb->setViewport({0.f, 0.f, float(scene_size.width()), float(scene_size.height())});
             cb->setShaderResources(bg_blit_bindings_);
             cb->draw(6);
+        }
+
+        // Floor raster depth prepass: writes the floor plane into the depth buffer
+        // so that particles are correctly occluded by the floor. The RT blit step
+        // below will overwrite the floor colour pixels with the path-traced result.
+        if (draw_floor) {
+            cb->setGraphicsPipeline(pipeline_3d_);
+            cb->setViewport({0.f, 0.f, float(scene_size.width()), float(scene_size.height())});
+            QRhiCommandBuffer::DynamicOffset floorOff{0, 0u};
+            cb->setShaderResources(floor_bindings_3d_, 1, &floorOff);
+            QRhiCommandBuffer::VertexInput fvi{floor_vbuf_, 0};
+            cb->setVertexInput(0, 1, &fvi, floor_ibuf_, 0, QRhiCommandBuffer::IndexUInt32);
+            cb->drawIndexed(6);
         }
 
         if (pipeline_3d_ && !gpu_meshes_.empty() && scene_3d_visible_) {
@@ -3134,7 +3731,7 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
                     cb->setGraphicsPipeline(fluid_billboard_pipeline_);
                     cb->setShaderResources(fluid_billboard_bindings_);
                 } else {
-                    cb->setGraphicsPipeline(particle_pipeline_);
+                    cb->setGraphicsPipeline(is_branches(ei) ? branches_pipeline_ : particle_pipeline_);
                     cb->setShaderResources(particle_render_bindings_arr_[ei]);
                 }
                 cb->draw(6, max_particles_);
@@ -3162,12 +3759,16 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
     // screen. Set image_ar == viewport_ar so the letterbox logic is a no-op.
     if (rt_post_effects_bindings_) {
         const float scene_ar = float(scene_size.width()) / float(scene_size.height());
+        time_ += 1.f / 60.f;   // time-based effects (glitch, grain, bad TV) animate here too
+        ubo_data_.time = time_;
         EffectUBO post_ubo    = main_pass_ubo();
         post_ubo.image_ar     = scene_ar;
         post_ubo.viewport_ar  = scene_ar;
         post_ubo.pan_x        = 0.f;
         post_ubo.pan_y        = 0.f;
         post_ubo.zoom_scale   = 1.f;
+        post_ubo.crossfade    = 0.f;  // samples the composite, not the sources
+        post_ubo.source_dim   = 0.f;
         auto* fx_batch = rhi_->nextResourceUpdateBatch();
         fx_batch->updateDynamicBuffer(uniform_buffer_3d_fx_, 0, sizeof(EffectUBO), &post_ubo);
         cb->beginPass(scene_rt_, QColor(0, 0, 0), {1.0f, 0}, fx_batch);
@@ -3198,7 +3799,9 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
 
 void PreviewWidget::cleanup() {
     cleanup_3d();
+    cleanup_voronoi_resources();
     stained_glass_.release_frame_resources();
+    camera_shake_.release_frame_resources();
     watercolor_.release_frame_resources();
     delete bindings_3d_fx_;      bindings_3d_fx_      = nullptr;
     delete scene_3d_cap_;        scene_3d_cap_        = nullptr;
@@ -3220,10 +3823,13 @@ void PreviewWidget::cleanup() {
     delete uniform_buffer_3d_fx_;  uniform_buffer_3d_fx_   = nullptr;
     delete uniform_buffer_;        uniform_buffer_         = nullptr;
     delete sampler_;             sampler_             = nullptr;
-    delete texture_;             texture_             = nullptr;
 }
 
 void PreviewWidget::rebuild_bindings() {
+    for (AfterStage& after : after_stage_) {   // they sample texture_b_; recreated on use
+        delete after.bindings;
+        after.bindings = nullptr;
+    }
     delete bindings_;
     bindings_ = rhi_->newShaderResourceBindings();
     bindings_->setBindings({
@@ -3233,9 +3839,14 @@ void PreviewWidget::rebuild_bindings() {
             1, QRhiShaderResourceBinding::FragmentStage, uniform_buffer_),
         QRhiShaderResourceBinding::sampledTexture(
             2, QRhiShaderResourceBinding::FragmentStage, feedback_texture_, sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            3, QRhiShaderResourceBinding::FragmentStage, texture_b_, sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            4, QRhiShaderResourceBinding::FragmentStage, vor_map_a_, vor_map_sampler_),
     });
     bindings_->create();
     rebuild_rt_post_bindings();
+    rebuild_voronoi_seed_bindings();  // seed compute samples texture_ (recreated on image load)
 }
 
 void PreviewWidget::rebuild_rt_post_bindings() {
@@ -3249,8 +3860,172 @@ void PreviewWidget::rebuild_rt_post_bindings() {
             1, QRhiShaderResourceBinding::FragmentStage, uniform_buffer_3d_fx_),
         QRhiShaderResourceBinding::sampledTexture(
             2, QRhiShaderResourceBinding::FragmentStage, feedback_texture_, sampler_),
+        // crossfade is forced to 0 in this pass's UBO, so texture_b_ is bound
+        // only to satisfy the shader's binding layout (its sample is discarded).
+        QRhiShaderResourceBinding::sampledTexture(
+            3, QRhiShaderResourceBinding::FragmentStage, texture_b_, sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            4, QRhiShaderResourceBinding::FragmentStage, vor_map_a_, vor_map_sampler_),
     });
     rt_post_effects_bindings_->create();
+}
+
+// ── Voronoi Jump-Flood compute resources ────────────────────────────────────
+
+void PreviewWidget::init_voronoi_resources() {
+    using B = QRhiShaderResourceBinding;
+    const QSize map_sz(kVorMapDim, kVorMapDim);
+
+    vor_map_a_ = rhi_->newTexture(QRhiTexture::RGBA32F, map_sz, 1,
+                                  QRhiTexture::UsedWithLoadStore);
+    vor_map_a_->create();
+    vor_map_b_ = rhi_->newTexture(QRhiTexture::RGBA32F, map_sz, 1,
+                                  QRhiTexture::UsedWithLoadStore);
+    vor_map_b_->create();
+
+    // Nearest + clamp: image.frag compares seed ids exactly, so no filtering.
+    vor_map_sampler_ = rhi_->newSampler(QRhiSampler::Nearest, QRhiSampler::Nearest,
+                                        QRhiSampler::None,
+                                        QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge);
+    vor_map_sampler_->create();
+
+    vor_seed_ssbo_ = rhi_->newBuffer(QRhiBuffer::Static, QRhiBuffer::StorageBuffer,
+                                     qint64(kVorMaxSeeds) * qint64(sizeof(float) * 4));
+    vor_seed_ssbo_->create();
+
+    vor_seed_ubo_ = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
+                                    sizeof(VorSeedUBO));
+    vor_seed_ubo_->create();
+    for (int k = 0; k < kVorJfaPasses; ++k) {
+        vor_jfa_ubo_[k] = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
+                                          sizeof(VorJfaUBO));
+        vor_jfa_ubo_[k]->create();
+    }
+
+    vor_clear_bindings_ = rhi_->newShaderResourceBindings();
+    vor_clear_bindings_->setBindings({
+        B::imageStore(0, B::ComputeStage, vor_map_a_, 0),
+    });
+    vor_clear_bindings_->create();
+
+    rebuild_voronoi_seed_bindings();
+
+    // JFA ping-pong: even pass A→B, odd pass B→A. After kVorJfaPasses (even) the
+    // nearest-seed field lands back in vor_map_a_.
+    for (int k = 0; k < kVorJfaPasses; ++k) {
+        QRhiTexture* src = (k % 2 == 0) ? vor_map_a_ : vor_map_b_;
+        QRhiTexture* dst = (k % 2 == 0) ? vor_map_b_ : vor_map_a_;
+        vor_jfa_bindings_[k] = rhi_->newShaderResourceBindings();
+        vor_jfa_bindings_[k]->setBindings({
+            B::imageLoad (0, B::ComputeStage, src, 0),
+            B::imageStore(1, B::ComputeStage, dst, 0),
+            B::uniformBuffer(2, B::ComputeStage, vor_jfa_ubo_[k]),
+        });
+        vor_jfa_bindings_[k]->create();
+    }
+
+    vor_clear_pipeline_ = rhi_->newComputePipeline();
+    vor_clear_pipeline_->setShaderStage({QRhiShaderStage::Compute, load_shader("voronoi_clear.comp.qsb")});
+    vor_clear_pipeline_->setShaderResourceBindings(vor_clear_bindings_);
+    vor_clear_pipeline_->create();
+
+    vor_seed_pipeline_ = rhi_->newComputePipeline();
+    vor_seed_pipeline_->setShaderStage({QRhiShaderStage::Compute, load_shader("voronoi_seed.comp.qsb")});
+    vor_seed_pipeline_->setShaderResourceBindings(vor_seed_bindings_);
+    vor_seed_pipeline_->create();
+
+    vor_jfa_pipeline_ = rhi_->newComputePipeline();
+    vor_jfa_pipeline_->setShaderStage({QRhiShaderStage::Compute, load_shader("voronoi_jfa.comp.qsb")});
+    vor_jfa_pipeline_->setShaderResourceBindings(vor_jfa_bindings_[0]);
+    vor_jfa_pipeline_->create();
+
+    vor_reseed_ = true;   // first active frame hashes fresh seed positions
+}
+
+void PreviewWidget::rebuild_voronoi_seed_bindings() {
+    using B = QRhiShaderResourceBinding;
+    if (!vor_seed_ubo_ || !vor_seed_ssbo_ || !vor_map_a_ || !texture_ ||
+        !feedback_texture_ || !sampler_)
+        return;
+    delete vor_seed_bindings_;
+    vor_seed_bindings_ = rhi_->newShaderResourceBindings();
+    vor_seed_bindings_->setBindings({
+        B::uniformBuffer  (0, B::ComputeStage, vor_seed_ubo_),
+        B::bufferLoadStore(1, B::ComputeStage, vor_seed_ssbo_),
+        B::imageStore     (2, B::ComputeStage, vor_map_a_, 0),
+        B::sampledTexture (3, B::ComputeStage, texture_, sampler_),        // raw image
+        B::sampledTexture (4, B::ComputeStage, feedback_texture_, sampler_), // composite
+    });
+    vor_seed_bindings_->create();
+    if (vor_seed_pipeline_) vor_seed_pipeline_->setShaderResourceBindings(vor_seed_bindings_);
+}
+
+void PreviewWidget::run_voronoi_compute(QRhiCommandBuffer* cb) {
+    if (ubo_data_.voronoi_intensity <= 0.f || !vor_seed_pipeline_) return;
+
+    vor_time_ += 1.f / 60.f;   // advances the per-frame noise seed in all render modes
+
+    const int   mode    = int(ubo_data_.voronoi_mode + 0.5f);
+    const float motion  = std::clamp(ubo_data_.voronoi_motion, 0.f, 1.f);
+    const float density = std::clamp(ubo_data_.voronoi_density, 0.f, 1.f);
+    const int   active  = int(256.f + (6400.f - 256.f) * density + 0.5f);
+    const float ar      = std::max(ubo_data_.viewport_ar, 1e-4f);
+
+    VorSeedUBO su{};
+    su.p0[0] = float(mode);   su.p0[1] = motion;       su.p0[2] = vor_time_;
+    su.p0[3] = vor_reseed_ ? 1.f : 0.f;
+    su.p1[0] = float(active); su.p1[1] = ar;           su.p1[2] = ubo_data_.rms;
+    su.p1[3] = ubo_data_.bass;
+    su.p2[0] = ubo_data_.beat; su.p2[1] = float(kVorMapDim); su.p2[2] = ubo_data_.onset;
+    su.p2[3] = ubo_data_.treble;
+
+    auto* batch = rhi_->nextResourceUpdateBatch();
+    batch->updateDynamicBuffer(vor_seed_ubo_, 0, sizeof(VorSeedUBO), &su);
+    for (int k = 0; k < kVorJfaPasses; ++k) {
+        VorJfaUBO ju{};
+        ju.p[0] = float(kVorMapDim >> (k + 1));   // step: 512,256,...,1
+        ju.p[1] = float(kVorMapDim);
+        ju.p[2] = ar;
+        batch->updateDynamicBuffer(vor_jfa_ubo_[k], 0, sizeof(VorJfaUBO), &ju);
+    }
+
+    const int pix_groups = (kVorMapDim + 15) / 16;
+
+    cb->beginComputePass(batch);
+    // 1. clear map A to the "no seed" sentinel
+    cb->setComputePipeline(vor_clear_pipeline_);
+    cb->setShaderResources(vor_clear_bindings_);
+    cb->dispatch(pix_groups, pix_groups, 1);
+    // 2. integrate + splat seeds into map A
+    cb->setComputePipeline(vor_seed_pipeline_);
+    cb->setShaderResources(vor_seed_bindings_);
+    cb->dispatch(kVorMaxSeeds / 64, 1, 1);
+    // 3. Jump-Flood: ping-pong A↔B, ends in A
+    cb->setComputePipeline(vor_jfa_pipeline_);
+    for (int k = 0; k < kVorJfaPasses; ++k) {
+        cb->setShaderResources(vor_jfa_bindings_[k]);
+        cb->dispatch(pix_groups, pix_groups, 1);
+    }
+    cb->endComputePass();
+
+    vor_reseed_ = false;
+}
+
+void PreviewWidget::cleanup_voronoi_resources() {
+    delete vor_clear_pipeline_;  vor_clear_pipeline_ = nullptr;
+    delete vor_seed_pipeline_;   vor_seed_pipeline_  = nullptr;
+    delete vor_jfa_pipeline_;    vor_jfa_pipeline_   = nullptr;
+    delete vor_clear_bindings_;  vor_clear_bindings_ = nullptr;
+    delete vor_seed_bindings_;   vor_seed_bindings_  = nullptr;
+    for (int k = 0; k < kVorJfaPasses; ++k) {
+        delete vor_jfa_bindings_[k]; vor_jfa_bindings_[k] = nullptr;
+        delete vor_jfa_ubo_[k];      vor_jfa_ubo_[k]      = nullptr;
+    }
+    delete vor_seed_ubo_;   vor_seed_ubo_   = nullptr;
+    delete vor_seed_ssbo_;  vor_seed_ssbo_  = nullptr;
+    delete vor_map_sampler_; vor_map_sampler_ = nullptr;
+    delete vor_map_b_;      vor_map_b_      = nullptr;
+    delete vor_map_a_;      vor_map_a_      = nullptr;
 }
 
 void PreviewWidget::rebuild_pipeline() {
@@ -3306,6 +4081,11 @@ void PreviewWidget::rebuild_3d_fx_bindings() {
             1, QRhiShaderResourceBinding::FragmentStage, uniform_buffer_3d_fx_),
         QRhiShaderResourceBinding::sampledTexture(
             2, QRhiShaderResourceBinding::FragmentStage, feedback_texture_, sampler_),
+        // crossfade forced to 0 in this pass's UBO; bound for layout only.
+        QRhiShaderResourceBinding::sampledTexture(
+            3, QRhiShaderResourceBinding::FragmentStage, texture_b_, sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            4, QRhiShaderResourceBinding::FragmentStage, vor_map_a_, vor_map_sampler_),
     });
     bindings_3d_fx_->create();
 }
@@ -3345,7 +4125,66 @@ void PreviewWidget::update_2d_params(const EffectParams& params) {
     ubo_data_.shatter_intensity      = params.shatter_intensity;
     ubo_data_.mirror_intensity       = params.mirror_intensity;
     ubo_data_.tunnel_intensity       = params.tunnel_intensity;
-    update();
+    ubo_data_.voronoi_intensity      = params.voronoi_intensity;
+    ubo_data_.voronoi_feedback       = params.voronoi_feedback;
+    ubo_data_.voronoi_density        = params.voronoi_density;
+    ubo_data_.voronoi_mode           = params.voronoi_mode;
+    ubo_data_.voronoi_edge           = params.voronoi_edge;
+    ubo_data_.voronoi_motion         = params.voronoi_motion;
+    ubo_data_.invert_intensity       = params.invert_intensity;
+    ubo_data_.invert_feedback        = params.invert_feedback;
+    ubo_data_.greyscale_intensity    = params.greyscale_intensity;
+    ubo_data_.greyscale_feedback     = params.greyscale_feedback;
+    ubo_data_.greyscale_contrast     = params.greyscale_contrast;
+    ubo_data_.tv_intensity           = params.tv_intensity;
+    ubo_data_.tv_feedback            = params.tv_feedback;
+    ubo_data_.tv_reactivity          = params.tv_reactivity;
+    ubo_data_.tv_beat                = params.tv_beat;
+    ubo_data_.beat_env            = params.beat_env;
+    ubo_data_.hypno_intensity        = params.hypno_intensity;
+    ubo_data_.hypno_feedback         = params.hypno_feedback;
+    ubo_data_.hypno_overlay          = params.hypno_overlay;
+    ubo_data_.hypno_arms             = params.hypno_arms;
+    ubo_data_.hypno_twist            = params.hypno_twist;
+    ubo_data_.hypno_phase            = params.hypno_phase;
+    ubo_data_.hypno_pulse            = params.hypno_pulse;
+    ubo_data_.hypno_beat_env            = params.hypno_beat_env;
+    ubo_data_.tv_beat_env = params.tv_beat_env;
+    ubo_data_.rings_intensity = params.rings_intensity;
+    ubo_data_.rings_feedback = params.rings_feedback;
+    ubo_data_.rings_overlay = params.rings_overlay;
+    ubo_data_.rings_count = params.rings_count;
+    ubo_data_.rings_offset = params.rings_offset;
+    ubo_data_.rings_drift = params.rings_drift;
+    ubo_data_.rings_phase = params.rings_phase;
+    ubo_data_.rings_pulse = params.rings_pulse;
+    ubo_data_.rings_beat_env = params.rings_beat_env;
+    ubo_data_.rings_seed = params.rings_seed;
+    ubo_data_.checker_intensity = params.checker_intensity;
+    ubo_data_.checker_feedback = params.checker_feedback;
+    ubo_data_.checker_overlay = params.checker_overlay;
+    ubo_data_.checker_segments = params.checker_segments;
+    ubo_data_.checker_depth = params.checker_depth;
+    ubo_data_.checker_twist = params.checker_twist;
+    ubo_data_.checker_curve = params.checker_curve;
+    ubo_data_.checker_fog = params.checker_fog;
+    ubo_data_.checker_phase = params.checker_phase;
+    ubo_data_.checker_pulse = params.checker_pulse;
+    ubo_data_.checker_beat_env = params.checker_beat_env;
+    ubo_data_.melt_intensity = params.melt_intensity;
+    ubo_data_.melt_feedback = params.melt_feedback;
+    ubo_data_.melt_size = params.melt_size;
+    ubo_data_.melt_smear = params.melt_smear;
+    ubo_data_.melt_density = params.melt_density;
+    ubo_data_.melt_phase = params.melt_phase;
+    ubo_data_.bleed_intensity = params.bleed_intensity;
+    ubo_data_.bleed_feedback = params.bleed_feedback;
+    ubo_data_.bleed_sens = params.bleed_sens;
+    ubo_data_.bleed_length = params.bleed_length;
+    ubo_data_.bleed_width = params.bleed_width;
+    ubo_data_.bleed_ink = params.bleed_ink;
+    ubo_data_.bleed_phase = params.bleed_phase;
+    request_frame();
 }
 
 } // namespace kaos::reactor

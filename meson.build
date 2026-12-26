@@ -180,6 +180,16 @@ rt_blit_frag_qsb = custom_target('rt_blit_frag_qsb',
   command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
 )
 
+# ── Voronoi JFA compute passes ──────────────────────────────────────────────
+voronoi_comp_targets = []
+foreach _name : ['voronoi_clear', 'voronoi_seed', 'voronoi_jfa']
+  voronoi_comp_targets += custom_target(_name + '_qsb',
+    input   : 'shaders' / (_name + '.comp'),
+    output  : _name + '.comp.qsb',
+    command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+
 # ── Stained glass: smoke simulation + light shafts ──────────────────────────
 glass_targets = []
 foreach _name : ['smoke_curl.comp', 'smoke_force.comp', 'smoke_divergence.comp',
@@ -194,6 +204,12 @@ foreach _name : ['smoke_curl.comp', 'smoke_force.comp', 'smoke_divergence.comp',
   )
 endforeach
 
+camera_shake_qsb = custom_target('camera_shake_frag_qsb',
+  input   : 'shaders/camera_shake.frag',
+  output  : 'camera_shake.frag.qsb',
+  command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
 watercolor_targets = []
 foreach _name : ['watercolor_seed', 'watercolor_flow', 'watercolor_paper']
   watercolor_targets += custom_target(_name + '_qsb',
@@ -201,6 +217,15 @@ foreach _name : ['watercolor_seed', 'watercolor_flow', 'watercolor_paper']
     output  : _name + '.frag.qsb',
     depend_files : files('shaders/watercolor_common.glsl'),
     command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+
+branches_targets = []
+foreach _name : ['branches.comp', 'branches.vert', 'branches.frag']
+  branches_targets += custom_target(_name.underscorify() + '_qsb',
+    input   : 'shaders' / _name,
+    output  : _name + '.qsb',
+    command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
   )
 endforeach
 
@@ -218,9 +243,9 @@ shader_res = custom_target('shader_resources',
   command : [rcc, '@INPUT@', '--name', 'shaders', '-o', '@OUTPUT@'],
   depends : [vert_qsb, frag_qsb, composite_qsb, pbr_vert_qsb, pbr_frag_qsb,
              particle_comp_qsb, particle_vert_qsb, particle_frag_qsb,
-             raytrace_comp_qsb, rt_blit_frag_qsb]
+             raytrace_comp_qsb, rt_blit_frag_qsb, camera_shake_qsb]
             + fluid_comp_targets + fluid_srf_targets + frustum_targets
-            + glass_targets + watercolor_targets,
+            + voronoi_comp_targets + glass_targets + watercolor_targets + branches_targets,
 )
 
 # ── C++ sources ───────────────────────────────────────────────────────────────
@@ -234,10 +259,14 @@ sources = files(
   'kaos/reactor/color_auto_lane_widget.cc',
   'kaos/reactor/preview_widget.cc',
   'kaos/reactor/stained_glass.cc',
+  'kaos/reactor/camera_shake.cc',
+  'kaos/reactor/shake_track.cc',
   'kaos/reactor/watercolor.cc',
+  'kaos/reactor/branch_grower.cc',
   'kaos/reactor/reorderable_effect_list.cc',
   'kaos/reactor/video_encoder.cc',
   'kaos/reactor/waveform_widget.cc',
+  'kaos/reactor/media_timeline_widget.cc',
   'kaos/reactor/cinematic_target_widget.cc',
   'kaos/reactor/image_offset_widget.cc',
   'kaos/reactor/camera_controller.cc',
@@ -250,6 +279,7 @@ moc_files = qt6.preprocess(
   moc_headers     : ['kaos/reactor/app.h', 'kaos/reactor/preview_widget.h',
                      'kaos/reactor/reorderable_effect_list.h',
                      'kaos/reactor/waveform_widget.h',
+                     'kaos/reactor/media_timeline_widget.h',
                      'kaos/reactor/cinematic_target_widget.h',
                      'kaos/reactor/image_offset_widget.h',
                      'kaos/reactor/automation_lane_widget.h',

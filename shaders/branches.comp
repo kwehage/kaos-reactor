@@ -1,0 +1,114 @@
+#version 450
+layout(local_size_x = 256) in;
+
+// Same buffers as particle_update.comp, but size_aux.yzw holds the point's resting
+// place in units of the tree's radius, relative to its root.
+struct Particle { vec4 pos_lt; vec4 vel_mlt; vec4 color; vec4 size_aux; };
+struct Segment  { vec4 from_radius; vec4 to_tone; vec4 info; };   // info: first point, thread
+
+layout(std430, binding = 1) buffer Particles { Particle particles[]; };
+layout(std430, binding = 2) readonly buffer Segments { Segment segments[]; };
+
+layout(std140, binding = 0) uniform ParticleComputeUBO {
+    vec4  emitter_pos;
+    vec4  emitter_dir;
+    vec4  color_a;
+    vec4  color_b;
+    vec4  timing;       // z=size_min, w=size_max
+    vec4  speed;        // z=dt, w=elapsed
+    vec4  audio;
+    vec4  field;
+    vec4  camera_pos;
+    uvec4 ctrl;         // x=write_head, y=spawn_count, w=max_particles
+    vec4  tree;         // x=radius, y=displacement, z=noise frequency, w=history (s)
+    vec4  music;        // x=level, y=kick, z=1 restarting, w=segment count
+} cu;
+
+uint uhash(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+float frand(uint s) { return float(uhash(s)) * (1.0 / 4294967296.0); }
+
+vec3 lattice(ivec3 c) {
+    uint h = uhash(uint(c.x) ^ uhash(uint(c.y) ^ uhash(uint(c.z))));
+    return vec3(h & 1023u, (h >> 10u) & 1023u, (h >> 20u) & 1023u) / 511.5 - 1.0;
+}
+vec3 noise3(vec3 p) {
+    ivec3 i = ivec3(floor(p));
+    vec3  f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    vec3 a = mix(mix(lattice(i), lattice(i + ivec3(1,0,0)), f.x),
+                 mix(lattice(i + ivec3(0,1,0)), lattice(i + ivec3(1,1,0)), f.x), f.y);
+    vec3 b = mix(mix(lattice(i + ivec3(0,0,1)), lattice(i + ivec3(1,0,1)), f.x),
+                 mix(lattice(i + ivec3(0,1,1)), lattice(i + ivec3(1,1,1)), f.x), f.y);
+    return mix(a, b, f.z);
+}
+
+// The field is smooth but each point follows it by a different amount, which draws
+// branches out into veils whose folds show up as bright filaments.
+vec3 displaced(vec3 p, uint idx) {
+    float t = cu.speed.w;
+    vec3  q = p * cu.tree.z;
+    vec3  n = noise3(q * 2.2 + vec3(0.0, t * 0.13, 0.0))
+            + noise3(q * 5.1 + vec3(t * 0.21, 7.3, 0.0)) * 0.5
+            + noise3(q * 12.0 + vec3(3.1, 0.0, t * 0.3)) * 0.22;
+    float r      = frand(idx * 3u + 11u);
+    float follow = 0.35 + 1.5 * r * r * r * r;
+    float push   = 0.04 + 0.08 * cu.music.x + 0.20 * cu.music.y;
+    return p + n * follow * push * cu.tree.y;
+}
+
+vec3 gauss(uint s) {
+    return (vec3(frand(s), frand(s + 1u), frand(s + 2u))
+          + vec3(frand(s + 3u), frand(s + 4u), frand(s + 5u))
+          + vec3(frand(s + 6u), frand(s + 7u), frand(s + 8u))) * (2.0 / 3.0) - 1.0;
+}
+
+void spawn(uint idx, uint nth) {
+    uint n  = uint(cu.music.w);
+    uint lo = 0u, hi = n;
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) / 2u;
+        if (segments[mid].info.x <= float(nth) + 0.5) lo = mid; else hi = mid;
+    }
+    Segment g = segments[lo];
+    uint  s      = uhash(idx ^ uhash(floatBitsToUint(cu.speed.w)));
+    bool  thread = g.info.y > 0.5;
+    float tone   = g.to_tone.w;
+    // Most points sit close to the core of the branch, a few drift off it.
+    float reach  = frand(s + 20u);
+    vec3  rest   = mix(g.from_radius.xyz, g.to_tone.xyz, frand(s))
+                 + gauss(s + 1u) * g.from_radius.w * (0.35 + 2.4 * reach * reach * reach);
+
+    float life = cu.tree.w * (thread ? 0.12 + 0.1 * frand(s + 30u) : 0.75 + 0.25 * frand(s + 30u));
+    float u    = frand(s + 31u);
+    float size = mix(cu.timing.z, cu.timing.w, u * u) * (thread ? 0.6 : 1.0);
+    vec4  col  = mix(cu.color_a, cu.color_b, tone);
+    if (thread) col.a *= 0.5;
+
+    particles[idx].pos_lt   = vec4(cu.emitter_pos.xyz + displaced(rest, idx) * cu.tree.x, life);
+    particles[idx].vel_mlt  = vec4(0.0, 0.0, 0.0, life);
+    particles[idx].color    = col;
+    particles[idx].size_aux = vec4(size, rest);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint mp  = cu.ctrl.w;
+    if (idx >= mp) return;
+
+    uint nth = (idx + mp - cu.ctrl.x) % mp;
+    if (nth < cu.ctrl.y) { spawn(idx, nth); return; }
+
+    if (cu.music.z > 0.5) { particles[idx].pos_lt.w = 0.0; return; }
+    float dt = cu.speed.z;
+    float lt = particles[idx].pos_lt.w;
+    if (lt <= 0.0 || dt <= 0.0) return;
+
+    vec3 pos = cu.emitter_pos.xyz + displaced(particles[idx].size_aux.yzw, idx) * cu.tree.x;
+    particles[idx].vel_mlt.xyz = (pos - particles[idx].pos_lt.xyz) / dt;
+    particles[idx].pos_lt      = vec4(pos, lt - dt);
+}
