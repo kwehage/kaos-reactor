@@ -127,7 +127,7 @@ The source tree does not use jsoncpp, assimp, minimp3 or dr_libs.
 | Component | Branch | Used for | License | Source |
 |---|---|---|---|---|
 | zlib | `kwehage-gaussian-splats` | reading gzip-compressed `.spz` splat scenes | zlib License (no notice needed in binaries; the notice must stay in source copies) | [zlib.net/zlib_license.html](https://zlib.net/zlib_license.html) |
-| Zstandard (libzstd), if `.spz` version 4 support is added | `kwehage-gaussian-splats` (planned) | zstd-compressed `.spz` version 4 | BSD-3-Clause or GPL-2.0-only, used under BSD-3-Clause (the BSD text must accompany binaries) | [facebook/zstd LICENSE](https://github.com/facebook/zstd/blob/dev/LICENSE) |
+| Zstandard (libzstd) | `kwehage-gaussian-splats` | zstd-compressed `.spz` version 4 | BSD-3-Clause or GPL-2.0-only, used under BSD-3-Clause (the BSD text must accompany binaries) | [facebook/zstd LICENSE](https://github.com/facebook/zstd/blob/dev/LICENSE) |
 
 `kwehage-effects-dec23` (PR #1, already merged into main) adds no new
 dependencies. `kwehage-datamosh-and-masks` adds the Liberation Mono font, and
