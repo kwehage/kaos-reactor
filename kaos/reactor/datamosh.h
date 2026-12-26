@@ -42,7 +42,21 @@ public:
     struct Music {
         float rms{0.f}, bass{0.f};
         int   beat{-1}, onset{-1}, cut{-1};
+        int   frame{0};            // analysis frame now
+        float fps{60.f};
+        int   beat_count{0};       // beats so far; every fourth starts a bar
+        float beat_period{0.5f};   // seconds
+        float onset_strength{0.f};
+        int   kick{-1}, chug{-1}, hit{-1};
+        float kick_strength{0.f}, chug_strength{0.f};
     };
+    // What the last frame did, for tests.
+    struct Debug {
+        int   state{0};
+        float gain{0.f}, push{0.f}, reveal{0.f}, residual{0.f};
+        bool  started{false};
+    };
+    const Debug& debug() const { return debug_; }
 
     void render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
                 const EffectParams& params, const Music& music);
@@ -68,7 +82,7 @@ private:
         float reveal[4];
         float extra[4];
         float grid[4];
-        float cut[4];
+        float cut[4];   // 1 = cut frame, block jitter, accent shove (px)
     };
     static_assert(sizeof(Ubo) == 144);
 
@@ -82,6 +96,8 @@ private:
         bool  transition{false};
         float t{0.f};          // 0 -> 1 over the episode
         float duration{1.f};   // seconds
+        int   beats{0};        // > 0: lasts this many beats instead
+        int   start_beat{0};   // beat count when it started
         float gain{1.f};
         int   block{16};
         float seed{0.f};
@@ -99,7 +115,7 @@ private:
     void init_frame(const Frame& frame);
     void handle_events(const EffectParams& p, const Music& music, float height);
     void begin(State state, int style, bool transition, int id, const EffectParams& p,
-               float energy, float height);
+               const Music& music, float height);
     float reveal_progress(const EffectParams& p) const;
 
     QRhi*                       rhi_{nullptr};
@@ -132,6 +148,7 @@ private:
     Music   last_{};
     Episode ep_{};
     float   time_{0.f}, bass_{0.f}, rms_{0.f};
+    Debug   debug_{};
 };
 
 } // namespace kaos::reactor

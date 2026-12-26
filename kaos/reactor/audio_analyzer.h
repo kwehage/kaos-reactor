@@ -17,6 +17,15 @@ public:
 
     static AudioAnalysis analyze(const AudioFile& file);
     static AudioAnalysis analyze(const AudioFile& file, Config cfg);
+
+private:
+    static std::vector<float> BandEnvelope(const std::vector<float>& samples, int sr, int hop,
+                                           int n_frames, float lo, float hi);
+    static std::vector<float> RiseStrength(const std::vector<float>& env);
+    static std::vector<int>   PickPulses(const std::vector<float>& rise, const std::vector<float>& env,
+                                         float env_max, int win, int gap);
+    static void DetectTransients(const std::vector<float>& samples, int sr, int hop,
+                                 std::vector<FrameData>& frames);
 };
 
 } // namespace kaos::reactor

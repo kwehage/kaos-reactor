@@ -3753,9 +3753,17 @@ void App::build_layout() {
                 "every frame (bloom).\nBoth: each trigger does one or the other "
                 "(with Beats + Onsets: beats drop, onsets hold).",
                 &EffectParams::mosh_mode);
-            mosh_trigger_combo_ = combo_row("Trigger", {"Beats", "Onsets", "Beats + Onsets", "Cuts Only"},
-                "What starts a mosh. Cuts Only moshes only the cuts between media items.",
+            mosh_trigger_combo_ = combo_row("Trigger",
+                {"Beats", "Onsets", "Beats + Onsets", "Cuts Only", "Hits", "Kicks", "Chugs"},
+                "What starts a mosh. Cuts Only moshes only the cuts between media items.\n"
+                "For dense music (metal), where beats and onsets fire everywhere: Hits are big "
+                "accents such as the band coming back in after a stop, Kicks are low-band "
+                "drum hits, Chugs are palm-muted low-mid riff notes.",
                 &EffectParams::mosh_trigger);
+            mosh_accent_combo_ = combo_row("Accent", {"Beats", "Kicks", "Chugs", "Kicks + Chugs"},
+                "What lurches the smear while a mosh runs (see Kick). Beats suit steady "
+                "electronic music; Kicks and Chugs follow the drums and the riff.",
+                &EffectParams::mosh_accent);
             mosh_style_combo_ = combo_row("Transition",
                 {"Melt", "Pull Apart", "Bloom Wipe", "Block Reveal", "Glitch Cut", "Random"},
                 "How the clean picture comes back at the end of a mosh, and how a cut moves "
@@ -3765,6 +3773,27 @@ void App::build_layout() {
                 "Block Reveal: macroblocks refresh one by one.\n"
                 "Glitch Cut: a short burst of scrambled blocks, then the cut.",
                 &EffectParams::mosh_style);
+            mosh_length_combo_ = combo_row("Length", {"Seconds", "Beats"},
+                "Seconds: a mosh lasts Hold seconds (louder hits longer, loud passages hold it).\n"
+                "Beats: it lasts Beats beats and, with Release on Bar, its clean keyframe lands "
+                "on the next bar line.",
+                &EffectParams::mosh_length_mode);
+            {
+                auto* row = new QHBoxLayout();
+                mosh_bar_cb_ = new QCheckBox("Release on Bar");
+                mosh_bar_cb_->setChecked(effect_params_.mosh_bar > 0.5f);
+                mosh_bar_cb_->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
+                mosh_bar_cb_->setToolTip("With Length on Beats, the mosh runs on until the next "
+                                         "bar (every fourth beat), so the picture comes back on "
+                                         "a downbeat.");
+                row->addWidget(mosh_bar_cb_);
+                row->addStretch(1);
+                rows_l->addLayout(row);
+                connect(mosh_bar_cb_, &QCheckBox::toggled, this, [this](bool on) {
+                    effect_params_.mosh_bar = on ? 1.f : 0.f;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+            }
             {
                 auto* row = new QHBoxLayout();
                 mosh_cuts_cb_ = new QCheckBox("Mosh Cuts");
@@ -3787,17 +3816,25 @@ void App::build_layout() {
                         [this]() { preview_widget_->refresh_datamosh(); });
             }
             add_fx_extras(rows_l, cb, "datamosh", "Datamosh", {
-                {"chance", "Chance", 0, 100, 50, 0.01f, false, &EffectParams::mosh_chance,
+                {"chance", "Chance", 0, 100, 70, 0.01f, false, &EffectParams::mosh_chance,
                  "Share of beats or onsets that start a mosh. A mosh runs to its clean keyframe "
                  "before the next one can start."},
                 {"hold", "Hold", 1, 100, 15, 0.1f, false, &EffectParams::mosh_hold,
-                 "Seconds until the clean keyframe (louder hits last longer, see Music)."},
+                 "Seconds until the clean keyframe, with Length on Seconds (louder hits last "
+                 "longer, see Music)."},
+                {"beats", "Beats", 1, 16, 4, 1.f, true, &EffectParams::mosh_beats,
+                 "Beats until the clean keyframe, with Length on Beats."},
+                {"kick", "Kick", 0, 100, 70, 0.01f, false, &EffectParams::mosh_kick,
+                 "How hard each beat lurches the smear: the vectors spike on the hit and "
+                 "settle before the next one. A held bloom pulses with the beat."},
+                {"snare", "Snare", 0, 100, 50, 0.01f, false, &EffectParams::mosh_snare,
+                 "Onsets (snares, hats) jitter the blocks apart and flash the residual."},
                 {"block", "Block", 4, 64, 16, 1.f, true, &EffectParams::mosh_block,
                  "Macroblock size in pixels of a 1080-line picture (16 is H.264's)."},
                 {"vectors", "Vectors", 0, 300, 100, 0.01f, false, &EffectParams::mosh_vectors,
                  "Gain on the motion vectors: above 100 the picture is dragged further than it "
                  "moved."},
-                {"residual", "Residual", 0, 100, 40, 0.01f, false, &EffectParams::mosh_residual,
+                {"residual", "Residual", 0, 100, 15, 0.01f, false, &EffectParams::mosh_residual,
                  "How much of the new picture's changes are painted onto the old one. 0 is pure "
                  "motion smear; high values bring the new picture through in luma first."},
                 {"intra", "Intra", 0, 100, 20, 0.01f, false, &EffectParams::mosh_intra,
@@ -4854,8 +4891,7 @@ void App::update_time_label(int ms) {
         faded.melt_phase       = spin_at(ms / 1000.f, melt_spin_);
         faded.bleed_phase      = spin_at(ms / 1000.f, bleed_spin_);
         faded.hypno_phase = std::fmod(std::fmod(spin_at(ms / 1000.f, hypno_spin_), 4.f) + 4.f, 4.f);
-        faded.mosh_beat_id  = float(last_event_frame(ms / 1000.f, false));
-        faded.mosh_onset_id = float(last_event_frame(ms / 1000.f, true));
+        set_mosh_timing(faded, ms / 1000.f);
         preview_widget_->set_frame_data(
             analysis_.frames[analysis_.frame_for_time(ms / 1000.f)], faded);
         waveform_widget_->set_position(pos_t);
@@ -5050,15 +5086,47 @@ float App::beat_envelope(float t_seconds, float decay_s) const {
 
 // The beat (or onset) most recently passed, as a frame of the analysis, so a mosh
 // fires on the same events in realtime and in export even if frames are skipped.
-int App::last_event_frame(float t_seconds, bool onset) const {
+int App::last_event_frame(float t_seconds, MusicEvent kind) const {
     if (analysis_.empty() || analysis_.fps <= 0.f) return -1;
     const int cur  = analysis_.frame_for_time(t_seconds);
     const int stop = std::max(0, cur - int(10.f * analysis_.fps));
     for (int i = cur; i >= stop; --i) {
         const FrameData& f = analysis_.frames[size_t(i)];
-        if (onset ? f.onset : f.beat) return i;
+        const bool hit = kind == MusicEvent::kBeat  ? f.beat
+                       : kind == MusicEvent::kOnset ? f.onset
+                       : kind == MusicEvent::kKick  ? f.kick
+                       : kind == MusicEvent::kChug  ? f.chug
+                                                    : f.hit;
+        if (hit) return i;
     }
     return -1;
+}
+
+// Where the song is relative to its beats and onsets, for Datamosh's accents and
+// tempo-synced length. All from the analysis, so realtime and export agree.
+void App::set_mosh_timing(EffectParams& p, float t_seconds) const {
+    p.mosh_beat_id  = float(last_event_frame(t_seconds, MusicEvent::kBeat));
+    p.mosh_onset_id = float(last_event_frame(t_seconds, MusicEvent::kOnset));
+    p.mosh_kick_id  = float(last_event_frame(t_seconds, MusicEvent::kKick));
+    p.mosh_chug_id  = float(last_event_frame(t_seconds, MusicEvent::kChug));
+    p.mosh_hit_id   = float(last_event_frame(t_seconds, MusicEvent::kHit));
+    if (analysis_.empty()) return;
+    p.mosh_kick_strength = p.mosh_kick_id >= 0.f ? analysis_.frames[size_t(p.mosh_kick_id)].kick_strength : 0.f;
+    p.mosh_chug_strength = p.mosh_chug_id >= 0.f ? analysis_.frames[size_t(p.mosh_chug_id)].chug_strength : 0.f;
+    const int cur = analysis_.frame_for_time(t_seconds);
+    int count = 0, last = -1, before = -1;
+    for (int i = 0; i <= cur; ++i) {
+        if (!analysis_.frames[size_t(i)].beat) continue;
+        ++count;
+        before = last;
+        last   = i;
+    }
+    p.mosh_frame       = float(cur);
+    p.mosh_fps         = analysis_.fps;
+    p.mosh_beat_count  = float(count);
+    p.mosh_beat_period = before >= 0 ? float(last - before) / analysis_.fps : 0.5f;
+    p.mosh_onset_strength = p.mosh_onset_id >= 0.f
+        ? analysis_.frames[size_t(p.mosh_onset_id)].spectral_flux : 0.f;
 }
 
 float App::spin_at(float t_seconds, SpinCache& c) const {
@@ -5938,8 +6006,7 @@ void App::export_tick() {
     faded.melt_phase           = spin_at(time_s, melt_spin_);
     faded.bleed_phase          = spin_at(time_s, bleed_spin_);
     faded.hypno_phase          = std::fmod(std::fmod(spin_at(time_s, hypno_spin_), 4.f) + 4.f, 4.f);
-    faded.mosh_beat_id         = float(last_event_frame(time_s, false));
-    faded.mosh_onset_id        = float(last_event_frame(time_s, true));
+    set_mosh_timing(faded, time_s);
 
     preview_widget_->set_song_time(double(export_frame_) / double(export_fps_), false);
     preview_widget_->set_frame_data(frame, faded);
@@ -6275,6 +6342,9 @@ void App::do_save_project(const QString& path) {
             {"trigger", mosh_trigger_combo_->currentIndex()},
             {"style",   mosh_style_combo_->currentIndex()},
             {"cuts",    mosh_cuts_cb_->isChecked()},
+            {"length",  mosh_length_combo_->currentIndex()},
+            {"accent",  mosh_accent_combo_->currentIndex()},
+            {"bar",     mosh_bar_cb_->isChecked()},
         };
     }
 
@@ -6483,6 +6553,9 @@ void App::do_load_project(const QString& path) {
         mosh_trigger_combo_->setCurrentIndex(mosh["trigger"].toInt(0));
         mosh_style_combo_->setCurrentIndex(mosh["style"].toInt(0));
         mosh_cuts_cb_->setChecked(mosh["cuts"].toBool(true));
+        mosh_length_combo_->setCurrentIndex(mosh["length"].toInt(1));
+        mosh_accent_combo_->setCurrentIndex(mosh["accent"].toInt(0));
+        mosh_bar_cb_->setChecked(mosh["bar"].toBool(true));
         datamosh_enabled_cb_->setChecked(mosh["enabled"].toBool());
     }
 

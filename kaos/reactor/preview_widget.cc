@@ -815,7 +815,14 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
                              stage_params_,
                              {live ? ubo_data_.rms : 0.f, live ? ubo_data_.bass : 0.f,
                               int(stage_params_.mosh_beat_id), int(stage_params_.mosh_onset_id),
-                              media_cut_id_});
+                              media_cut_id_, int(stage_params_.mosh_frame),
+                              stage_params_.mosh_fps, int(stage_params_.mosh_beat_count),
+                              stage_params_.mosh_beat_period,
+                              live ? stage_params_.mosh_onset_strength : 0.f,
+                              int(stage_params_.mosh_kick_id), int(stage_params_.mosh_chug_id),
+                              int(stage_params_.mosh_hit_id),
+                              live ? stage_params_.mosh_kick_strength : 0.f,
+                              live ? stage_params_.mosh_chug_strength : 0.f});
             picture  = datamosh_.output_texture();
             bindings = datamosh_.output_bindings();
         } else {

@@ -9,7 +9,7 @@ layout(std140, binding = 0) uniform Datamosh {
     vec4 reveal;   // progress (0 none -> 1 all), style, wipe direction
     vec4 extra;    // 1 = start over, glitch tick, pull centre (0-1)
     vec4 grid;     // motion texture size, top mip level, 1 = keep intra blocks
-    vec4 cut;      // 1 = this frame is a cut (its keyframe is dropped)
+    vec4 cut;      // 1 = this frame is a cut (its keyframe is dropped), block jitter, accent shove (px)
 } m;
 
 const int STYLE_MELT   = 0;

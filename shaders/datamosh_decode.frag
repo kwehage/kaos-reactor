@@ -88,7 +88,9 @@ vec2 field(ivec2 idx) {
     vec2  f  = v / (0.6 + length(v)) * m.push.x;
     // Blocks don't agree with their neighbours, which is what tears the picture into blocks.
     vec2  k  = vec2(idx) + floor(m.push.y * 2.0) * 7.31;
-    f += (vec2(hash12(k), hash12(k + 51.7)) - 0.5) * m.push.x * 0.9;
+    f += (vec2(hash12(k), hash12(k + 51.7)) - 0.5) * m.push.x * m.cut.y;
+    // The accent's shove, a little uneven from block to block so the picture tears.
+    f += m.cut.zw * (0.55 + 0.9 * hash12(vec2(idx) * 1.91 + 7.0));
     if (int(m.reveal.y) == STYLE_PULL) {
         vec2 o = c - m.extra.zw * vec2(aspect(), 1.0);
         f = f * 0.5 + o / max(length(o), 1e-3) * m.push.x * (1.0 + 2.5 * m.reveal.x);

@@ -280,22 +280,39 @@ struct EffectParams {
 
     // Datamosh stage (see datamosh.h; not part of EffectUBO).
     float mosh_mode{0.f};           // 0 I-frame drop, 1 P-frame hold, 2 both
-    float mosh_trigger{0.f};        // 0 beats, 1 onsets, 2 beats and onsets, 3 media cuts only
+    float mosh_trigger{0.f};        // 0 beats, 1 onsets, 2 beats and onsets, 3 media cuts only,
+                                    // 4 hits, 5 kicks, 6 chugs
+    float mosh_accent{0.f};         // what lurches the vectors: 0 beats, 1 kicks, 2 chugs, 3 kicks and chugs
     float mosh_style{0.f};          // 0 melt, 1 pull, 2 bloom wipe, 3 block reveal, 4 glitch cut, 5 random
     float mosh_cuts{1.f};           // 1 = cuts between media items are moshed transitions
-    float mosh_chance{0.5f};        // share of triggers that drop / hold
+    float mosh_chance{0.7f};        // share of triggers that drop / hold
     float mosh_hold{1.5f};          // seconds before the clean keyframe
     float mosh_block{16.f};         // macroblock size, pixels of a 1080-line picture
     float mosh_vectors{1.f};        // motion vector gain
-    float mosh_residual{0.4f};      // how much of the new picture the residual carries
+    float mosh_residual{0.15f};     // how much of the new picture the residual carries
     float mosh_intra{0.2f};         // how readily badly predicted blocks are coded fresh
     float mosh_push{0.3f};          // music vector field (moves still pictures)
     float mosh_compression{0.4f};   // residual quantisation, chroma block size
     float mosh_reveal{0.5f};        // share of the episode spent bringing the picture back
     float mosh_sustain{0.3f};       // loud passages hold the mosh
     float mosh_react{0.6f};
+    float mosh_length_mode{1.f};    // 0 Hold seconds, 1 a number of beats
+    float mosh_beats{4.f};          // beats a mosh lasts (beat length mode)
+    float mosh_bar{1.f};            // 1 = the clean keyframe waits for the next bar
+    float mosh_kick{0.7f};          // each beat lurches the vectors
+    float mosh_snare{0.5f};         // onsets jitter the blocks and flash the residual
     float mosh_beat_id{-1.f};       // runtime: analysis frame of the last beat
     float mosh_onset_id{-1.f};      // runtime: analysis frame of the last onset
+    float mosh_frame{0.f};          // runtime: analysis frame now
+    float mosh_fps{60.f};           // runtime: analysis frames per second
+    float mosh_beat_count{0.f};     // runtime: beats up to now
+    float mosh_beat_period{0.5f};   // runtime: seconds between the last two beats
+    float mosh_onset_strength{0.f}; // runtime: spectral flux of the last onset
+    float mosh_kick_id{-1.f};       // runtime: analysis frames of the last kick, chug and hit
+    float mosh_chug_id{-1.f};
+    float mosh_hit_id{-1.f};
+    float mosh_kick_strength{0.f};
+    float mosh_chug_strength{0.f};
 };
 
 // Mirror of the GLSL std140 UBO in image.frag — layout must match exactly.

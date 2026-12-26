@@ -150,13 +150,15 @@ Repaints the picture or video in watercolor (in the Color list in **2D EFFECTS**
 Plays the picture as a video that has lost its keyframes (in the Color list in **2D EFFECTS**). Every frame is coded the way a video encoder codes a P-frame: a motion vector for each macroblock and a quantised residual for what the motion can't explain. The frames are then decoded onto a picture that is no longer refreshed. Works in 2D and both 3D render modes, and is included in exports. Drag it anywhere in Color or Warps: it moshes everything above it, so warps, feedback and video above it supply the motion.
 
 - **Mode** — **I-Frame Drop**: the keyframe is lost, so the new motion and changes are painted onto the old picture, which melts into the new one. **P-Frame Hold**: one frame's motion is repeated, so the picture smears further on every frame (bloom). **Both**: each trigger does one or the other.
-- **Trigger** — beats, onsets, both, or only the cuts between media items. **Chance** is the share of triggers that start a mosh. A mosh runs until its clean keyframe, **Hold** seconds later; louder hits last longer and drag harder.
+- **Trigger** — beats, onsets, both, only the cuts between media items, or the drum and riff events: **Hits** (the band slamming back in after a stop or a quieter passage), **Kicks** (low-band drum hits) and **Chugs** (palm-muted low-mid riff notes). The last three suit dense music such as metal, where beats are irregular and onsets fire almost every frame. **Chance** is the share of triggers that start a mosh. A new mosh only starts once the last one has resolved.
+- **Length** — **Beats**: a mosh lasts **Beats** beats and resolves on a beat; with **Release on Bar** it runs on to the next bar (four beats). **Seconds**: it lasts **Hold** seconds, louder hits last longer and **Sustain** holds it through loud passages.
+- **Accent** — what lurches the smear while a mosh runs: each beat, kick or chug kicks the vectors up and shoves the picture in a new direction, decaying before the next one; a hit gives the biggest lurch. **Kick** sets how hard, and the loudness scales it. **Snare** sets how much onsets flash the residual and jitter the blocks.
 - **Transition** — how the clean picture comes back, and how a cut on the timeline (or a shuffle jump) moves to the next item when **Mosh Cuts** is on: **Melt** (blobs of the new picture, colour bleeding in first), **Pull Apart** (the old picture torn outwards from a point that opens first), **Bloom Wipe** (a held P-frame smears while the new picture wipes across), **Block Reveal** (macroblocks refresh one by one), **Glitch Cut** (a short burst of scrambled blocks), or **Random**. **Reveal** is the share of the mosh spent on it; 0 is a hard keyframe at the end.
 - **Block** — macroblock size, in pixels of a 1080-line picture.
 - **Vectors**, **Residual**, **Intra** — gain on the motion vectors, how much of the new picture the residual carries, and how readily blocks the motion can't predict are coded fresh.
 - **Push** — a vector field driven by the bass that moves the picture by itself, so still images mosh too.
 - **Compression** — blockier luma steps, and colour smeared over bigger blocks.
-- **Sustain** — how far loud passages (a build, a drop) hold the mosh before it resolves.
+- **Sustain** — with Length in seconds, how far loud passages (a build, a drop) hold the mosh before it resolves.
 - **Music** — how much the loudness of the hit sets the mosh's length, strength and block size, and the bass the push.
 - **Refresh** — a clean keyframe now.
 
