@@ -246,6 +246,7 @@ private:
     void   try_apply_shuffle_seek();  // apply pending random offset once seekable
     float  media_current_t() const;
     float  beat_envelope(float t_seconds, float decay_s = 0.12f) const;  // 1 at a beat, exp decay
+    int    last_event_frame(float t_seconds, bool onset) const;  // analysis frame of the last beat / onset, -1 none
     int    media_library_count() const;
 
     // ── Shuffle mode ────────────────────────────────────────────────────────
@@ -455,6 +456,12 @@ private:
     QCheckBox* glass_enabled_cb_{nullptr};
     QCheckBox* shake_enabled_cb_{nullptr};
     QCheckBox* watercolor_enabled_cb_{nullptr};
+    QCheckBox* datamosh_enabled_cb_{nullptr};
+    QComboBox* mosh_mode_combo_{nullptr};
+    QComboBox* mosh_trigger_combo_{nullptr};
+    QComboBox* mosh_style_combo_{nullptr};
+    QCheckBox* mosh_cuts_cb_{nullptr};
+    int        shuffle_cut_count_{0};   // shuffle jumps so far: each is a cut for Datamosh
     QComboBox* glass_type_combo_{nullptr};
     QComboBox* glass_detail_combo_{nullptr};
     std::function<void()> glass_sync_colors_;   // repaints the swatches and pushes the setup

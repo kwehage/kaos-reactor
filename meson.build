@@ -220,6 +220,16 @@ foreach _name : ['watercolor_seed', 'watercolor_flow', 'watercolor_paper']
   )
 endforeach
 
+datamosh_targets = []
+foreach _name : ['datamosh_import', 'datamosh_motion', 'datamosh_decode', 'datamosh_out']
+  datamosh_targets += custom_target(_name + '_qsb',
+    input   : 'shaders' / (_name + '.frag'),
+    output  : _name + '.frag.qsb',
+    depend_files : files('shaders/datamosh_common.glsl'),
+    command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+
 branches_targets = []
 foreach _name : ['branches.comp', 'branches.vert', 'branches.frag']
   branches_targets += custom_target(_name.underscorify() + '_qsb',
@@ -245,7 +255,8 @@ shader_res = custom_target('shader_resources',
              particle_comp_qsb, particle_vert_qsb, particle_frag_qsb,
              raytrace_comp_qsb, rt_blit_frag_qsb, camera_shake_qsb]
             + fluid_comp_targets + fluid_srf_targets + frustum_targets
-            + voronoi_comp_targets + glass_targets + watercolor_targets + branches_targets,
+            + voronoi_comp_targets + glass_targets + watercolor_targets + datamosh_targets
+            + branches_targets,
 )
 
 # ── C++ sources ───────────────────────────────────────────────────────────────
@@ -262,6 +273,7 @@ sources = files(
   'kaos/reactor/camera_shake.cc',
   'kaos/reactor/shake_track.cc',
   'kaos/reactor/watercolor.cc',
+  'kaos/reactor/datamosh.cc',
   'kaos/reactor/branch_grower.cc',
   'kaos/reactor/reorderable_effect_list.cc',
   'kaos/reactor/video_encoder.cc',

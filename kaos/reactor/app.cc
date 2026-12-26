@@ -3709,6 +3709,131 @@ void App::build_layout() {
             });
         }
 
+        // ── Datamosh: the picture decoded without its keyframes ─────────────────
+        {
+            auto* cb = new QCheckBox("Datamosh");
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            cb->setToolTip("Plays the picture as a broken video: beats drop a keyframe so the old "
+                           "picture melts into the new motion, or hold a P-frame so it smears.\n"
+                           "Cuts between media items become moshed transitions.\n"
+                           "Moshes everything above it; drag it anywhere in Color or Warps.");
+            datamosh_enabled_cb_ = cb;
+
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            auto combo_row = [&](const char* lbl, QStringList items, const char* tip,
+                                 float EffectParams::* field) {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel(lbl);
+                label->setFixedWidth(72);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* combo = new QComboBox();
+                combo->addItems(items);
+                combo->setCurrentIndex(int(effect_params_.*field));
+                combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+                combo->setToolTip(tip);
+                row->addWidget(label);
+                row->addWidget(combo, 1);
+                rows_l->addLayout(row);
+                connect(combo, &QComboBox::currentIndexChanged, this, [this, field](int i) {
+                    effect_params_.*field = float(i);
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+                return combo;
+            };
+            mosh_mode_combo_ = combo_row("Mode", {"I-Frame Drop", "P-Frame Hold", "Both"},
+                "I-Frame Drop: the keyframe is lost, so the next frames' motion and changes are "
+                "painted onto the old picture, which melts into the new.\n"
+                "P-Frame Hold: one frame's motion is repeated, smearing the picture further "
+                "every frame (bloom).\nBoth: each trigger does one or the other "
+                "(with Beats + Onsets: beats drop, onsets hold).",
+                &EffectParams::mosh_mode);
+            mosh_trigger_combo_ = combo_row("Trigger", {"Beats", "Onsets", "Beats + Onsets", "Cuts Only"},
+                "What starts a mosh. Cuts Only moshes only the cuts between media items.",
+                &EffectParams::mosh_trigger);
+            mosh_style_combo_ = combo_row("Transition",
+                {"Melt", "Pull Apart", "Bloom Wipe", "Block Reveal", "Glitch Cut", "Random"},
+                "How the clean picture comes back at the end of a mosh, and how a cut moves "
+                "to the next item:\nMelt: blobs of the new picture, colour bleeding in first.\n"
+                "Pull Apart: the old picture is torn outwards from a point that opens first.\n"
+                "Bloom Wipe: a held P-frame smears while the new picture wipes across.\n"
+                "Block Reveal: macroblocks refresh one by one.\n"
+                "Glitch Cut: a short burst of scrambled blocks, then the cut.",
+                &EffectParams::mosh_style);
+            {
+                auto* row = new QHBoxLayout();
+                mosh_cuts_cb_ = new QCheckBox("Mosh Cuts");
+                mosh_cuts_cb_->setChecked(effect_params_.mosh_cuts > 0.5f);
+                mosh_cuts_cb_->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
+                mosh_cuts_cb_->setToolTip("Cuts between media items on the timeline (or shuffle "
+                                          "jumps) are moshed transitions instead of hard cuts.");
+                auto* refresh = new QPushButton("Refresh");
+                refresh->setStyleSheet("QPushButton { color:#ccc; font-size:11px; padding:2px 8px; }");
+                refresh->setToolTip("A clean keyframe now (preview only).");
+                row->addWidget(mosh_cuts_cb_);
+                row->addStretch(1);
+                row->addWidget(refresh);
+                rows_l->addLayout(row);
+                connect(mosh_cuts_cb_, &QCheckBox::toggled, this, [this](bool on) {
+                    effect_params_.mosh_cuts = on ? 1.f : 0.f;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+                connect(refresh, &QPushButton::clicked, this,
+                        [this]() { preview_widget_->refresh_datamosh(); });
+            }
+            add_fx_extras(rows_l, cb, "datamosh", "Datamosh", {
+                {"chance", "Chance", 0, 100, 50, 0.01f, false, &EffectParams::mosh_chance,
+                 "Share of beats or onsets that start a mosh. A mosh runs to its clean keyframe "
+                 "before the next one can start."},
+                {"hold", "Hold", 1, 100, 15, 0.1f, false, &EffectParams::mosh_hold,
+                 "Seconds until the clean keyframe (louder hits last longer, see Music)."},
+                {"block", "Block", 4, 64, 16, 1.f, true, &EffectParams::mosh_block,
+                 "Macroblock size in pixels of a 1080-line picture (16 is H.264's)."},
+                {"vectors", "Vectors", 0, 300, 100, 0.01f, false, &EffectParams::mosh_vectors,
+                 "Gain on the motion vectors: above 100 the picture is dragged further than it "
+                 "moved."},
+                {"residual", "Residual", 0, 100, 40, 0.01f, false, &EffectParams::mosh_residual,
+                 "How much of the new picture's changes are painted onto the old one. 0 is pure "
+                 "motion smear; high values bring the new picture through in luma first."},
+                {"intra", "Intra", 0, 100, 20, 0.01f, false, &EffectParams::mosh_intra,
+                 "How readily blocks the motion can't predict are coded fresh, so pieces of the "
+                 "new picture pop in."},
+                {"push", "Push", 0, 200, 30, 0.01f, false, &EffectParams::mosh_push,
+                 "A vector field driven by the bass that moves the picture by itself, so still "
+                 "images mosh too."},
+                {"compression", "Compression", 0, 100, 40, 0.01f, false,
+                 &EffectParams::mosh_compression,
+                 "Quantisation: blockier luma steps and colour smeared over bigger blocks."},
+                {"reveal", "Reveal", 0, 100, 50, 0.01f, false, &EffectParams::mosh_reveal,
+                 "Share of the mosh spent bringing the clean picture back in the Transition "
+                 "style. 0 = a hard keyframe at the end."},
+                {"sustain", "Sustain", 0, 100, 30, 0.01f, false, &EffectParams::mosh_sustain,
+                 "How much loud passages (builds, drops) hold the mosh before it resolves."},
+                {"react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::mosh_react,
+                 "How much the loudness of the hit sets the mosh's length, strength and block "
+                 "size, and the bass the push."},
+            });
+
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            color_list_->add_panel(panel, FX_DATAMOSH);
+            color_list_->share_panel(FX_DATAMOSH, warp_list_);
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+            connect(cb, &QCheckBox::toggled, this, [this](bool on) {
+                preview_widget_->set_datamosh(on);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+        }
+
         // ── Stained glass: lamp behind the picture + smoke in front of it ──────
         {
             auto* cb = new QCheckBox("Stained Glass");
@@ -4729,6 +4854,8 @@ void App::update_time_label(int ms) {
         faded.melt_phase       = spin_at(ms / 1000.f, melt_spin_);
         faded.bleed_phase      = spin_at(ms / 1000.f, bleed_spin_);
         faded.hypno_phase = std::fmod(std::fmod(spin_at(ms / 1000.f, hypno_spin_), 4.f) + 4.f, 4.f);
+        faded.mosh_beat_id  = float(last_event_frame(ms / 1000.f, false));
+        faded.mosh_onset_id = float(last_event_frame(ms / 1000.f, true));
         preview_widget_->set_frame_data(
             analysis_.frames[analysis_.frame_for_time(ms / 1000.f)], faded);
         waveform_widget_->set_position(pos_t);
@@ -4919,6 +5046,19 @@ float App::beat_envelope(float t_seconds, float decay_s) const {
         }
     }
     return 0.f;
+}
+
+// The beat (or onset) most recently passed, as a frame of the analysis, so a mosh
+// fires on the same events in realtime and in export even if frames are skipped.
+int App::last_event_frame(float t_seconds, bool onset) const {
+    if (analysis_.empty() || analysis_.fps <= 0.f) return -1;
+    const int cur  = analysis_.frame_for_time(t_seconds);
+    const int stop = std::max(0, cur - int(10.f * analysis_.fps));
+    for (int i = cur; i >= stop; --i) {
+        const FrameData& f = analysis_.frames[size_t(i)];
+        if (onset ? f.onset : f.beat) return i;
+    }
+    return -1;
 }
 
 float App::spin_at(float t_seconds, SpinCache& c) const {
@@ -5189,6 +5329,7 @@ unsigned App::shuffle_rand() {
 }
 
 void App::shuffle_pick(int n) {
+    ++shuffle_cut_count_;
     int next = 0;
     if (n > 1) {
         if (shuffle_random_) {  // random, avoiding an immediate repeat
@@ -5418,6 +5559,7 @@ void App::update_media_display(float t_seconds, bool exporting) {
         preview_widget_->set_source_dim(0.f);
         video_seek_pending_ = true;  // re-sync when the timeline takes over again
         update_shuffle_display(t_seconds, exporting);
+        preview_widget_->set_media_cut(1000000 + shuffle_cut_count_);
         return;
     }
     if (video_player_->playbackRate() != 1.0) video_player_->setPlaybackRate(1.0);
@@ -5427,6 +5569,8 @@ void App::update_media_display(float t_seconds, bool exporting) {
     const float t   = (dur > 0.f) ? std::clamp(t_seconds / dur, 0.f, 1.f) : 0.f;
     const ActiveMedia m   = media_timeline_->media_at(t);
     const auto&       cl  = media_timeline_->clips();
+    // A crossfade counts as the cut to the incoming clip.
+    preview_widget_->set_media_cut(m.a < 0 ? -1 : m.b >= 0 ? m.b : m.a);
 
     if (m.a < 0) {  // gap → black
         media_mode_ = MediaMode::Gap;
@@ -5794,6 +5938,8 @@ void App::export_tick() {
     faded.melt_phase           = spin_at(time_s, melt_spin_);
     faded.bleed_phase          = spin_at(time_s, bleed_spin_);
     faded.hypno_phase          = std::fmod(std::fmod(spin_at(time_s, hypno_spin_), 4.f) + 4.f, 4.f);
+    faded.mosh_beat_id         = float(last_event_frame(time_s, false));
+    faded.mosh_onset_id        = float(last_event_frame(time_s, true));
 
     preview_widget_->set_song_time(double(export_frame_) / double(export_fps_), false);
     preview_widget_->set_frame_data(frame, faded);
@@ -6123,6 +6269,13 @@ void App::do_save_project(const QString& path) {
         };
         root["amp_shake_setup"] = QJsonObject{{"enabled", shake_enabled_cb_->isChecked()}};
         root["watercolor_setup"] = QJsonObject{{"enabled", watercolor_enabled_cb_->isChecked()}};
+        root["datamosh_setup"] = QJsonObject{
+            {"enabled", datamosh_enabled_cb_->isChecked()},
+            {"mode",    mosh_mode_combo_->currentIndex()},
+            {"trigger", mosh_trigger_combo_->currentIndex()},
+            {"style",   mosh_style_combo_->currentIndex()},
+            {"cuts",    mosh_cuts_cb_->isChecked()},
+        };
     }
 
     QJsonDocument doc(root);
@@ -6325,6 +6478,12 @@ void App::do_load_project(const QString& path) {
         glass_sync_colors_();
         shake_enabled_cb_->setChecked(root["amp_shake_setup"].toObject()["enabled"].toBool());
         watercolor_enabled_cb_->setChecked(root["watercolor_setup"].toObject()["enabled"].toBool());
+        const QJsonObject mosh = root["datamosh_setup"].toObject();
+        mosh_mode_combo_->setCurrentIndex(mosh["mode"].toInt(0));
+        mosh_trigger_combo_->setCurrentIndex(mosh["trigger"].toInt(0));
+        mosh_style_combo_->setCurrentIndex(mosh["style"].toInt(0));
+        mosh_cuts_cb_->setChecked(mosh["cuts"].toBool(true));
+        datamosh_enabled_cb_->setChecked(mosh["enabled"].toBool());
     }
 
     if (root.contains("shuffle")) {

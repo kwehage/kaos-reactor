@@ -56,7 +56,8 @@ enum EffectIndex : int {
 inline constexpr int FX_STAINED_GLASS = 1000;
 inline constexpr int FX_AMP_SHAKE     = 1001;
 inline constexpr int FX_WATERCOLOR    = 1002;
-inline constexpr int kStageEffects[]  = {FX_WATERCOLOR, FX_STAINED_GLASS, FX_AMP_SHAKE};
+inline constexpr int FX_DATAMOSH      = 1003;
+inline constexpr int kStageEffects[]  = {FX_WATERCOLOR, FX_DATAMOSH, FX_STAINED_GLASS, FX_AMP_SHAKE};
 
 inline constexpr bool is_uv_warp(int fx) {
     return fx == FX_WAVE || fx == FX_DISPLACEMENT || fx == FX_PERLIN ||
@@ -276,6 +277,25 @@ struct EffectParams {
     float paint_pigment{1.f};
     float paint_coverage{1.f};      // 0 = blank paper
     float paint_react{0.6f};
+
+    // Datamosh stage (see datamosh.h; not part of EffectUBO).
+    float mosh_mode{0.f};           // 0 I-frame drop, 1 P-frame hold, 2 both
+    float mosh_trigger{0.f};        // 0 beats, 1 onsets, 2 beats and onsets, 3 media cuts only
+    float mosh_style{0.f};          // 0 melt, 1 pull, 2 bloom wipe, 3 block reveal, 4 glitch cut, 5 random
+    float mosh_cuts{1.f};           // 1 = cuts between media items are moshed transitions
+    float mosh_chance{0.5f};        // share of triggers that drop / hold
+    float mosh_hold{1.5f};          // seconds before the clean keyframe
+    float mosh_block{16.f};         // macroblock size, pixels of a 1080-line picture
+    float mosh_vectors{1.f};        // motion vector gain
+    float mosh_residual{0.4f};      // how much of the new picture the residual carries
+    float mosh_intra{0.2f};         // how readily badly predicted blocks are coded fresh
+    float mosh_push{0.3f};          // music vector field (moves still pictures)
+    float mosh_compression{0.4f};   // residual quantisation, chroma block size
+    float mosh_reveal{0.5f};        // share of the episode spent bringing the picture back
+    float mosh_sustain{0.3f};       // loud passages hold the mosh
+    float mosh_react{0.6f};
+    float mosh_beat_id{-1.f};       // runtime: analysis frame of the last beat
+    float mosh_onset_id{-1.f};      // runtime: analysis frame of the last onset
 };
 
 // Mirror of the GLSL std140 UBO in image.frag — layout must match exactly.

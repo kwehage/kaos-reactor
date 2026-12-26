@@ -550,6 +550,7 @@ std::vector<PreviewWidget::Segment> PreviewWidget::segments() const {
         const bool active = fx == FX_STAINED_GLASS ? glass_setup_.enabled
                           : fx == FX_AMP_SHAKE     ? shake_enabled_ && shake_track_ != nullptr
                           : fx == FX_WATERCOLOR    ? watercolor_enabled_
+                          : fx == FX_DATAMOSH      ? datamosh_enabled_
                                                    : false;
         if (fx < FX_COUNT)          out.back().effects.push_back(fx);
         else if (active && !world)  out.push_back({fx, {}});
@@ -713,6 +714,24 @@ void PreviewWidget::set_watercolor(bool enabled) {
     request_frame();
 }
 
+void PreviewWidget::set_datamosh(bool enabled) {
+    if (enabled && !datamosh_enabled_) {
+        datamosh_.start_over();
+        datamosh_clock_.invalidate();
+    }
+    datamosh_enabled_ = enabled;
+    request_frame();
+}
+
+void PreviewWidget::refresh_datamosh() {
+    datamosh_.refresh();
+    request_frame();
+}
+
+void PreviewWidget::set_media_cut(int id) {
+    media_cut_id_ = id;
+}
+
 void PreviewWidget::set_shake_track(std::shared_ptr<const ShakeTrack> track) {
     shake_track_ = std::move(track);
     request_frame();
@@ -789,6 +808,16 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
                                                live ? ubo_data_.beat_env : 0.f});
             picture  = watercolor_.output_texture();
             bindings = watercolor_.output_bindings();
+        } else if (chain[i].stage == FX_DATAMOSH) {
+            const bool live = music_is_live();
+            datamosh_.render(rhi_, cb, {picture, bg_texture_, region, size,
+                                        step_seconds(datamosh_clock_)},
+                             stage_params_,
+                             {live ? ubo_data_.rms : 0.f, live ? ubo_data_.bass : 0.f,
+                              int(stage_params_.mosh_beat_id), int(stage_params_.mosh_onset_id),
+                              media_cut_id_});
+            picture  = datamosh_.output_texture();
+            bindings = datamosh_.output_bindings();
         } else {
             double t = song_time_;
             if (song_running_ && !exporting_)
@@ -874,6 +903,7 @@ void PreviewWidget::set_exporting(bool exporting, float fps) {
     if (exporting) {   // identical simulations on every export
         stained_glass_.reset_smoke();
         watercolor_.start_over();
+        datamosh_.start_over();
         for (int i = 0; i < particle_effect_count_; ++i)
             if (is_branches(i)) last_particle_modes_[i] = -1;
     }
@@ -1147,6 +1177,7 @@ void PreviewWidget::releaseResources() {
     stained_glass_.release();
     camera_shake_.release();
     watercolor_.release();
+    datamosh_.release();
     rhi_ = nullptr;
 }
 
@@ -3803,6 +3834,7 @@ void PreviewWidget::cleanup() {
     stained_glass_.release_frame_resources();
     camera_shake_.release_frame_resources();
     watercolor_.release_frame_resources();
+    datamosh_.release_frame_resources();
     delete bindings_3d_fx_;      bindings_3d_fx_      = nullptr;
     delete scene_3d_cap_;        scene_3d_cap_        = nullptr;
     delete composite_pipeline_;    composite_pipeline_    = nullptr;
