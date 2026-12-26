@@ -244,6 +244,7 @@ const int MASK_RING   = 3;
 const int MASK_LUMA   = 4;
 const int MASK_EDGES  = 5;
 const int MASK_FRAME  = 6;
+const int MASK_DEPTH  = 7;   // pseudo-depth from smoothed brightness
 
 int fx_at(int i) {
     int slot = i + 1;
@@ -410,7 +411,9 @@ vec2 mask_pos() {
 
 int mask_shape(int m) { return int(u.masks[m * 5].x + 0.5); }
 
-bool mask_is_field(int shape) { return shape == MASK_LUMA || shape == MASK_EDGES; }
+bool mask_is_field(int shape) {
+    return shape == MASK_LUMA || shape == MASK_EDGES || shape == MASK_DEPTH;
+}
 
 // Signed distance (negative inside, in frame heights) to the edge of an analytic
 // mask shape. The bass swells the shape and beats pulse it, by the mask's React.
@@ -461,6 +464,27 @@ float edge_strength(vec2 uv) {
 
 // Coverage 0..1 of mask m at screen position p. `col` is the picture there (for
 // the luminance key; x < 0 = sample the source at uv). `extra` widens the edge.
+// Pseudo-depth: brightness smoothed over a wide area (so texture and small
+// highlights drop out and only the large-scale haze remains), mapped from Luma
+// Low (near, 0) to Luma High (far, 1). In fog, mist and aerial perspective the
+// distance is brighter; Invert flips it for dark distances (night, tunnels).
+float luma_depth(int m, vec2 uv, float extra) {
+    vec4  b = u.masks[m * 5 + 1], c = u.masks[m * 5 + 2];
+    float r = 0.02 + 0.5 * max(b.y, 0.0) + extra;
+    vec2  a = vec2(r / u.viewport_ar, r);
+    float sum = luma_of(src_sample(uv).rgb), wsum = 1.0;
+    for (int i = 0; i < 20; ++i) {
+        float ang = float(i) * 2.39996;               // golden angle spiral
+        float rad = sqrt((float(i) + 0.5) / 20.0);
+        float w   = 1.0 - 0.5 * rad;
+        sum  += w * luma_of(src_sample(uv + a * rad * vec2(cos(ang), sin(ang))).rgb);
+        wsum += w;
+    }
+    float l  = sum / wsum;
+    float lo = c.z - 0.12 * c.y * u.beat_env, hi = max(c.w, lo + 1e-3);
+    return smoothstep(lo, hi, l);
+}
+
 float mask_cover(int m, vec2 p, vec3 col, vec2 uv, float extra) {
     vec4  b = u.masks[m * 5 + 1], c = u.masks[m * 5 + 2];
     int   shape = mask_shape(m);
@@ -474,6 +498,7 @@ float mask_cover(int m, vec2 p, vec3 col, vec2 uv, float extra) {
         if (hi < 0.999) k *= 1.0 - smoothstep(hi - soft, hi + soft, l);
         return k;
     }
+    if (shape == MASK_DEPTH) return luma_depth(m, uv, extra);
     if (shape == MASK_EDGES) {
         float e = edge_strength(uv);
         return smoothstep(b.x - soft, b.x + soft, e);
@@ -545,7 +570,9 @@ vec3 apply_gradient_map(vec3 color, vec2 p, vec2 uv) {
     float react = u.grad_cfg2.z;
     if (src >= 1 && src <= MASK_COUNT && mask_shape(src - 1) != MASK_OFF) {
         float spread = max(u.grad_cfg2.x * (1.0 + 0.6 * react * u.bass), 1e-3);
-        float e = clamp(1.0 - abs(mask_dist(src - 1, p, color, uv)) / spread, 0.0, 1.0);
+        float e = mask_shape(src - 1) == MASK_DEPTH
+                ? pow(mask_cover(src - 1, p, color, uv, 0.0), 1.0 / spread)   // colour by depth
+                : clamp(1.0 - abs(mask_dist(src - 1, p, color, uv)) / spread, 0.0, 1.0);
         t = mix(e, e * (0.35 + 1.3 * l), u.grad_cfg2.y);
     }
     t = t * (1.0 + 0.3 * react * u.bass) + u.grad_cfg.w + 0.12 * react * u.beat_env;

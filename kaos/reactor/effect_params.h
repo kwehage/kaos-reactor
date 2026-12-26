@@ -83,6 +83,7 @@ enum MaskShape {
     kMaskLuma,        // a luminance key: the picture's brightness between Low and High
     kMaskImageEdges,  // the picture's own edges
     kMaskFrameEdge,   // a border around the frame
+    kMaskLumaDepth,   // pseudo-depth: smoothed brightness, near at Luma Low, far at Luma High
     kMaskShapeCount
 };
 

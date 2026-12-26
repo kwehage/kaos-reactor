@@ -3616,11 +3616,15 @@ void App::build_layout() {
                 head->setStyleSheet("color: #888; font-size: 10px; font-weight: bold; padding-top: 4px;");
                 rows_l->addWidget(head);
                 QComboBox* shape = add_combo(rows_l, "Shape",
-                    {"Off", "Portal", "Circle", "Ring", "Luma Key", "Image Edges", "Frame Edge"}, 0,
+                    {"Off", "Portal", "Circle", "Ring", "Luma Key", "Image Edges", "Frame Edge",
+                     "Luma Depth"}, 0,
                     "Portal: a circle whose rim flows with noise, an organic opening.\n"
                     "Circle, Ring: plain shapes.\nLuma Key: the picture's brightness between Luma "
                     "Low and Luma High.\nImage Edges: the picture's own outlines.\nFrame Edge: a "
-                    "border around the frame.");
+                    "border around the frame.\nLuma Depth: a pseudo-depth from the brightness smoothed "
+                    "over a wide area, near at Luma Low and far at Luma High (fog and haze are "
+                    "brighter with distance; Invert for dark distances). Softness widens the "
+                    "smoothing. As a Gradient Map source it colours by depth.");
                 mask_shape_combo_[m] = shape;
                 connect(shape, &QComboBox::currentIndexChanged, this, [this, m](int i) {
                     effect_params_.masks[m].shape = float(i);

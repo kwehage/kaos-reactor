@@ -159,6 +159,7 @@ Up to three masks (**Masks** in **2D EFFECTS**) limit where an effect applies. E
 - **Portal** — an organic blob whose rim flows and swells; **Noise** sets how ragged the rim is, **Lobes** how many bulges it has, **Flow** how fast they move.
 - **Circle**, **Ring** — at **Centre X/Y** with **Radius**; a ring is **Width** wide.
 - **Luma Key** — the parts of the picture between **Luma Low** and **Luma High** (the sky, the fog, a light source); beats open the key wider.
+- **Luma Depth** — a pseudo-depth for scenes where haze grows with distance (fog, mist, aerial perspective): the brightness smoothed over a wide area (**Softness** widens it), near at **Luma Low** and far at **Luma High**; **Invert** for dark distances. Keying by it puts an effect only into the distance or only onto the foreground, and as the **Gradient Map** source it colours by depth (**Spread** bends the ramp). It is an estimate from brightness, not measured depth: a bright object up close reads as far.
 - **Image Edges** — near the edges in the picture, **Width** wide.
 - **Frame Edge** — a band around the border of the frame.
 
