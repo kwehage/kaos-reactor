@@ -41,6 +41,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QShortcut>
+#include <QSpinBox>
 #include <QSlider>
 #include <QSplitter>
 #include <QTimer>
@@ -3951,6 +3952,34 @@ void App::build_layout() {
                 push();
             });
 
+            // Where the typed text comes from, and the seed for code and glyphs.
+            auto* source_row = new QHBoxLayout();
+            auto* source_label = new QLabel("Text");
+            source_label->setFixedWidth(72);
+            source_label->setStyleSheet("color: #aaa; font-size: 11px;");
+            hud_source_combo_ = new QComboBox();
+            hud_source_combo_->addItems({"Text", "C++ code", "Alien glyphs"});
+            hud_source_combo_->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+            hud_source_combo_->setToolTip(
+                "Text: the text below, typed out and repeated.\n"
+                "C++ code: kaos-reactor's own source, passages from its files scrolling like a "
+                "terminal.\n"
+                "Alien glyphs: an invented script, scrolling like a terminal.\n"
+                "Code and glyphs type on without end; Typing sets the speed and Music adds a "
+                "burst on every beat.");
+            hud_seed_spin_ = new QSpinBox();
+            hud_seed_spin_->setRange(1, 9999);
+            hud_seed_spin_->setValue(hud_setup_.seed);
+            hud_seed_spin_->setPrefix("Seed ");
+            hud_seed_spin_->setStyleSheet("QSpinBox { color:#ccc; font-size:11px; }");
+            hud_seed_spin_->setToolTip("C++ code: which files and passages, in what order.\n"
+                                       "Alien glyphs: the alphabet, its words and its lines.");
+            hud_seed_spin_->setVisible(false);
+            source_row->addWidget(source_label);
+            source_row->addWidget(hud_source_combo_, 1);
+            source_row->addWidget(hud_seed_spin_);
+            rows_l->addLayout(source_row);
+
             hud_text_edit_ = new QPlainTextEdit();
             hud_text_edit_->setPlainText(DefaultHudText());
             hud_setup_.text = DefaultHudText();
@@ -3962,6 +3991,16 @@ void App::build_layout() {
             rows_l->addWidget(hud_text_edit_);
             connect(hud_text_edit_, &QPlainTextEdit::textChanged, this, [this, push]() {
                 hud_setup_.text = hud_text_edit_->toPlainText();
+                push();
+            });
+            connect(hud_source_combo_, &QComboBox::currentIndexChanged, this, [this, push](int i) {
+                hud_setup_.source = std::clamp(i, 0, int(kHudSourceCount) - 1);
+                hud_text_edit_->setVisible(hud_setup_.source == kHudSourceText);
+                hud_seed_spin_->setVisible(hud_setup_.source != kHudSourceText);
+                push();
+            });
+            connect(hud_seed_spin_, &QSpinBox::valueChanged, this, [this, push](int v) {
+                hud_setup_.seed = v;
                 push();
             });
 
@@ -3995,11 +4034,13 @@ void App::build_layout() {
                 {"y", "Text Y", 0, 100, 14, 0.01f, false, &EffectParams::hud_y,
                  "Where the text block starts, from the top."},
                 {"typing", "Typing", 0, 100, 40, 0.01f, false, &EffectParams::hud_typing,
-                 "How fast the text types itself out (then it waits and starts again)."},
+                 "How fast the text types itself out (Text waits at the end and starts "
+                 "again; code and glyphs scroll on)."},
                 {"flicker", "Flicker", 0, 100, 30, 0.01f, false, &EffectParams::hud_flicker,
                  "How often the HUD dims or drops out for a frame; more on the beat."},
                 {"react", "Music", 0, 100, 50, 0.01f, false, &EffectParams::hud_react,
-                 "How much beats flash the HUD and shove lines of text sideways."},
+                 "How much beats flash the HUD and shove lines of text sideways; with code "
+                 "or glyphs, how much each beat types in a burst."},
                 {"grid", "Grid", 0, 100, 0, 0.01f, false, &EffectParams::hud_grid,
                  "0: \"+\" marks in the corners only; higher: a grid of them."},
             });
@@ -7583,6 +7624,8 @@ void App::do_save_project(const QString& path) {
         };
         root["hud_setup"] = QJsonObject{
             {"enabled",  hud_cb_->isChecked()},
+            {"source",   QString(kHudSourceKeys[hud_source_combo_->currentIndex()])},
+            {"seed",     hud_seed_spin_->value()},
             {"text",     hud_text_edit_->toPlainText()},
             {"marks",    hud_marks_cb_->isChecked()},
             {"frame",    hud_frame_cb_->isChecked()},
@@ -7865,6 +7908,12 @@ void App::do_load_project(const QString& path) {
         depth_shown_.clear();
         const QJsonObject hud = root["hud_setup"].toObject();
         hud_text_edit_->setPlainText(hud["text"].toString(DefaultHudText()));
+        const QString hud_source = hud["source"].toString(kHudSourceKeys[kHudSourceText]);
+        int source_index = kHudSourceText;
+        for (int i = 0; i < kHudSourceCount; ++i)
+            if (hud_source == QLatin1String(kHudSourceKeys[i])) source_index = i;
+        hud_source_combo_->setCurrentIndex(source_index);
+        hud_seed_spin_->setValue(hud["seed"].toInt(1));
         hud_marks_cb_->setChecked(hud["marks"].toBool(true));
         hud_frame_cb_->setChecked(hud["frame"].toBool(true));
         hud_lines_cb_->setChecked(hud["lines"].toBool(true));

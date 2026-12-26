@@ -40,6 +40,7 @@ QT_FORWARD_DECLARE_CLASS(QLineEdit)
 QT_FORWARD_DECLARE_CLASS(QPlainTextEdit)
 QT_FORWARD_DECLARE_CLASS(QNetworkAccessManager)
 QT_FORWARD_DECLARE_CLASS(QProgressDialog)
+QT_FORWARD_DECLARE_CLASS(QSpinBox)
 QT_FORWARD_DECLARE_CLASS(QListWidget)
 QT_FORWARD_DECLARE_CLASS(QListWidgetItem)
 QT_FORWARD_DECLARE_CLASS(QMediaPlayer)
@@ -538,6 +539,8 @@ private:
     QString                       layer_shown_key_[kOverlayLayers];
     QCheckBox* layers_cb_{nullptr};
     QCheckBox*      hud_cb_{nullptr};
+    QComboBox*      hud_source_combo_{nullptr};
+    QSpinBox*       hud_seed_spin_{nullptr};
     QPlainTextEdit* hud_text_edit_{nullptr};
     QCheckBox*      hud_marks_cb_{nullptr};
     QCheckBox*      hud_frame_cb_{nullptr};
