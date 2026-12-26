@@ -16,7 +16,7 @@ vec2  origin;
 int   n;      // samples across the block
 float step_;
 
-float sad(vec2 d) {
+float block_sad(vec2 d) {
     vec2  inv = 1.0 / m.sizes.xy;
     float s = 0.0;
     for (int j = 0; j < n; j++) {
@@ -40,7 +40,7 @@ void main() {
     step_  = B / float(n);
 
     vec2  best = vec2(0.0);
-    float cost = sad(best);
+    float cost = block_sad(best);
     float zero = cost;
     // Predictors: this block and its neighbours in the last field.
     const ivec2 nb[5] = ivec2[](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
@@ -48,7 +48,7 @@ void main() {
         ivec2 q = clamp(idx + nb[k], ivec2(0), ivec2(m.sizes.zw) - 1);
         vec2  d = round(texelFetch(u_last, q, 0).rg);
         if (d == best) continue;
-        float c = sad(d);
+        float c = block_sad(d);
         if (c < cost) { cost = c; best = d; }
     }
     // Three-step search around the best predictor.
@@ -59,7 +59,7 @@ void main() {
             if (k == 4) continue;
             vec2 d = centre + vec2(k % 3 - 1, k / 3 - 1) * s;
             if (any(greaterThan(abs(d), vec2(range)))) continue;
-            float c = sad(d);
+            float c = block_sad(d);
             if (c < cost) { cost = c; best = d; }
         }
     }
@@ -68,7 +68,7 @@ void main() {
     for (int k = 0; k < 9; k++) {
         if (k == 4) continue;
         vec2  d = centre + vec2(k % 3 - 1, k / 3 - 1) * 0.5;
-        float c = sad(d);
+        float c = block_sad(d);
         if (c < cost) { cost = c; best = d; }
     }
     // Skip block: nearly as good as standing still.
