@@ -29,6 +29,8 @@ link below, or file bug reports and feature requests on the
   - [UV warp effects](#uv-warp-effects)
   - [Colour effects](#colour-effects)
   - [Glow, texture, and atmosphere](#glow-texture-and-atmosphere)
+  - [Masks, gradient map and blending](#masks-gradient-map-and-blending)
+  - [Datamosh](#datamosh)
   - [Cinematic Zoom](#cinematic-zoom)
 - [Export](#export)
 - [Prerequisites](#prerequisites)
@@ -144,6 +146,26 @@ Repaints the picture or video in watercolor (in the Color list in **2D EFFECTS**
 - **Edges**, **Paper**, **Pigment** — dried rims, paper texture, strength of the paint.
 - **Coverage** — how much of the paper is painted. Automate it from 0 to 100 to have the picture paint itself in.
 - **Music** — how much the song drives it.
+
+### Masks, gradient map and blending
+
+Up to three masks (**Masks** in **2D EFFECTS**) limit where an effect applies. Each has a **Shape**:
+
+- **Portal** — an organic blob whose rim flows and swells; **Noise** sets how ragged the rim is, **Lobes** how many bulges it has, **Flow** how fast they move.
+- **Circle**, **Ring** — at **Centre X/Y** with **Radius**; a ring is **Width** wide.
+- **Luma Key** — the parts of the picture between **Luma Low** and **Luma High** (the sky, the fog, a light source); beats open the key wider.
+- **Image Edges** — near the edges in the picture, **Width** wide.
+- **Frame Edge** — a band around the border of the frame.
+
+**Softness** feathers the edge, and **React** sets how much the bass swells the shape and beats pulse it. **Show** draws one mask over the dimmed picture while setting it up.
+
+Every colour effect and warp has a **Mask** row: **Mask** picks the mask it applies inside (**Invert** for outside), **Blend** how it combines with the picture under it (**Normal**, **Screen**, **Add**, **Multiply**, **Difference**, **Overlay**, **Soft Light**) and **Opacity** how much of it shows. Invert with a soft mask makes a soft inversion; a masked warp bends only the inside of the mask. Datamosh and the other stage effects do not take a mask yet.
+
+| Effect | What it does |
+|---|---|
+| **Gradient Map** | Recolours the picture through a gradient of up to eight stops: a preset (**Heat Map**, **Infrared**, **Ember**, **Ice**, **Toxic**, **Dusk**) or **Stops** typed as `#rrggbb@position`, comma separated. **Source** picks along it by the brightness or by the distance from a mask edge (**Spread** sets how far it reaches, **Luma** how much the picture textures it). **Cycle** scrolls the colours with the music; **React** sets how far beats push them. Duotone is unchanged. |
+| **LUT** | Grades the picture through a 3D LUT from a `.cube` file (**Load .cube**); **Intensity** mixes it in. The path is saved in the project. |
+| **Mask Glow** | A halo around a mask's edge with a thin chromatic, iridescent rim: **Glow**, **Glow Reach**, **Fringe**, **Glow Hue** and **Glow Sat** in the mask's settings. The bass and beats swell it by the mask's **React**. |
 
 ### Datamosh
 

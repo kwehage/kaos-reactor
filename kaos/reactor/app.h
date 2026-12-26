@@ -30,6 +30,7 @@ QT_FORWARD_DECLARE_CLASS(QComboBox)
 QT_FORWARD_DECLARE_CLASS(QDoubleSpinBox)
 QT_FORWARD_DECLARE_CLASS(QFrame)
 QT_FORWARD_DECLARE_CLASS(QLabel)
+QT_FORWARD_DECLARE_CLASS(QLineEdit)
 QT_FORWARD_DECLARE_CLASS(QListWidget)
 QT_FORWARD_DECLARE_CLASS(QListWidgetItem)
 QT_FORWARD_DECLARE_CLASS(QMediaPlayer)
@@ -465,6 +466,33 @@ private:
     QCheckBox* mosh_cuts_cb_{nullptr};
     QComboBox* mosh_length_combo_{nullptr};
     QComboBox* mosh_accent_combo_{nullptr};
+
+    // Masks, per-effect compositing, Gradient Map, LUT, Mask Glow.
+    QCheckBox* masks_cb_{nullptr};
+    QComboBox* mask_view_combo_{nullptr};
+    QComboBox* mask_shape_combo_[kMaskCount]{};
+    QComboBox* grad_preset_combo_{nullptr};
+    QLineEdit* grad_stops_edit_{nullptr};
+    QComboBox* grad_source_combo_{nullptr};
+    QComboBox* glow_mask_combo_{nullptr};
+    QLabel*    lut_label_{nullptr};
+    QString    lut_path_;
+    struct FxCompWidgets {
+        QComboBox* mask{nullptr};
+        QCheckBox* invert{nullptr};
+        QComboBox* blend{nullptr};   // none for warps
+        QSlider*   opacity{nullptr};
+    };
+    FxCompWidgets fx_comp_widgets_[FX_COUNT]{};
+    void load_lut(const QString& path);
+    void set_mask_phases(EffectParams& p, float t_seconds) const;
+    static QStringList BlendModeNames();
+    static QStringList GradientPresetNames();
+    static QString     GradientPresetStops(int preset);   // empty for Custom
+    static void        ParseGradientStops(const QString& text, EffectParams& p);
+    // Reads a .cube 3D LUT: size^3 RGBA texels, red fastest. False on a bad file.
+    static bool        ReadCubeLut(const QString& path, std::vector<float>& rgba, int& size,
+                                   QString& error);
     QCheckBox* mosh_bar_cb_{nullptr};
     int        shuffle_cut_count_{0};   // shuffle jumps so far: each is a cut for Datamosh
     QComboBox* glass_type_combo_{nullptr};
@@ -499,6 +527,7 @@ private:
         std::vector<ControlPoint> pts;
     };
     mutable SpinCache          hypno_spin_, rings_spin_, checker_spin_, melt_spin_, bleed_spin_;
+    mutable SpinCache          grad_spin_, mask_spin_[kMaskCount];
     mutable std::vector<float> spin_base_;   // music_rate per analysis frame
     mutable float              spin_base_dur_{-1.f};
     float spin_at(float t_seconds, SpinCache& c) const;  // turns, unwrapped

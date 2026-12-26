@@ -56,6 +56,9 @@ public:
 
     void set_image(const QImage& image);
     void set_image_b(const QImage& image);   // second crossfade source
+    // 3D colour LUT for the LUT effect: size^3 RGBA texels in .cube order (red
+    // fastest); size 0 clears it.
+    void set_lut(std::vector<float> rgba, int size);
     void set_crossfade(float alpha);         // 0 = image A only, 1 = image B only
     void set_source_dim(float dim);          // fade to black: 0 = none, 1 = black
     void set_image_b_position(float pan_x, float pan_y, float zoom);  // source B framing
@@ -260,6 +263,13 @@ private:
     QRhiShaderResourceBindings* finish_scene(QRhiCommandBuffer* cb, const QRectF& region);
     EffectUBO ubo_data_{};
     float     time_{0.f};
+    void pack_compositing(const EffectParams& params);
+    void upload_lut_if_dirty(QRhiCommandBuffer* cb);
+    QRhiTexture*       lut_texture_{nullptr};
+    std::vector<float> pending_lut_;
+    int                pending_lut_size_{0};
+    int                lut_size_{0};
+    bool               lut_dirty_{false};
 
     RenderMode mode_{RenderMode::k2D};
     ViewMode   view_mode_{ViewMode::kCamera1};

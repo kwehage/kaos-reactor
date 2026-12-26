@@ -267,6 +267,7 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_data_.bleed_width = params.bleed_width;
     ubo_data_.bleed_ink = params.bleed_ink;
     ubo_data_.bleed_phase = params.bleed_phase;
+    pack_compositing(params);
 
     ubo_3d_.audio[0] = frame.rms;
     ubo_3d_.audio[1] = frame.bass;
@@ -392,6 +393,90 @@ void PreviewWidget::prepare_upload() {
 // Uploads the second crossfade source into texture_b_ if set_image_b() was
 // called since the last frame, resizing the texture (and rebinding the SRBs
 // that reference it) when the incoming image dimensions change.
+void PreviewWidget::set_lut(std::vector<float> rgba, int size) {
+    pending_lut_      = std::move(rgba);
+    pending_lut_size_ = size;
+    lut_dirty_        = true;
+    request_frame();
+}
+
+// Uploads a LUT given to set_lut(): N slices of N x N texels side by side, red
+// along x within a slice, green along y, blue selecting the slice.
+void PreviewWidget::upload_lut_if_dirty(QRhiCommandBuffer* cb) {
+    if (!lut_dirty_ || !lut_texture_) return;
+    const int  n    = pending_lut_size_;
+    const bool have = n >= 2 && pending_lut_.size() == size_t(n) * size_t(n) * size_t(n) * 4;
+    const QSize size = have ? QSize(n * n, n) : QSize(1, 1);
+    if (lut_texture_->pixelSize() != size) {
+        delete lut_texture_;
+        lut_texture_ = rhi_->newTexture(QRhiTexture::RGBA32F, size, 1);
+        lut_texture_->create();
+        rebuild_bindings();
+        rebuild_3d_fx_bindings();
+    }
+    std::vector<float> texels = have ? pending_lut_ : std::vector<float>{1.f, 1.f, 1.f, 1.f};
+    if (have) {
+        // .cube order is red fastest, then green, then blue.
+        for (int b = 0; b < n; ++b)
+            for (int g = 0; g < n; ++g)
+                for (int r = 0; r < n; ++r) {
+                    const size_t src = (size_t(b) * n * n + size_t(g) * n + size_t(r)) * 4;
+                    const size_t dst = (size_t(g) * n * n + size_t(b) * n + size_t(r)) * 4;
+                    std::copy_n(pending_lut_.begin() + std::ptrdiff_t(src), 4,
+                                texels.begin() + std::ptrdiff_t(dst));
+                }
+    }
+    QRhiTextureSubresourceUploadDescription desc(texels.data(), quint32(texels.size() * sizeof(float)));
+    auto* batch = rhi_->nextResourceUpdateBatch();
+    batch->uploadTexture(lut_texture_, QRhiTextureUploadDescription({QRhiTextureUploadEntry(0, 0, desc)}));
+    cb->resourceUpdate(batch);
+    lut_size_  = have ? n : 0;
+    lut_dirty_ = false;
+    ubo_data_.lut_cfg[1] = float(lut_size_);
+}
+
+// Masks, per-effect compositing, gradient map, LUT and Mask Glow, from the
+// parameters into ubo_data_.
+void PreviewWidget::pack_compositing(const EffectParams& p) {
+    EffectUBO& u = ubo_data_;
+    for (int fx = 0; fx < kMaxEffectOrder; ++fx) {
+        u.fx_comp[fx][0] = p.fx_mask[fx];
+        u.fx_comp[fx][1] = p.fx_mask_invert[fx];
+        u.fx_comp[fx][2] = p.fx_blend[fx];
+        u.fx_comp[fx][3] = std::clamp(p.fx_opacity[fx], 0.f, 1.f);
+    }
+    for (int m = 0; m < kMaskCount; ++m) {
+        const MaskParams& k = p.masks[m];
+        float(*v)[4] = &u.masks[m * 5];
+        const float rgb[4] = {k.glow_hue, k.glow_sat, 0.f, 0.f};
+        const float rows[5][4] = {
+            {k.shape, k.cx, k.cy, k.radius},
+            {k.width, k.softness, k.noise, k.noise_scale},
+            {k.phase, k.react, k.luma_lo, k.luma_hi},
+            {k.glow, k.glow_width, k.fringe, 0.f},
+            {rgb[0], rgb[1], rgb[2], rgb[3]},
+        };
+        for (int r = 0; r < 5; ++r) std::copy_n(rows[r], 4, v[r]);
+    }
+    const int stops = std::clamp(int(p.grad_stop_count), 1, kGradientStops);
+    for (int i = 0; i < kGradientStops; ++i) std::copy_n(p.grad_stops[std::min(i, stops - 1)], 4, u.grad_stops[i]);
+    u.grad_cfg[0]  = p.grad_intensity;
+    u.grad_cfg[1]  = p.grad_source;
+    u.grad_cfg[2]  = float(stops);
+    u.grad_cfg[3]  = p.grad_cycle;
+    u.grad_cfg2[0] = p.grad_spread;
+    u.grad_cfg2[1] = p.grad_luma;
+    u.grad_cfg2[2] = p.grad_react;
+    u.grad_cfg2[3] = p.grad_feedback;
+    u.lut_cfg[0]   = p.lut_intensity;
+    u.lut_cfg[1]   = float(lut_size_);
+    u.lut_cfg[2]   = p.lut_feedback;
+    u.glow_cfg[0]  = p.mask_glow_intensity;
+    u.glow_cfg[1]  = p.mask_glow_mask;
+    u.glow_cfg[2]  = p.mask_glow_feedback;
+    u.glow_cfg[3]  = p.mask_view;
+}
+
 void PreviewWidget::upload_image_b_if_dirty(QRhiResourceUpdateBatch* batch) {
     if (!image_b_dirty_ || pending_image_b_.isNull() || !texture_b_) return;
     if (texture_b_->pixelSize() != pending_image_b_.size()) {
@@ -490,6 +575,12 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
 
     init_voronoi_resources();
 
+    if (!lut_texture_) {   // a 1x1 stand-in until a LUT is loaded (lut_size_ 0 skips it)
+        lut_texture_ = rhi_->newTexture(QRhiTexture::RGBA32F, QSize(1, 1), 1);
+        lut_texture_->create();
+        lut_dirty_ = true;
+    }
+
     rebuild_bindings();
     rebuild_pipeline();
     rebuild_composite_bindings();
@@ -522,7 +613,7 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
 namespace {
 
 void pack_effect_order(EffectUBO& ubo, const std::vector<int>& order) {
-    const int n = std::min(static_cast<int>(order.size()), 43);
+    const int n = std::min(static_cast<int>(order.size()), kMaxEffectOrder - 1);
     ubo.effect_order[0] = static_cast<float>(n);
     for (int i = 0; i < n; i++)
         ubo.effect_order[i + 1] = static_cast<float>(order[i]);
@@ -657,6 +748,7 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
         image_dirty_ = false;
     }
     upload_image_b_if_dirty(batch);
+    upload_lut_if_dirty(cb);
 
     const EffectUBO main_ubo = main_pass_ubo();
     batch->updateDynamicBuffer(uniform_buffer_, 0, sizeof(EffectUBO), &main_ubo);
@@ -861,6 +953,7 @@ void PreviewWidget::draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after,
             B::sampledTexture(2, B::FragmentStage, after.feedback, sampler_),
             B::sampledTexture(3, B::FragmentStage, texture_b_, sampler_),
             B::sampledTexture(4, B::FragmentStage, vor_map_a_, vor_map_sampler_),
+            B::sampledTexture(5, B::FragmentStage, lut_texture_, sampler_),
         });
         after.bindings->create();
         after.source_id = source->globalResourceId();
@@ -1181,6 +1274,7 @@ void PreviewWidget::releaseResources() {
     cleanup();
     delete texture_;    texture_   = nullptr;
     delete texture_b_;  texture_b_ = nullptr;
+    delete lut_texture_; lut_texture_ = nullptr;
     stained_glass_.release();
     camera_shake_.release();
     watercolor_.release();
@@ -2277,6 +2371,7 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         upload_image_b_if_dirty(upload_batch_b);
         cb->resourceUpdate(upload_batch_b);
     }
+    upload_lut_if_dirty(cb);
 
     run_voronoi_compute(cb);
 
@@ -3281,6 +3376,7 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
         upload_image_b_if_dirty(upload_batch_b);
         cb->resourceUpdate(upload_batch_b);
     }
+    upload_lut_if_dirty(cb);
 
     run_voronoi_compute(cb);
 
@@ -3882,6 +3978,8 @@ void PreviewWidget::rebuild_bindings() {
             3, QRhiShaderResourceBinding::FragmentStage, texture_b_, sampler_),
         QRhiShaderResourceBinding::sampledTexture(
             4, QRhiShaderResourceBinding::FragmentStage, vor_map_a_, vor_map_sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            5, QRhiShaderResourceBinding::FragmentStage, lut_texture_, sampler_),
     });
     bindings_->create();
     rebuild_rt_post_bindings();
@@ -3905,6 +4003,8 @@ void PreviewWidget::rebuild_rt_post_bindings() {
             3, QRhiShaderResourceBinding::FragmentStage, texture_b_, sampler_),
         QRhiShaderResourceBinding::sampledTexture(
             4, QRhiShaderResourceBinding::FragmentStage, vor_map_a_, vor_map_sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            5, QRhiShaderResourceBinding::FragmentStage, lut_texture_, sampler_),
     });
     rt_post_effects_bindings_->create();
 }
@@ -4125,6 +4225,8 @@ void PreviewWidget::rebuild_3d_fx_bindings() {
             3, QRhiShaderResourceBinding::FragmentStage, texture_b_, sampler_),
         QRhiShaderResourceBinding::sampledTexture(
             4, QRhiShaderResourceBinding::FragmentStage, vor_map_a_, vor_map_sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            5, QRhiShaderResourceBinding::FragmentStage, lut_texture_, sampler_),
     });
     bindings_3d_fx_->create();
 }
@@ -4224,6 +4326,7 @@ void PreviewWidget::update_2d_params(const EffectParams& params) {
     ubo_data_.bleed_ink = params.bleed_ink;
     ubo_data_.bleed_phase = params.bleed_phase;
     request_frame();
+    pack_compositing(params);
 }
 
 } // namespace kaos::reactor

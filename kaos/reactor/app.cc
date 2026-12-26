@@ -27,6 +27,7 @@
 #include <QMediaPlayer>
 #include <QCheckBox>
 #include <QFileDialog>
+#include <QLineEdit>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QImage>
@@ -44,6 +45,7 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QStatusBar>
+#include <QColor>
 #include <QVBoxLayout>
 #include <QVideoFrame>
 #include <QVideoSink>
@@ -2241,6 +2243,8 @@ void App::build_layout() {
         struct FxExtraSpec {
             const char* key; const char* lbl; int lo, hi, def; float scale; bool integral;
             float EffectParams::* field; const char* tip;
+            // For a parameter that is not a plain EffectParams member (a mask's).
+            std::function<float&(EffectParams&)> ref{};
         };
         auto add_fx_extras = [&](QVBoxLayout* rows_l, QCheckBox* eff_cb, const char* group,
                                  const QString& lane_prefix,
@@ -2265,13 +2269,17 @@ void App::build_layout() {
                 row->addWidget(auto_cb);
                 rows_l->addLayout(row);
 
-                const auto  field = e.field;
+                const auto  member = e.field;
+                const std::function<float&(EffectParams&)> field = e.ref
+                    ? e.ref
+                    : std::function<float&(EffectParams&)>(
+                          [member](EffectParams& p) -> float& { return p.*member; });
                 const float scale = e.scale;
                 const int   lo = e.lo, hi = e.hi;
                 const bool  integral = e.integral;
                 connect(slider, &QSlider::valueChanged, this, [this, field, scale, auto_cb](int v) {
                     if (auto_cb->isChecked()) return;
-                    effect_params_.*field = v * scale;
+                    field(effect_params_) = v * scale;
                     update_time_label(static_cast<int>(media_player_->position()));
                 });
                 auto* lane = new AutomationLaneWidget(lane_prefix + ": " + e.lbl,
@@ -2285,13 +2293,13 @@ void App::build_layout() {
                     [this, field, scale, lo, hi, integral](float v) {
                         float raw = float(lo) + std::clamp(v, 0.f, 1.f) * float(hi - lo);
                         if (integral) raw = std::round(raw);
-                        effect_params_.*field = raw * scale;
+                        field(effect_params_) = raw * scale;
                     }});
                 connect(auto_cb, &QCheckBox::toggled, this,
                         [this, lane, slider, eff_cb, field, scale](bool on) {
                             lane->setVisible(on && eff_cb->isChecked());
                             slider->setEnabled(!on);
-                            if (!on) effect_params_.*field = slider->value() * scale;
+                            if (!on) field(effect_params_) = slider->value() * scale;
                             update_time_label(static_cast<int>(media_player_->position()));
                         });
                 connect(eff_cb, &QCheckBox::toggled, lane, [lane, auto_cb](bool on) {
@@ -3556,6 +3564,387 @@ void App::build_layout() {
             pl->addWidget(cb);
             pl->addWidget(rows_w);
             effect_panels[FX_BLEED] = panel;
+        }
+
+        // ── Masks: shapes that limit any effect, colour the Gradient Map, or glow ──
+        {
+            auto* cb = new QCheckBox("Masks");
+            cb->setChecked(false);
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            cb->setToolTip("Shapes that any effect can be limited to (its Mask row), that the "
+                           "Gradient Map can colour by, and that Mask Glow draws a halo around.");
+            masks_cb_ = cb;
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+
+            auto add_combo = [&](QVBoxLayout* l, const char* lbl, QStringList items, int def,
+                                 const char* tip) {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel(lbl);
+                label->setFixedWidth(72);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* combo = new QComboBox();
+                combo->addItems(items);
+                combo->setCurrentIndex(def);
+                combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+                combo->setToolTip(tip);
+                row->addWidget(label);
+                row->addWidget(combo, 1);
+                l->addLayout(row);
+                return combo;
+            };
+
+            mask_view_combo_ = add_combo(rows_l, "Show", {"Off", "Mask 1", "Mask 2", "Mask 3"}, 0,
+                "Shows a mask over the dimmed picture while setting it up.");
+            connect(mask_view_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                effect_params_.mask_view = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+
+            static const char* const kMaskGroups[kMaskCount] = {"mask1", "mask2", "mask3"};
+            for (int m = 0; m < kMaskCount; ++m) {
+                auto* head = new QLabel(QString("Mask %1").arg(m + 1));
+                head->setStyleSheet("color: #888; font-size: 10px; font-weight: bold; padding-top: 4px;");
+                rows_l->addWidget(head);
+                QComboBox* shape = add_combo(rows_l, "Shape",
+                    {"Off", "Portal", "Circle", "Ring", "Luma Key", "Image Edges", "Frame Edge"}, 0,
+                    "Portal: a circle whose rim flows with noise, an organic opening.\n"
+                    "Circle, Ring: plain shapes.\nLuma Key: the picture's brightness between Luma "
+                    "Low and Luma High.\nImage Edges: the picture's own outlines.\nFrame Edge: a "
+                    "border around the frame.");
+                mask_shape_combo_[m] = shape;
+                connect(shape, &QComboBox::currentIndexChanged, this, [this, m](int i) {
+                    effect_params_.masks[m].shape = float(i);
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+                const QString lane = QString("Mask %1").arg(m + 1);
+                auto ref = [m](float MaskParams::* f) {
+                    return std::function<float&(EffectParams&)>(
+                        [m, f](EffectParams& p) -> float& { return p.masks[m].*f; });
+                };
+                add_fx_extras(rows_l, cb, kMaskGroups[m], lane, {
+                    {"x", "Centre X", 0, 100, 50, 0.01f, false, nullptr,
+                     "Centre, from the left of the frame.", ref(&MaskParams::cx)},
+                    {"y", "Centre Y", 0, 100, 50, 0.01f, false, nullptr,
+                     "Centre, from the top of the frame.", ref(&MaskParams::cy)},
+                    {"radius", "Radius", 0, 100, 30, 0.01f, false, nullptr,
+                     "Size of the portal, circle or ring, as a fraction of the frame height.",
+                     ref(&MaskParams::radius)},
+                    {"width", "Width", 0, 100, 8, 0.01f, false, nullptr,
+                     "Ring and border width; for Image Edges, how strong an edge must be.",
+                     ref(&MaskParams::width)},
+                    {"softness", "Softness", 0, 100, 4, 0.01f, false, nullptr,
+                     "How soft the mask's edge is.", ref(&MaskParams::softness)},
+                    {"noise", "Noise", 0, 100, 40, 0.01f, false, nullptr,
+                     "Portal: how far the flowing noise pushes the rim in and out.",
+                     ref(&MaskParams::noise)},
+                    {"scale", "Lobes", 0, 100, 40, 0.01f, false, nullptr,
+                     "Portal: low = a few big lobes, high = many fine ones.",
+                     ref(&MaskParams::noise_scale)},
+                    {"speed", "Flow", 0, 100, 30, 0.01f, false, nullptr,
+                     "Portal: how fast the noise flows around the rim; it speeds up with the music.",
+                     ref(&MaskParams::speed)},
+                    {"react", "React", 0, 100, 50, 0.01f, false, nullptr,
+                     "How much the bass swells the shape and beats pulse it (and open the luma "
+                     "key, and flare the glow).", ref(&MaskParams::react)},
+                    {"low", "Luma Low", 0, 100, 55, 0.01f, false, nullptr,
+                     "Luma Key: the darkest brightness inside the mask.", ref(&MaskParams::luma_lo)},
+                    {"high", "Luma High", 0, 100, 100, 0.01f, false, nullptr,
+                     "Luma Key: the brightest brightness inside the mask.", ref(&MaskParams::luma_hi)},
+                    {"glow", "Glow", 0, 100, 60, 0.01f, false, nullptr,
+                     "Mask Glow: halo strength.", ref(&MaskParams::glow)},
+                    {"glow_width", "Glow Reach", 0, 100, 30, 0.01f, false, nullptr,
+                     "Mask Glow: how far the halo reaches.", ref(&MaskParams::glow_width)},
+                    {"fringe", "Fringe", 0, 100, 50, 0.01f, false, nullptr,
+                     "Mask Glow: chromatic, iridescent fringe; each colour sees the edge "
+                     "slightly shifted and the hue drifts around the rim.", ref(&MaskParams::fringe)},
+                    {"hue", "Glow Hue", 0, 100, 7, 0.01f, false, nullptr,
+                     "Mask Glow: colour of the halo.", ref(&MaskParams::glow_hue)},
+                    {"sat", "Glow Sat", 0, 100, 80, 0.01f, false, nullptr,
+                     "Mask Glow: saturation of the halo (0 = white).", ref(&MaskParams::glow_sat)},
+                });
+                FxExtra& sp = find_extra(kMaskGroups[m], "speed");
+                mask_spin_[m].speed_slider = sp.slider;
+                mask_spin_[m].speed_auto   = sp.auto_cb;
+                mask_spin_[m].speed_lane   = sp.lane;
+            }
+
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            parameter_layout->addWidget(panel);
+        }
+
+        // A colour effect with Intensity and Feedback rows; returns its rows layout
+        // for more controls.
+        auto make_color_effect = [&](int fx, const char* name, float EffectParams::* int_fld,
+                                     float EffectParams::* fb_fld, const char* tip) -> QVBoxLayout* {
+            auto* cb = new QCheckBox(name);
+            cb->setChecked(false);
+            cb->setToolTip(tip);
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            auto slider_row = [&](const char* lbl, int def, QCheckBox** out_auto) {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel(lbl);
+                label->setFixedWidth(72);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* slider = new QSlider(Qt::Horizontal);
+                slider->setRange(0, 100);
+                slider->setValue(def);
+                slider->setStyleSheet(slider_style);
+                auto* auto_cb = new QCheckBox("Auto");
+                auto_cb->setStyleSheet(
+                    "QCheckBox { color: #555; font-size: 9px; }"
+                    "QCheckBox::indicator { width: 10px; height: 10px; }");
+                auto_cb->setFixedWidth(46);
+                row->addWidget(label);
+                row->addWidget(slider);
+                row->addWidget(auto_cb);
+                rows_l->addLayout(row);
+                *out_auto = auto_cb;
+                return slider;
+            };
+            QCheckBox *int_au = nullptr, *fb_au = nullptr;
+            QSlider* int_sl = slider_row("Intensity", 100, &int_au);
+            QSlider* fb_sl  = slider_row("Feedback", 0, &fb_au);
+            auto* int_lane = make_lane(name, int_fld, cb);
+            auto* fb_lane  = make_lane(QString("%1 Feedback").arg(name), fb_fld, cb);
+            effect_widgets_[fx] = {cb, int_sl, int_au, int_lane, fb_sl, fb_au, fb_lane,
+                                   nullptr, nullptr, nullptr};
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+            connect(cb, &QCheckBox::toggled, this,
+                [this, int_sl, int_au, int_lane, fb_sl, fb_au, fb_lane, int_fld, fb_fld](bool on) {
+                    int_lane->setVisible(on && int_au->isChecked());
+                    fb_lane->setVisible(on && fb_au->isChecked());
+                    if (!on) {
+                        effect_params_.*int_fld = 0.f;
+                        effect_params_.*fb_fld  = 0.f;
+                    } else {
+                        if (!int_au->isChecked()) effect_params_.*int_fld = int_sl->value() / 100.f;
+                        if (!fb_au->isChecked())  effect_params_.*fb_fld  = fb_sl->value() / 100.f;
+                    }
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+            connect(int_sl, &QSlider::valueChanged, this, [this, cb, int_sl, int_au, int_fld](int) {
+                if (cb->isChecked() && !int_au->isChecked()) {
+                    effect_params_.*int_fld = int_sl->value() / 100.f;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                }
+            });
+            connect(fb_sl, &QSlider::valueChanged, this, [this, cb, fb_sl, fb_au, fb_fld](int) {
+                if (cb->isChecked() && !fb_au->isChecked()) {
+                    effect_params_.*fb_fld = fb_sl->value() / 100.f;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                }
+            });
+            connect(int_au, &QCheckBox::toggled, this, [this, int_lane, int_sl, cb, int_fld](bool on) {
+                int_lane->setVisible(on && cb->isChecked());
+                int_sl->setEnabled(!on);
+                if (!on && cb->isChecked()) effect_params_.*int_fld = int_sl->value() / 100.f;
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            connect(fb_au, &QCheckBox::toggled, this, [this, fb_lane, fb_sl, cb, fb_fld](bool on) {
+                fb_lane->setVisible(on && cb->isChecked());
+                fb_sl->setEnabled(!on);
+                if (!on && cb->isChecked()) effect_params_.*fb_fld = fb_sl->value() / 100.f;
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            effect_panels[fx] = panel;
+            return rows_l;
+        };
+        auto small_combo = [&](QVBoxLayout* l, const char* lbl, QStringList items, int def,
+                               const char* tip) {
+            auto* row = new QHBoxLayout();
+            auto* label = new QLabel(lbl);
+            label->setFixedWidth(72);
+            label->setStyleSheet("color: #aaa; font-size: 11px;");
+            auto* combo = new QComboBox();
+            combo->addItems(items);
+            combo->setCurrentIndex(def);
+            combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+            combo->setToolTip(tip);
+            row->addWidget(label);
+            row->addWidget(combo, 1);
+            l->addLayout(row);
+            return combo;
+        };
+
+        // ── Gradient Map ──────────────────────────────────────────────────────
+        {
+            QVBoxLayout* rows_l = make_color_effect(FX_GRADIENT_MAP, "Gradient Map",
+                &EffectParams::grad_intensity, &EffectParams::grad_feedback,
+                "Recolours the picture through a gradient: by luminance, or by the distance "
+                "from a mask's edge (hot at the edge, a heat map around a portal).");
+            QCheckBox* eff_cb = effect_widgets_[FX_GRADIENT_MAP].enabled_cb;
+            grad_preset_combo_ = small_combo(rows_l, "Gradient", GradientPresetNames(), 0,
+                "A preset gradient; Custom keeps the Stops as typed.");
+            auto* stops_row = new QHBoxLayout();
+            auto* stops_label = new QLabel("Stops");
+            stops_label->setFixedWidth(72);
+            stops_label->setStyleSheet("color: #aaa; font-size: 11px;");
+            grad_stops_edit_ = new QLineEdit();
+            grad_stops_edit_->setStyleSheet("QLineEdit { color:#ccc; font-size:11px; }");
+            grad_stops_edit_->setToolTip(
+                "Up to 8 colours, dark end first, separated by commas: #rrggbb or "
+                "#rrggbb@position (0 to 1). Without positions they are spaced evenly.");
+            stops_row->addWidget(stops_label);
+            stops_row->addWidget(grad_stops_edit_, 1);
+            rows_l->addLayout(stops_row);
+            connect(grad_preset_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                const QString stops = GradientPresetStops(i);
+                if (!stops.isEmpty()) grad_stops_edit_->setText(stops);
+            });
+            grad_stops_edit_->setText(GradientPresetStops(0));   // before connecting: no time label yet
+            ParseGradientStops(grad_stops_edit_->text(), effect_params_);
+            connect(grad_stops_edit_, &QLineEdit::textChanged, this, [this](const QString& text) {
+                ParseGradientStops(text, effect_params_);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            grad_source_combo_ = small_combo(rows_l, "Source",
+                {"Luminance", "Mask 1 Edge", "Mask 2 Edge", "Mask 3 Edge"}, 0,
+                "Luminance: dark to light picks along the gradient.\nMask Edge: the "
+                "distance from that mask's edge, hot at the edge and cooling over Spread.");
+            connect(grad_source_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                effect_params_.grad_source = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            add_fx_extras(rows_l, eff_cb, "gradient_map", "Gradient Map", {
+                {"spread", "Spread", 1, 100, 30, 0.01f, false, &EffectParams::grad_spread,
+                 "Mask Edge source: how far from the edge the gradient reaches."},
+                {"luma", "Luma", 0, 100, 30, 0.01f, false, &EffectParams::grad_luma,
+                 "Mask Edge source: how much the picture's own brightness textures it."},
+                {"cycle", "Cycle", 0, 100, 0, 0.01f, false, &EffectParams::grad_cycle_speed,
+                 "Scrolls the gradient through the picture, faster with the music."},
+                {"react", "React", 0, 100, 50, 0.01f, false, &EffectParams::grad_react,
+                 "Beats push the gradient along; the bass heats it and widens the spread."},
+            });
+            FxExtra& cy = find_extra("gradient_map", "cycle");
+            grad_spin_.speed_slider = cy.slider;
+            grad_spin_.speed_auto   = cy.auto_cb;
+            grad_spin_.speed_lane   = cy.lane;
+        }
+
+        // ── LUT ───────────────────────────────────────────────────────────────
+        {
+            QVBoxLayout* rows_l = make_color_effect(FX_LUT, "LUT",
+                &EffectParams::lut_intensity, &EffectParams::lut_feedback,
+                "A colour grade from a 3D LUT (.cube file).");
+            auto* row = new QHBoxLayout();
+            auto* load = new QPushButton("Load .cube");
+            load->setStyleSheet("QPushButton { color:#ccc; font-size:11px; }");
+            lut_label_ = new QLabel("No LUT");
+            lut_label_->setStyleSheet("color: #888; font-size: 11px;");
+            row->addWidget(load);
+            row->addWidget(lut_label_, 1);
+            rows_l->addLayout(row);
+            connect(load, &QPushButton::clicked, this, [this]() {
+                const QString path = QFileDialog::getOpenFileName(
+                    this, "Load LUT", QFileInfo(lut_path_).absolutePath(), "3D LUT (*.cube)");
+                if (!path.isEmpty()) load_lut(path);
+            });
+        }
+
+        // ── Mask Glow ─────────────────────────────────────────────────────────
+        {
+            QVBoxLayout* rows_l = make_color_effect(FX_MASK_GLOW, "Mask Glow",
+                &EffectParams::mask_glow_intensity, &EffectParams::mask_glow_feedback,
+                "A glowing halo with a chromatic, iridescent fringe around a mask's edge "
+                "(its colour, reach and fringe are set in Masks). Beats flare it.");
+            glow_mask_combo_ = small_combo(rows_l, "Mask", {"Mask 1", "Mask 2", "Mask 3"}, 0,
+                "Which mask's edge glows.");
+            connect(glow_mask_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                effect_params_.mask_glow_mask = float(i + 1);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+        }
+
+        // ── Per-effect Mask / Blend rows ──────────────────────────────────────
+        for (int fx = 0; fx < FX_COUNT; ++fx) {
+            QWidget* panel = effect_panels[fx];
+            if (!panel || fx == FX_TRAILS) continue;
+            auto* header = panel->findChild<QCheckBox*>(QString(), Qt::FindDirectChildrenOnly);
+            auto* w = new QWidget();
+            w->setVisible(header && header->isChecked());
+            auto* l = new QVBoxLayout(w);
+            l->setContentsMargins(8, 0, 4, 4);
+            l->setSpacing(4);
+            auto* row = new QHBoxLayout();
+            auto* label = new QLabel("Mask");
+            label->setFixedWidth(72);
+            label->setStyleSheet("color: #aaa; font-size: 11px;");
+            auto* mask = new QComboBox();
+            mask->addItems({"None", "Mask 1", "Mask 2", "Mask 3"});
+            mask->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+            mask->setToolTip("Applies the effect only inside this mask (see Masks).");
+            auto* invert = new QCheckBox("Invert");
+            invert->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
+            invert->setToolTip("Applies the effect outside the mask instead.");
+            row->addWidget(label);
+            row->addWidget(mask, 1);
+            row->addWidget(invert);
+            l->addLayout(row);
+            QComboBox* blend = nullptr;
+            auto* row2 = new QHBoxLayout();
+            auto* bl = new QLabel(is_uv_warp(fx) ? "Opacity" : "Blend");
+            bl->setFixedWidth(72);
+            bl->setStyleSheet("color: #aaa; font-size: 11px;");
+            row2->addWidget(bl);
+            if (!is_uv_warp(fx)) {
+                blend = new QComboBox();
+                blend->addItems(BlendModeNames());
+                blend->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+                blend->setToolTip("How the effect's result is blended over the picture before it.");
+                row2->addWidget(blend, 1);
+            }
+            auto* opacity = new QSlider(Qt::Horizontal);
+            opacity->setRange(0, 100);
+            opacity->setValue(100);
+            opacity->setStyleSheet(slider_style);
+            opacity->setToolTip("Opacity of the effect.");
+            row2->addWidget(opacity, 1);
+            l->addLayout(row2);
+            panel->layout()->addWidget(w);
+            if (header) connect(header, &QCheckBox::toggled, w, &QWidget::setVisible);
+            fx_comp_widgets_[fx] = {mask, invert, blend, opacity};
+            connect(mask, &QComboBox::currentIndexChanged, this, [this, fx](int i) {
+                effect_params_.fx_mask[fx] = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            connect(invert, &QCheckBox::toggled, this, [this, fx](bool on) {
+                effect_params_.fx_mask_invert[fx] = on ? 1.f : 0.f;
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            if (blend)
+                connect(blend, &QComboBox::currentIndexChanged, this, [this, fx](int i) {
+                    effect_params_.fx_blend[fx] = float(i);
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+            connect(opacity, &QSlider::valueChanged, this, [this, fx](int v) {
+                effect_params_.fx_opacity[fx] = 1.f - v / 100.f;
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
         }
 
         auto* warp_heading = new QLabel("Warps");
@@ -4892,6 +5281,7 @@ void App::update_time_label(int ms) {
         faded.bleed_phase      = spin_at(ms / 1000.f, bleed_spin_);
         faded.hypno_phase = std::fmod(std::fmod(spin_at(ms / 1000.f, hypno_spin_), 4.f) + 4.f, 4.f);
         set_mosh_timing(faded, ms / 1000.f);
+        set_mask_phases(faded, ms / 1000.f);
         preview_widget_->set_frame_data(
             analysis_.frames[analysis_.frame_for_time(ms / 1000.f)], faded);
         waveform_widget_->set_position(pos_t);
@@ -5104,6 +5494,117 @@ int App::last_event_frame(float t_seconds, MusicEvent kind) const {
 
 // Where the song is relative to its beats and onsets, for Datamosh's accents and
 // tempo-synced length. All from the analysis, so realtime and export agree.
+void App::set_mask_phases(EffectParams& p, float t_seconds) const {
+    for (int m = 0; m < kMaskCount; ++m) p.masks[m].phase = 2.f * spin_at(t_seconds, mask_spin_[m]);
+    p.grad_cycle = 0.5f * spin_at(t_seconds, grad_spin_);
+}
+
+QStringList App::BlendModeNames() {
+    return {"Normal", "Screen", "Add", "Multiply", "Difference", "Overlay", "Soft Light"};
+}
+
+QStringList App::GradientPresetNames() {
+    return {"Heat Map", "Infrared", "Ember", "Ice", "Toxic", "Dusk", "Custom"};
+}
+
+QString App::GradientPresetStops(int preset) {
+    switch (preset) {
+        case 0: return "#000000@0, #2a0045@0.2, #b0101a@0.45, #ff7a00@0.65, #ffe14a@0.85, #ffffff@1";
+        case 1: return "#000033@0, #0090ff@0.3, #30ff50@0.5, #ffff00@0.7, #ff3000@0.9, #ffffff@1";
+        case 2: return "#000000@0, #3a0600@0.35, #c43a00@0.65, #ffb347@0.9, #fff2d0@1";
+        case 3: return "#00000d@0, #0d3380@0.4, #66ccff@0.75, #ffffff@1";
+        case 4: return "#000000@0, #1a6600@0.4, #99ff1a@0.75, #ffffcc@1";
+        case 5: return "#1a0033@0, #991a66@0.4, #ff6633@0.75, #ffd980@1";
+        default: return {};
+    }
+}
+
+void App::ParseGradientStops(const QString& text, EffectParams& p) {
+    struct Stop { QColor c; float pos; bool has_pos; };
+    std::vector<Stop> stops;
+    for (const QString& item : text.split(',', Qt::SkipEmptyParts)) {
+        const QStringList parts = item.trimmed().split('@');
+        const QColor c = QColor::fromString(parts[0].trimmed());
+        if (!c.isValid()) continue;
+        bool ok = false;
+        const float pos = parts.size() > 1 ? parts[1].trimmed().toFloat(&ok) : 0.f;
+        stops.push_back({c, std::clamp(pos, 0.f, 1.f), ok});
+        if (int(stops.size()) == kGradientStops) break;
+    }
+    if (stops.empty()) return;
+    const int n = int(stops.size());
+    for (int i = 0; i < n; ++i) {
+        const Stop& s = stops[size_t(i)];
+        p.grad_stops[i][0] = float(s.c.redF());
+        p.grad_stops[i][1] = float(s.c.greenF());
+        p.grad_stops[i][2] = float(s.c.blueF());
+        p.grad_stops[i][3] = s.has_pos ? s.pos : (n == 1 ? 0.f : float(i) / float(n - 1));
+        if (i > 0) p.grad_stops[i][3] = std::max(p.grad_stops[i][3], p.grad_stops[i - 1][3]);
+    }
+    p.grad_stop_count = float(n);
+}
+
+bool App::ReadCubeLut(const QString& path, std::vector<float>& rgba, int& size, QString& error) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        error = "Could not open " + path;
+        return false;
+    }
+    size = 0;
+    float lo[3] = {0.f, 0.f, 0.f}, hi[3] = {1.f, 1.f, 1.f};
+    std::vector<float> rgb;
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        if (line.isEmpty() || line.startsWith('#')) continue;
+        const QStringList f = line.split(' ', Qt::SkipEmptyParts);
+        if (f[0] == "LUT_3D_SIZE" && f.size() > 1) {
+            size = f[1].toInt();
+        } else if (f[0] == "LUT_1D_SIZE") {
+            error = "1D LUTs are not supported, only 3D (.cube with LUT_3D_SIZE).";
+            return false;
+        } else if (f[0] == "DOMAIN_MIN" && f.size() > 3) {
+            for (int i = 0; i < 3; ++i) lo[i] = f[i + 1].toFloat();
+        } else if (f[0] == "DOMAIN_MAX" && f.size() > 3) {
+            for (int i = 0; i < 3; ++i) hi[i] = f[i + 1].toFloat();
+        } else if (f.size() == 3) {
+            bool ok0 = false, ok1 = false, ok2 = false;
+            const float r = f[0].toFloat(&ok0), g = f[1].toFloat(&ok1), b = f[2].toFloat(&ok2);
+            if (ok0 && ok1 && ok2) rgb.insert(rgb.end(), {r, g, b});
+        }
+    }
+    if (size < 2 || size > 128) {
+        error = "Missing or unsupported LUT_3D_SIZE.";
+        return false;
+    }
+    const size_t count = size_t(size) * size_t(size) * size_t(size);
+    if (rgb.size() != count * 3) {
+        error = QString("Expected %1 entries, found %2.").arg(count).arg(rgb.size() / 3);
+        return false;
+    }
+    // The shader looks the table up with colours in 0..1; outputs are mapped from the
+    // file's domain to 0..1 as well.
+    rgba.resize(count * 4);
+    for (size_t i = 0; i < count; ++i) {
+        for (int c = 0; c < 3; ++c)
+            rgba[i * 4 + size_t(c)] = (rgb[i * 3 + size_t(c)] - lo[c]) / std::max(1e-6f, hi[c] - lo[c]);
+        rgba[i * 4 + 3] = 1.f;
+    }
+    return true;
+}
+
+void App::load_lut(const QString& path) {
+    std::vector<float> rgba;
+    int     size = 0;
+    QString error;
+    if (!ReadCubeLut(path, rgba, size, error)) {
+        statusBar()->showMessage("LUT: " + error);
+        return;
+    }
+    lut_path_ = path;
+    lut_label_->setText(QString("%1 (%2³)").arg(QFileInfo(path).fileName()).arg(size));
+    preview_widget_->set_lut(std::move(rgba), size);
+}
+
 void App::set_mosh_timing(EffectParams& p, float t_seconds) const {
     p.mosh_beat_id  = float(last_event_frame(t_seconds, MusicEvent::kBeat));
     p.mosh_onset_id = float(last_event_frame(t_seconds, MusicEvent::kOnset));
@@ -5145,6 +5646,8 @@ float App::spin_at(float t_seconds, SpinCache& c) const {
                           + 1.2f * beat_envelope(float(i) * dt);
         spin_base_dur_ = analysis_.duration;
         hypno_spin_.n = rings_spin_.n = checker_spin_.n = melt_spin_.n = bleed_spin_.n = 0;
+        grad_spin_.n = 0;
+        for (SpinCache& m : mask_spin_) m.n = 0;
     }
 
     bool stale = c.n != n || c.dur != analysis_.duration || c.auto_on != auto_on ||
@@ -6007,6 +6510,7 @@ void App::export_tick() {
     faded.bleed_phase          = spin_at(time_s, bleed_spin_);
     faded.hypno_phase          = std::fmod(std::fmod(spin_at(time_s, hypno_spin_), 4.f) + 4.f, 4.f);
     set_mosh_timing(faded, time_s);
+    set_mask_phases(faded, time_s);
 
     preview_widget_->set_song_time(double(export_frame_) / double(export_fps_), false);
     preview_widget_->set_frame_data(frame, faded);
@@ -6249,6 +6753,12 @@ void App::do_save_project(const QString& path) {
             fx["julia_cy"] = julia_cy_slider_->value();
         }
 
+        if (const FxCompWidgets& c = fx_comp_widgets_[i]; c.mask) {
+            fx["mask"]        = c.mask->currentIndex();
+            fx["mask_invert"] = c.invert->isChecked();
+            if (c.blend) fx["blend"] = c.blend->currentIndex();
+            fx["opacity"]     = c.opacity->value();
+        }
         effects.append(fx);
     }
     root["effects"] = effects;
@@ -6346,6 +6856,20 @@ void App::do_save_project(const QString& path) {
             {"accent",  mosh_accent_combo_->currentIndex()},
             {"bar",     mosh_bar_cb_->isChecked()},
         };
+        QJsonArray shapes;
+        for (QComboBox* c : mask_shape_combo_) shapes.append(c->currentIndex());
+        root["masks_setup"] = QJsonObject{
+            {"open",   masks_cb_->isChecked()},
+            {"shapes", shapes},
+            {"view",   mask_view_combo_->currentIndex()},
+        };
+        root["gradient_map_setup"] = QJsonObject{
+            {"preset", grad_preset_combo_->currentIndex()},
+            {"stops",  grad_stops_edit_->text()},
+            {"source", grad_source_combo_->currentIndex()},
+        };
+        root["lut_setup"]       = QJsonObject{{"path", lut_path_}};
+        root["mask_glow_setup"] = QJsonObject{{"mask", glow_mask_combo_->currentIndex()}};
     }
 
     QJsonDocument doc(root);
@@ -6391,6 +6915,12 @@ void App::do_load_project(const QString& path) {
         if (ew.intensity_slider) ew.intensity_slider->setValue(50);
         if (ew.feedback_slider) ew.feedback_slider->setValue(0);
         if (ew.scale_slider) ew.scale_slider->setValue(50);
+        if (const FxCompWidgets& c = fx_comp_widgets_[i]; c.mask) {
+            c.mask->setCurrentIndex(0);
+            c.invert->setChecked(false);
+            if (c.blend) c.blend->setCurrentIndex(0);
+            c.opacity->setValue(100);
+        }
     }
 
     // Voronoi extra controls default; overridden below if the project stores them.
@@ -6557,6 +7087,25 @@ void App::do_load_project(const QString& path) {
         mosh_accent_combo_->setCurrentIndex(mosh["accent"].toInt(0));
         mosh_bar_cb_->setChecked(mosh["bar"].toBool(true));
         datamosh_enabled_cb_->setChecked(mosh["enabled"].toBool());
+        const QJsonObject masks = root["masks_setup"].toObject();
+        const QJsonArray  shapes = masks["shapes"].toArray();
+        for (int m = 0; m < kMaskCount; ++m)
+            mask_shape_combo_[m]->setCurrentIndex(m < shapes.size() ? shapes[m].toInt() : 0);
+        mask_view_combo_->setCurrentIndex(masks["view"].toInt(0));
+        masks_cb_->setChecked(masks["open"].toBool(false));
+        const QJsonObject grad = root["gradient_map_setup"].toObject();
+        grad_preset_combo_->setCurrentIndex(grad["preset"].toInt(0));
+        grad_stops_edit_->setText(grad["stops"].toString(GradientPresetStops(0)));
+        grad_source_combo_->setCurrentIndex(grad["source"].toInt(0));
+        glow_mask_combo_->setCurrentIndex(root["mask_glow_setup"].toObject()["mask"].toInt(0));
+        const QString lut = root["lut_setup"].toObject()["path"].toString();
+        if (!lut.isEmpty() && QFileInfo::exists(lut)) {
+            load_lut(lut);
+        } else {
+            lut_path_.clear();
+            lut_label_->setText("No LUT");
+            preview_widget_->set_lut({}, 0);
+        }
     }
 
     if (root.contains("shuffle")) {
@@ -6611,6 +7160,12 @@ void App::do_load_project(const QString& path) {
             ew.feedback_slider->setValue(fx["feedback"].toInt(0));
         if (ew.scale_slider && fx.contains("scale"))
             ew.scale_slider->setValue(fx["scale"].toInt(50));
+        if (const FxCompWidgets& c = fx_comp_widgets_[idx]; c.mask) {
+            c.mask->setCurrentIndex(fx["mask"].toInt(0));
+            c.invert->setChecked(fx["mask_invert"].toBool(false));
+            if (c.blend) c.blend->setCurrentIndex(fx["blend"].toInt(0));
+            c.opacity->setValue(fx["opacity"].toInt(100));
+        }
         if (idx == FX_JULIA) {
             if (julia_cx_slider_ && fx.contains("julia_cx"))
                 julia_cx_slider_->setValue(fx["julia_cx"].toInt(-70));

@@ -47,7 +47,63 @@ enum EffectIndex : int {
     FX_CHECKER,
     FX_MELT,
     FX_BLEED,
+    FX_GRADIENT_MAP,
+    FX_LUT,
+    FX_MASK_GLOW,
     FX_COUNT
+};
+
+// Slots in EffectUBO::effect_order (the count plus one per effect) and in the
+// per-effect compositing arrays.
+inline constexpr int kMaxEffectOrder = 48;
+inline constexpr int kMaskCount      = 3;
+inline constexpr int kGradientStops  = 8;
+
+// Blend modes for an effect over the picture it is applied to (and for layers).
+enum BlendMode {
+    kBlendNormal = 0,
+    kBlendScreen,
+    kBlendAdd,
+    kBlendMultiply,
+    kBlendDifference,
+    kBlendOverlay,
+    kBlendSoftLight,
+    kBlendCount
+};
+
+// Mask shapes. Every effect can be limited to one of the masks (see
+// EffectParams::fx_mask); the Gradient Map can colour by the distance from its edge,
+// and Mask Glow draws a halo around it.
+enum MaskShape {
+    kMaskOff = 0,
+    kMaskPortal,      // a circle deformed by flowing noise: an organic portal
+    kMaskCircle,
+    kMaskRing,
+    kMaskLuma,        // a luminance key: the picture's brightness between Low and High
+    kMaskImageEdges,  // the picture's own edges
+    kMaskFrameEdge,   // a border around the frame
+    kMaskShapeCount
+};
+
+struct MaskParams {
+    float shape{0.f};        // MaskShape
+    float cx{0.5f};          // centre, as a fraction of the frame
+    float cy{0.5f};
+    float radius{0.3f};      // fraction of the frame height
+    float width{0.08f};      // ring and border width; edge threshold for Image Edges
+    float softness{0.04f};   // edge falloff
+    float noise{0.4f};       // portal: how far the noise deforms the edge
+    float noise_scale{0.4f}; // portal: size of the noise lobes (high = finer)
+    float speed{0.3f};       // portal: how fast the noise flows
+    float react{0.5f};       // how much the bass swells the shape and beats pulse it
+    float luma_lo{0.55f};    // luminance key range
+    float luma_hi{1.f};
+    float glow{0.6f};        // Mask Glow: halo strength
+    float glow_width{0.3f};  // Mask Glow: halo reach
+    float fringe{0.5f};      // Mask Glow: chromatic, iridescent fringe
+    float glow_hue{0.07f};   // Mask Glow: halo colour
+    float glow_sat{0.8f};
+    float phase{0.f};        // runtime: integrated noise flow
 };
 
 // These occupy a slot in the effect order but are separate stages, not part of
@@ -81,6 +137,7 @@ inline constexpr int kDefaultColorOrder[] = {
     FX_INVERT, FX_GREYSCALE,
     FX_DUOTONE, FX_CHANNEL_SWAP, FX_GLOW, FX_EDGE_GLOW, FX_EMBOSS,
     FX_MORPH, FX_VORONOI, FX_SCANLINES, FX_VIGNETTE, FX_FILM_GRAIN,
+    FX_GRADIENT_MAP, FX_LUT, FX_MASK_GLOW,
     FX_TRAILS,
 };
 
@@ -313,6 +370,39 @@ struct EffectParams {
     float mosh_hit_id{-1.f};
     float mosh_kick_strength{0.f};
     float mosh_chug_strength{0.f};
+
+    // Masks and per-effect compositing. fx_mask: 0 = no mask, 1..kMaskCount =
+    // that mask; the effect is then applied only inside it (outside with
+    // fx_mask_invert), blended over the picture with fx_blend (BlendMode) at
+    // fx_opacity. Indexed by effect id.
+    MaskParams masks[kMaskCount]{};
+    float mask_view{0.f};   // 1..kMaskCount: show that mask over the picture (for setting it up)
+    float fx_mask[kMaxEffectOrder]{};
+    float fx_mask_invert[kMaxEffectOrder]{};
+    float fx_blend[kMaxEffectOrder]{};
+    float fx_opacity[kMaxEffectOrder]{};   // 0 = fully applied (stored as 1 - opacity)
+
+    // Gradient map: luminance (or distance from a mask edge) looked up in a
+    // multi-stop gradient. Stops are r, g, b, position.
+    float grad_intensity{0.f};
+    float grad_feedback{0.f};
+    float grad_source{0.f};      // 0 luminance, 1..kMaskCount: distance from that mask's edge
+    float grad_spread{0.3f};     // reach of the edge distance, fraction of the frame height
+    float grad_luma{0.3f};       // with a mask source: how much the picture's luminance adds
+    float grad_cycle_speed{0.f}; // how fast the gradient scrolls through the picture
+    float grad_cycle{0.f};       // runtime: scroll phase (integrated with the music)
+    float grad_react{0.5f};      // beats push the gradient along, bass heats it
+    float grad_stop_count{2.f};
+    float grad_stops[kGradientStops][4]{{0.f, 0.f, 0.f, 0.f}, {1.f, 1.f, 1.f, 1.f}};
+
+    // 3D LUT (.cube) colour grade.
+    float lut_intensity{0.f};
+    float lut_feedback{0.f};
+
+    // Mask Glow: a halo with a chromatic fringe around a mask's edge.
+    float mask_glow_intensity{0.f};
+    float mask_glow_feedback{0.f};
+    float mask_glow_mask{1.f};   // 1..kMaskCount
 };
 
 // Mirror of the GLSL std140 UBO in image.frag — layout must match exactly.
@@ -490,12 +580,23 @@ struct EffectUBO {
     float bleed_ink{0.4f};
     float bleed_phase{0.f};
     float _bleed_pad{0.f};
-    // 11 vec4s packed: [0] = effect count, [1..count] = effect indices as floats.
-    // Sized for FX_COUNT (up to 43) indices + the count slot.
+    // 12 vec4s packed: [0] = effect count, [1..count] = effect indices as floats.
     // Access in GLSL: effect_order[slot/4][slot%4]
-    float effect_order[44]{};
+    float effect_order[kMaxEffectOrder]{};
+    // Per effect id: mask slot (0 none), invert, blend mode, opacity.
+    float fx_comp[kMaxEffectOrder][4]{};
+    // Per mask, 5 vec4s:
+    //   shape, cx, cy, radius | width, softness, noise, noise_scale |
+    //   phase (noise flow, integrated on the CPU), react, luma_lo, luma_hi |
+    //   glow, glow_width, fringe, _ | glow colour rgb, _
+    float masks[kMaskCount * 5][4]{};
+    float grad_stops[kGradientStops][4]{};
+    float grad_cfg[4]{};    // intensity, source, stop count, phase
+    float grad_cfg2[4]{};   // spread, luma, react, feedback
+    float lut_cfg[4]{};     // intensity, size, feedback, _
+    float glow_cfg[4]{};    // Mask Glow intensity, mask, feedback, mask view
 };
-static_assert(sizeof(EffectUBO) == 816, "EffectUBO size must match GLSL std140 layout");
-static_assert(1 + FX_COUNT <= 44, "effect_order too small for FX_COUNT");
+static_assert(sizeof(EffectUBO) == 2032, "EffectUBO size must match GLSL std140 layout");
+static_assert(1 + FX_COUNT <= kMaxEffectOrder, "effect_order too small for FX_COUNT");
 
 } // namespace kaos::reactor
