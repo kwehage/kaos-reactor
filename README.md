@@ -107,6 +107,28 @@ These distort the sampling coordinates before the image is read. The **Warp Scal
 
 > **Note:** Glitch and Chroma Split share the texture sampling stage. When both are enabled, Glitch takes priority since it already includes its own channel split.
 
+### Stained Glass
+
+Turns the finished picture into a window lit from behind (at the end of the Color list in **2D EFFECTS**). A lamp behind the picture shines through its light areas, dark areas block it like leading, and the coloured beams carry on into smoke in front of the picture. It works in 2D and both 3D render modes, and is included in exports.
+
+Drag it to choose where it sits in the effect order: effects above it change the window the light shines through, effects below it change the lit picture, beams and smoke. It can also be dragged into the Warps list, so warps below it bend the beams. It starts out last.
+
+- **Light** — directional (parallel, like the sun) or spot. Set its position, pan, tilt, cone, softness, colour and brightness. **Music** sets how far loudness and beats drive the brightness.
+- **Glass** — **Threshold** is how light an area must be to let light through, **Tint** how strongly the picture colours the beams, **Backlight** how much the picture is lit only from behind.
+- **Smoke** — a simulated gas: hot smoke pours in below the frame, rises, curls, cools and thins out, and casts shadows down the beams. Set its colour, density, rise, turbulence, fade and wind, plus an even **Haze**. **Music** sets how far bass, loudness, highs and beats push it around.
+
+### Watercolor
+
+Repaints the picture or video in watercolor (in the Color list in **2D EFFECTS**). Each frame is simplified into washes that seed wet paint, which then keeps flowing and bleeding; bass stirs it, and beats drop water and color into it. Works in 2D and both 3D render modes, and is included in exports. Drag it anywhere in Color or Warps: it paints everything above it.
+
+- **Brush** — size of the washes.
+- **Wetness** — how far paint flows and bleeds.
+- **Follow** — how quickly the paint catches up with the picture. Raise it for fast video.
+- **Blooms** — spots of the picture's own colors that burst open on beats.
+- **Edges**, **Paper**, **Pigment** — dried rims, paper texture, strength of the paint.
+- **Coverage** — how much of the paper is painted. Automate it from 0 to 100 to have the picture paint itself in.
+- **Music** — how much the song drives it.
+
 ### Cinematic Zoom
 
 A separate camera-movement effect that runs independently of the audio-reactive effects and the manual pan/zoom controls. It animates purely over the length of the clip — no audio reactivity.

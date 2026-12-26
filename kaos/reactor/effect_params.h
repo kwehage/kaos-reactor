@@ -41,6 +41,13 @@ enum EffectIndex : int {
     FX_COUNT
 };
 
+// These occupy a slot in the effect order but are separate stages, not part of
+// image.frag: the order is split around them (see PreviewWidget::finish_scene).
+// In their default order, after every other effect.
+inline constexpr int FX_STAINED_GLASS = 1000;
+inline constexpr int FX_WATERCOLOR    = 1002;
+inline constexpr int kStageEffects[]  = {FX_WATERCOLOR, FX_STAINED_GLASS};
+
 inline constexpr bool is_uv_warp(int fx) {
     return fx == FX_WAVE || fx == FX_DISPLACEMENT || fx == FX_PERLIN ||
            fx == FX_BARREL || fx == FX_RIPPLE || fx == FX_POLAR ||
@@ -140,6 +147,42 @@ struct EffectParams {
     float mirror_feedback{0.0f};
     float tunnel_intensity{0.0f};
     float tunnel_feedback{0.0f};
+
+    float beat_env{0.f};      // runtime: 1 on a beat, decays; set per frame by App
+
+    // Stained glass stage (see stained_glass.h; not part of EffectUBO). Lengths are
+    // in viewport heights, angles in degrees.
+    float glass_light{0.6f};         // lamp brightness
+    float glass_light_react{0.7f};   // 0 steady -> 1 fully driven by the music
+    float glass_x{0.f};
+    float glass_y{0.6f};
+    float glass_distance{1.2f};      // behind the glass
+    float glass_pan{0.f};
+    float glass_tilt{-25.f};
+    float glass_cone{40.f};
+    float glass_softness{0.15f};      // lamp size: blurs the beams as they travel
+    float glass_threshold{0.25f};    // darkest tone that still lets light through
+    float glass_saturation{1.4f};
+    float glass_backlight{0.7f};     // 0 plain picture -> 1 lit only from behind
+    float glass_density{0.5f};
+    float glass_haze{0.35f};
+    float glass_rise{0.5f};
+    float glass_turbulence{0.4f};
+    float glass_fade{0.35f};
+    float glass_wind{0.f};
+    float glass_ambient{0.1f};
+    float glass_smoke_react{0.6f};
+
+    // Watercolor stage (see watercolor.h; not part of EffectUBO).
+    float paint_brush{0.35f};
+    float paint_wetness{0.7f};
+    float paint_follow{0.35f};      // how fast the paint catches up with the picture
+    float paint_blooms{0.5f};       // colour carried by the drops on the beat
+    float paint_edges{0.4f};
+    float paint_paper{0.15f};
+    float paint_pigment{1.f};
+    float paint_coverage{1.f};      // 0 = blank paper
+    float paint_react{0.6f};
 };
 
 // Mirror of the GLSL std140 UBO in image.frag — layout must match exactly.

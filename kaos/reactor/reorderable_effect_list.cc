@@ -4,8 +4,10 @@
 #include <QCheckBox>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QScrollArea>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <unordered_map>
 
 namespace kaos::reactor {
@@ -14,8 +16,8 @@ namespace {
 
 class CheckboxDragFilter : public QObject {
 public:
-    CheckboxDragFilter(QWidget* wrapper, ReorderableEffectList* list, QObject* parent)
-        : QObject(parent), wrapper_(wrapper), list_(list) {}
+    CheckboxDragFilter(QWidget* wrapper, QObject* parent)
+        : QObject(parent), wrapper_(wrapper) {}
 
 protected:
     bool eventFilter(QObject* obj, QEvent* event) override {
@@ -34,7 +36,8 @@ protected:
                 pressed_ = false;
                 if (auto* cb = qobject_cast<QCheckBox*>(obj))
                     cb->setDown(false);
-                list_->begin_drag(wrapper_);
+                if (auto* list = qobject_cast<ReorderableEffectList*>(wrapper_->parentWidget()))
+                    list->begin_drag(wrapper_);
                 return true;
             }
         }
@@ -45,7 +48,6 @@ protected:
 
 private:
     QWidget* wrapper_;
-    ReorderableEffectList* list_;
     QPoint press_pos_;
     bool pressed_{false};
 };
@@ -68,7 +70,7 @@ void ReorderableEffectList::add_panel(QWidget* panel, int effect_index) {
     vl->addWidget(panel);
     layout_->addWidget(wrapper);
 
-    auto* filter = new CheckboxDragFilter(wrapper, this, wrapper);
+    auto* filter = new CheckboxDragFilter(wrapper, wrapper);
     auto* panel_layout = qobject_cast<QVBoxLayout*>(panel->layout());
     if (panel_layout && panel_layout->count() > 0) {
         if (auto* cb = qobject_cast<QCheckBox*>(panel_layout->itemAt(0)->widget()))
@@ -83,6 +85,42 @@ std::vector<int> ReorderableEffectList::order() const {
         if (w) result.push_back(w->property("fx_index").toInt());
     }
     return result;
+}
+
+QWidget* ReorderableEffectList::wrapper_for(int effect_index) const {
+    for (int i = 0; i < layout_->count(); i++) {
+        auto* w = layout_->itemAt(i)->widget();
+        if (w && w->property("fx_index").toInt() == effect_index) return w;
+    }
+    return nullptr;
+}
+
+void ReorderableEffectList::share_panel(int effect_index, ReorderableEffectList* peer) {
+    shared_fx_.push_back(effect_index);
+    peer->shared_fx_.push_back(effect_index);
+    peer_ = peer;
+    peer->peer_ = this;
+}
+
+void ReorderableEffectList::move_panel_to(int effect_index, ReorderableEffectList* dest) {
+    auto* w = wrapper_for(effect_index);
+    if (!w || dest == this) return;
+    layout_->removeWidget(w);
+    dest->layout_->addWidget(w);
+    emit dest->order_changed();
+}
+
+ReorderableEffectList* ReorderableEffectList::drop_list_at(const QPoint& pos) {
+    if (peer_ && std::ranges::count(shared_fx_, dragging_->property("fx_index").toInt()) &&
+        peer_->rect().contains(peer_->mapFrom(window(), mapTo(window(), pos))))
+        return peer_;
+    return this;
+}
+
+void ReorderableEffectList::set_drop_indicator(int idx) {
+    if (idx == drop_indicator_) return;
+    drop_indicator_ = idx;
+    update();
 }
 
 void ReorderableEffectList::begin_drag(QWidget* wrapper) {
@@ -102,10 +140,17 @@ int ReorderableEffectList::drop_index_at(const QPoint& pos) const {
 
 void ReorderableEffectList::mouseMoveEvent(QMouseEvent* e) {
     if (!dragging_) { QWidget::mouseMoveEvent(e); return; }
-    int idx = drop_index_at(e->pos());
-    if (idx != drop_indicator_) {
-        drop_indicator_ = idx;
-        update();
+    auto* target = drop_list_at(e->pos());
+    const QPoint pos = target->mapFrom(window(), mapTo(window(), e->pos()));
+    target->set_drop_indicator(target->drop_index_at(pos));
+    if (peer_) (target == this ? peer_ : this)->set_drop_indicator(-1);
+
+    for (auto* p = parentWidget(); p; p = p->parentWidget()) {
+        if (auto* area = qobject_cast<QScrollArea*>(p)) {
+            const QPoint at = area->widget()->mapFrom(window(), mapTo(window(), e->pos()));
+            area->ensureVisible(area->widget()->width() / 2, at.y(), 0, 40);
+            break;
+        }
     }
 }
 
@@ -113,7 +158,17 @@ void ReorderableEffectList::mouseReleaseEvent(QMouseEvent* e) {
     if (!dragging_) { QWidget::mouseReleaseEvent(e); return; }
 
     releaseMouse();
-    drop_indicator_ = -1;
+    set_drop_indicator(-1);
+    if (peer_) peer_->set_drop_indicator(-1);
+
+    if (auto* dest = drop_list_at(e->pos()); dest != this) {
+        const int at = dest->drop_index_at(dest->mapFrom(window(), mapTo(window(), e->pos())));
+        layout_->removeWidget(dragging_);
+        dest->layout_->insertWidget(at, dragging_);
+        dragging_ = nullptr;
+        emit dest->order_changed();
+        return;
+    }
 
     int target = drop_index_at(e->pos());
     int old_pos = layout_->indexOf(dragging_);
@@ -173,8 +228,10 @@ void ReorderableEffectList::set_order(const std::vector<int>& new_order) {
         }
     }
 
-    for (auto& [_, w] : by_fx)
-        layout_->addWidget(w);
+    // Effects the saved order doesn't know about keep their current relative order.
+    for (auto* w : widgets)
+        if (by_fx.count(w->property("fx_index").toInt()))
+            layout_->addWidget(w);
 
     emit order_changed();
 }

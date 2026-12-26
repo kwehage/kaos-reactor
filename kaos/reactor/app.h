@@ -8,6 +8,7 @@
 #include "kaos/reactor/particle_params.h"
 #include "kaos/reactor/reorderable_effect_list.h"
 #include "kaos/reactor/scene_3d.h"
+#include "kaos/reactor/stained_glass_params.h"
 
 #include <QFutureWatcher>
 #include <QMainWindow>
@@ -78,6 +79,7 @@ private:
     void build_menu();
     void build_layout();
     void update_time_label(int ms);
+    float  beat_envelope(float t_seconds, float decay_s = 0.12f) const;  // 1 at a beat, exp decay
     void export_cleanup();
     void do_save_project(const QString& path);
     void do_load_project(const QString& path);
@@ -245,6 +247,21 @@ private:
     QSlider* warp_scale_slider_{nullptr};
     QSlider* julia_cx_slider_{nullptr};
     QSlider* julia_cy_slider_{nullptr};
+    StainedGlassSetup glass_setup_{};
+    QCheckBox* glass_enabled_cb_{nullptr};
+    QCheckBox* watercolor_enabled_cb_{nullptr};
+    QComboBox* glass_type_combo_{nullptr};
+    QComboBox* glass_detail_combo_{nullptr};
+    std::function<void()> glass_sync_colors_;   // repaints the swatches and pushes the setup
+    // Saved as root[group][key] (+ key_auto, key_points); lanes map [0,1] → [lo,hi].
+    struct FxExtra {
+        QString               group, key;
+        QSlider*              slider;
+        QCheckBox*            auto_cb;
+        AutomationLaneWidget* lane;
+        int                   def;
+    };
+    std::vector<FxExtra> fx_extras_;
     QCheckBox* cinematic_checkbox_{nullptr};
     QCheckBox* cinematic_reverse_checkbox_{nullptr};
     QSlider* cinematic_zoom_slider_{nullptr};

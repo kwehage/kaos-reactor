@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "glass_common.glsl"
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(binding = 1) uniform sampler3D u_old;
+layout(binding = 2) uniform sampler3D u_fwd;
+layout(binding = 3) uniform sampler3D u_vel;
+layout(rgba16f, binding = 4) uniform writeonly image3D o_den;
+
+// MacCormack correction: advect the result back, compare with the original and
+// remove half the error, clamped to the source cells so it can't overshoot.
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID), n = textureSize(u_old, 0);
+    if (any(greaterThanEqual(c, n))) return;
+    vec3 uvw = (vec3(c) + 0.5) / vec3(n), k = g.step_.x / g.dom_size.xyz;
+    vec3 u   = texture(u_vel, uvw - 0.5 * k * texture(u_vel, uvw).xyz).xyz;
+    vec3 src = uvw - k * u;
+
+    vec2 fwd  = texelFetch(u_fwd, c, 0).rg;
+    vec2 back = texture(u_fwd, uvw + k * u).rg;
+    vec2 v    = fwd + 0.5 * (texelFetch(u_old, c, 0).rg - back);
+
+    ivec3 b = ivec3(floor(src * vec3(n) - 0.5));
+    vec2 lo = vec2(1e9), hi = vec2(-1e9);
+    for (int i = 0; i < 8; i++) {
+        vec2 s = texelFetch(u_old, clamp(b + ivec3(i & 1, (i >> 1) & 1, i >> 2), ivec3(0), n - 1), 0).rg;
+        lo = min(lo, s); hi = max(hi, s);
+    }
+    v = clamp(v, lo, hi);
+    // Clean air flows in through the open faces.
+    if (src.x < 0.0 || src.x > 1.0 || src.y > 1.0 || src.z > 1.0) v = vec2(0.0);
+    imageStore(o_den, c, vec4(v, 0.0, 0.0));
+}

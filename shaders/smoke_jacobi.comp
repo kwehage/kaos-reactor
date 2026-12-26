@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(rgba32f, binding = 0) uniform readonly  image3D i_prs;
+layout(rgba32f, binding = 1) uniform writeonly image3D o_prs;
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID), n = imageSize(i_prs);
+    if (any(greaterThanEqual(c, n))) return;
+    vec2 p = imageLoad(i_prs, c).rg;
+    // Solid floor and glass mirror the pressure; the other faces are open (p = 0).
+    float s = 0.0;
+    s += c.x > 0       ? imageLoad(i_prs, c - ivec3(1,0,0)).r : 0.0;
+    s += c.x < n.x - 1 ? imageLoad(i_prs, c + ivec3(1,0,0)).r : 0.0;
+    s += c.y > 0       ? imageLoad(i_prs, c - ivec3(0,1,0)).r : p.r;
+    s += c.y < n.y - 1 ? imageLoad(i_prs, c + ivec3(0,1,0)).r : 0.0;
+    s += c.z > 0       ? imageLoad(i_prs, c - ivec3(0,0,1)).r : p.r;
+    s += c.z < n.z - 1 ? imageLoad(i_prs, c + ivec3(0,0,1)).r : 0.0;
+    imageStore(o_prs, c, vec4((s - p.g) / 6.0, p.g, 0.0, 0.0));
+}

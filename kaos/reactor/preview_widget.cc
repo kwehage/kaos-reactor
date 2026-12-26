@@ -90,6 +90,8 @@ void PreviewWidget::set_image(const QImage& image) {
 }
 
 void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& params) {
+    stage_params_ = params;
+    frame_data_clock_.start();
     ubo_data_.rms                    = frame.rms;
     ubo_data_.bass                   = frame.bass;
     ubo_data_.mid                    = frame.mid;
@@ -269,6 +271,12 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
                                              sizeof(EffectUBO));
     uniform_buffer_3d_fx_->create();
 
+    for (AfterStage& after : after_stage_) {
+        after.ubo = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
+                                    sizeof(EffectUBO));
+        after.ubo->create();
+    }
+
     // Feedback / two-pass resources — sized to match the current render target.
     const QSize fb_size = renderTarget()->pixelSize();
 
@@ -279,6 +287,11 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
 
     feedback_texture_ = rhi_->newTexture(QRhiTexture::RGBA8, fb_size, 1);
     feedback_texture_->create();
+
+    for (AfterStage& after : after_stage_) {
+        after.feedback = rhi_->newTexture(QRhiTexture::RGBA8, fb_size, 1);
+        after.feedback->create();
+    }
 
     bg_texture_ = rhi_->newTexture(QRhiTexture::RGBA8, fb_size, 1);
     bg_texture_->create();
@@ -315,11 +328,51 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
     rebuild_3d_fx_bindings();
 }
 
+namespace {
+
+void pack_effect_order(EffectUBO& ubo, const std::vector<int>& order) {
+    const int n = std::min(static_cast<int>(order.size()), 35);
+    ubo.effect_order[0] = static_cast<float>(n);
+    for (int i = 0; i < n; i++)
+        ubo.effect_order[i + 1] = static_cast<float>(order[i]);
+}
+
+bool contains(const std::vector<int>& v, int x) {
+    return std::find(v.begin(), v.end(), x) != v.end();
+}
+
+} // namespace
+
 void PreviewWidget::set_effect_order(const std::vector<int>& order) {
-    auto n = static_cast<int>(order.size());
-    ubo_data_.effect_order[0] = static_cast<float>(n);
-    for (int i = 0; i < n && i + 1 < 36; i++)
-        ubo_data_.effect_order[i + 1] = static_cast<float>(order[i]);
+    effect_order_ = order;
+    for (int stage : kStageEffects)
+        if (!contains(effect_order_, stage)) effect_order_.push_back(stage);
+    std::vector<int> effects = order;
+    std::erase_if(effects, [](int fx) { return fx >= FX_COUNT; });
+    pack_effect_order(ubo_data_, effects);
+}
+
+std::vector<PreviewWidget::Segment> PreviewWidget::segments() const {
+    const bool world = mode_ != RenderMode::k2D && view_mode_ == ViewMode::kWorld && !exporting_;
+    std::vector<Segment> out(1);
+    for (int fx : effect_order_) {
+        const bool active = fx == FX_STAINED_GLASS ? glass_setup_.enabled
+                          : fx == FX_WATERCOLOR    ? watercolor_enabled_
+                                                   : false;
+        if (fx < FX_COUNT)          out.back().effects.push_back(fx);
+        else if (active && !world)  out.push_back({fx, {}});
+    }
+    return out;
+}
+
+EffectUBO PreviewWidget::main_pass_ubo() const {
+    EffectUBO ubo = ubo_data_;
+    const auto chain = segments();
+    pack_effect_order(ubo, chain[0].effects);
+    // image.frag applies trails outside its effect loop, so the order alone won't stop them.
+    for (size_t i = 1; i < chain.size(); ++i)
+        if (contains(chain[i].effects, FX_TRAILS)) ubo.feedback_intensity = 0.f;
+    return ubo;
 }
 
 void PreviewWidget::set_cinematic(float zoom, float pan_x, float pan_y) {
@@ -411,7 +464,8 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
         image_dirty_ = false;
     }
 
-    batch->updateDynamicBuffer(uniform_buffer_, 0, sizeof(EffectUBO), &ubo_data_);
+    const EffectUBO main_ubo = main_pass_ubo();
+    batch->updateDynamicBuffer(uniform_buffer_, 0, sizeof(EffectUBO), &main_ubo);
 
     // ── Pass 1: render scene (effects + feedback) into scene_texture_ ────────────
     cb->beginPass(scene_rt_, QColor(0, 0, 0), {1.0f, 0}, batch);
@@ -427,11 +481,14 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
     cb->resourceUpdate(copy_batch);
 
     // ── Pass 2: composite scene_texture_ onto the widget's render target ─────────
+    auto* final_bindings = finish_scene(cb,
+        {ubo_data_.fb_uv_offset_x, ubo_data_.fb_uv_offset_y,
+         ubo_data_.fb_uv_scale_x,  ubo_data_.fb_uv_scale_y});
     const QSize rt_size = renderTarget()->pixelSize();
     cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
     cb->setGraphicsPipeline(composite_pipeline_);
     cb->setViewport({0, 0, float(rt_size.width()), float(rt_size.height())});
-    cb->setShaderResources(composite_bindings_);
+    cb->setShaderResources(final_bindings);
     cb->draw(6);
     cb->endPass();
 
@@ -439,8 +496,136 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
         update();
 }
 
-void PreviewWidget::set_exporting(bool exporting) {
+void PreviewWidget::set_stained_glass(const StainedGlassSetup& setup) {
+    if (setup.enabled && !glass_setup_.enabled) glass_clock_.invalidate();
+    glass_setup_ = setup;
+    update();
+}
+
+void PreviewWidget::set_watercolor(bool enabled) {
+    if (enabled && !watercolor_enabled_) {
+        watercolor_.start_over();
+        watercolor_clock_.invalidate();
+    }
+    watercolor_enabled_ = enabled;
+    update();
+}
+
+float PreviewWidget::step_seconds(QElapsedTimer& clock) const {
+    float dt = 1.f / 60.f;
+    if (exporting_)           dt = grab_in_progress_ ? export_dt_ : 0.f;
+    else if (clock.isValid()) dt = std::min(float(clock.nsecsElapsed()) * 1e-9f, 0.05f);
+    clock.start();
+    return dt;
+}
+
+// While paused the last frame's beat would otherwise keep driving the simulations.
+bool PreviewWidget::music_is_live() const {
+    return exporting_ || (frame_data_clock_.isValid() && frame_data_clock_.elapsed() < 300);
+}
+
+QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
+                                                        const QRectF& region) {
+    const auto  chain = segments();
+    const QSize size  = scene_rt_->pixelSize();
+    // scene_texture_ was already copied to the main feedback, so effect passes may
+    // overwrite it; each stage reads one texture and writes its own.
+    QRhiTexture*                picture  = scene_texture_;
+    QRhiShaderResourceBindings* bindings = composite_bindings_;
+    bool drew[std::size(kStageEffects)]{};
+
+    for (size_t i = 1; i < chain.size(); ++i) {
+        if (chain[i].stage == FX_STAINED_GLASS) {
+            const float dt   = step_seconds(glass_clock_);
+            const bool  live = music_is_live();
+            stained_glass_.render(rhi_, cb, {picture, region, size, y_up_in_ndc_, dt},
+                stage_params_, glass_setup_,
+                {ubo_data_.rms, ubo_data_.bass, ubo_data_.mid, ubo_data_.treble,
+                 live ? stage_params_.beat_env : 0.f});
+            picture  = stained_glass_.output_texture();
+            bindings = stained_glass_.output_bindings();
+        } else if (chain[i].stage == FX_WATERCOLOR) {
+            const bool live = music_is_live();
+            watercolor_.render(rhi_, cb, {picture, bg_texture_, region, size,
+                                          step_seconds(watercolor_clock_)},
+                               stage_params_, {live ? ubo_data_.bass : 0.f,
+                                               live ? stage_params_.beat_env : 0.f});
+            picture  = watercolor_.output_texture();
+            bindings = watercolor_.output_bindings();
+        }
+
+        if (chain[i].effects.empty()) continue;
+        const auto slot = std::find(std::begin(kStageEffects), std::end(kStageEffects),
+                                    chain[i].stage) - std::begin(kStageEffects);
+        draw_after_stage(cb, after_stage_[slot], picture, chain[i].effects, region);
+        drew[slot] = true;
+        picture    = scene_texture_;
+        bindings   = composite_bindings_;
+    }
+    for (size_t i = 0; i < std::size(kStageEffects); ++i)
+        after_stage_[i].was_active = drew[i];
+    return bindings;
+}
+
+void PreviewWidget::draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after,
+                                     QRhiTexture* source, const std::vector<int>& effects,
+                                     const QRectF& region) {
+    if (!after.bindings || after.source_id != source->globalResourceId()) {
+        using B = QRhiShaderResourceBinding;
+        delete after.bindings;
+        after.bindings = rhi_->newShaderResourceBindings();
+        after.bindings->setBindings({
+            B::sampledTexture(0, B::FragmentStage, source, sampler_),
+            B::uniformBuffer (1, B::FragmentStage, after.ubo),
+            B::sampledTexture(2, B::FragmentStage, after.feedback, sampler_),
+        });
+        after.bindings->create();
+        after.source_id = source->globalResourceId();
+    }
+
+    const QSize size = scene_rt_->pixelSize();
+    const float w = float(size.width()), h = float(size.height());
+    EffectUBO ubo = ubo_data_;
+    pack_effect_order(ubo, effects);
+    if (!contains(effects, FX_TRAILS)) ubo.feedback_intensity = 0.f;
+    // The picture is centred in the frame, so the shader's aspect crop lands exactly on it.
+    ubo.image_ar        = w / h;
+    ubo.viewport_ar     = float(w * region.width() / (h * region.height()));
+    ubo.pan_x           = 0.f;
+    ubo.pan_y           = 0.f;
+    ubo.zoom_scale      = 1.f;
+    ubo.cinematic_zoom  = 1.f;
+    ubo.cinematic_pan_x = 0.f;
+    ubo.cinematic_pan_y = 0.f;
+    ubo.fb_uv_offset_x  = float(region.x());
+    ubo.fb_uv_offset_y  = float(region.y());
+    ubo.fb_uv_scale_x   = float(region.width());
+    ubo.fb_uv_scale_y   = float(region.height());
+
+    auto* batch = rhi_->nextResourceUpdateBatch();
+    if (!after.was_active)
+        batch->copyTexture(after.feedback, source);
+    batch->updateDynamicBuffer(after.ubo, 0, sizeof(EffectUBO), &ubo);
+    cb->beginPass(scene_rt_, QColor(0, 0, 0), {1.0f, 0}, batch);
+    cb->setGraphicsPipeline(pipeline_);
+    cb->setViewport({float(region.x()) * w, float(region.y()) * h,
+                     float(region.width()) * w, float(region.height()) * h});
+    cb->setShaderResources(after.bindings);
+    cb->draw(6);
+    cb->endPass();
+
+    auto* copy = rhi_->nextResourceUpdateBatch();
+    copy->copyTexture(after.feedback, scene_texture_);
+    cb->resourceUpdate(copy);
+}
+
+void PreviewWidget::set_exporting(bool exporting, float fps) {
     exporting_ = exporting;
+    export_dt_ = 1.f / std::max(1.f, fps);
+    if (exporting) {   // identical simulations on every export
+        stained_glass_.reset_smoke();
+        watercolor_.start_over();
+    }
     setUpdatesEnabled(!exporting);
     if (!exporting)
         update();
@@ -705,6 +890,8 @@ void PreviewWidget::set_ambient_light(QVector3D color, float intensity) {
 
 void PreviewWidget::releaseResources() {
     cleanup();
+    stained_glass_.release();
+    watercolor_.release();
     rhi_ = nullptr;
 }
 
@@ -2033,7 +2220,7 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         // image.frag uses the same shader for both the image pre-pass and the
         // 3D-scene composite, so pan/zoom must be zeroed here to prevent image
         // positioning from shifting the 3D scene on screen.
-        EffectUBO fx_ubo   = ubo_data_;
+        EffectUBO fx_ubo   = main_pass_ubo();
         fx_ubo.image_ar    = scene_ar;
         fx_ubo.viewport_ar = scene_ar;
         fx_ubo.pan_x       = 0.f;
@@ -2058,10 +2245,11 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
     cb->resourceUpdate(copy_batch);
 
     // Pass 3: composite scene_texture_ onto the widget render target.
+    auto* final_bindings = is_world_view ? composite_bindings_ : finish_scene(cb, {0, 0, 1, 1});
     cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
     cb->setGraphicsPipeline(composite_pipeline_);
     cb->setViewport({0.f, 0.f, float(rt_size.width()), float(rt_size.height())});
-    cb->setShaderResources(composite_bindings_);
+    cb->setShaderResources(final_bindings);
     cb->draw(6);
     cb->endPass();
 }
@@ -2974,7 +3162,7 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
     // screen. Set image_ar == viewport_ar so the letterbox logic is a no-op.
     if (rt_post_effects_bindings_) {
         const float scene_ar = float(scene_size.width()) / float(scene_size.height());
-        EffectUBO post_ubo    = ubo_data_;
+        EffectUBO post_ubo    = main_pass_ubo();
         post_ubo.image_ar     = scene_ar;
         post_ubo.viewport_ar  = scene_ar;
         post_ubo.pan_x        = 0.f;
@@ -2997,10 +3185,11 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
 
     // Blit scene_texture_ (effected composite, alpha=1 everywhere) to the widget.
     // The composite shader is used: mix(bg, scene, scene.a) == scene when scene.a==1.
+    auto* final_bindings = is_world_view ? composite_bindings_ : finish_scene(cb, {0, 0, 1, 1});
     cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
     cb->setGraphicsPipeline(composite_pipeline_);
     cb->setViewport({0.f, 0.f, float(rt_size.width()), float(rt_size.height())});
-    cb->setShaderResources(composite_bindings_);
+    cb->setShaderResources(final_bindings);
     cb->draw(6);
     cb->endPass();
 }
@@ -3009,6 +3198,8 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
 
 void PreviewWidget::cleanup() {
     cleanup_3d();
+    stained_glass_.release_frame_resources();
+    watercolor_.release_frame_resources();
     delete bindings_3d_fx_;      bindings_3d_fx_      = nullptr;
     delete scene_3d_cap_;        scene_3d_cap_        = nullptr;
     delete composite_pipeline_;    composite_pipeline_    = nullptr;
@@ -3016,6 +3207,12 @@ void PreviewWidget::cleanup() {
     delete scene_rp_desc_;         scene_rp_desc_         = nullptr;
     delete scene_rt_;              scene_rt_               = nullptr;
     delete feedback_texture_;      feedback_texture_       = nullptr;
+    for (AfterStage& after : after_stage_) {
+        delete after.bindings;
+        delete after.feedback;
+        delete after.ubo;
+        after = {};
+    }
     delete bg_texture_;            bg_texture_             = nullptr;
     delete scene_texture_;         scene_texture_          = nullptr;
     delete pipeline_;              pipeline_               = nullptr;

@@ -180,6 +180,30 @@ rt_blit_frag_qsb = custom_target('rt_blit_frag_qsb',
   command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
 )
 
+# ── Stained glass: smoke simulation + light shafts ──────────────────────────
+glass_targets = []
+foreach _name : ['smoke_curl.comp', 'smoke_force.comp', 'smoke_divergence.comp',
+                 'smoke_jacobi.comp', 'smoke_project.comp', 'smoke_advect.comp',
+                 'smoke_correct.comp', 'smoke_emit.comp', 'smoke_shadow.comp',
+                 'glass_transmit.frag', 'glass_rays.frag', 'glass_composite.frag']
+  glass_targets += custom_target(_name.underscorify() + '_qsb',
+    input   : 'shaders' / _name,
+    output  : _name + '.qsb',
+    depend_files : files('shaders/glass_common.glsl'),
+    command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+
+watercolor_targets = []
+foreach _name : ['watercolor_seed', 'watercolor_flow', 'watercolor_paper']
+  watercolor_targets += custom_target(_name + '_qsb',
+    input   : 'shaders' / (_name + '.frag'),
+    output  : _name + '.frag.qsb',
+    depend_files : files('shaders/watercolor_common.glsl'),
+    command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+
 # Copy the QRC into the build directory so rcc resolves the .qsb references
 # relative to the same directory where the generated shader bundles land.
 shader_qrc = configure_file(
@@ -195,7 +219,8 @@ shader_res = custom_target('shader_resources',
   depends : [vert_qsb, frag_qsb, composite_qsb, pbr_vert_qsb, pbr_frag_qsb,
              particle_comp_qsb, particle_vert_qsb, particle_frag_qsb,
              raytrace_comp_qsb, rt_blit_frag_qsb]
-            + fluid_comp_targets + fluid_srf_targets + frustum_targets,
+            + fluid_comp_targets + fluid_srf_targets + frustum_targets
+            + glass_targets + watercolor_targets,
 )
 
 # ── C++ sources ───────────────────────────────────────────────────────────────
@@ -208,6 +233,8 @@ sources = files(
   'kaos/reactor/automation_lane_widget.cc',
   'kaos/reactor/color_auto_lane_widget.cc',
   'kaos/reactor/preview_widget.cc',
+  'kaos/reactor/stained_glass.cc',
+  'kaos/reactor/watercolor.cc',
   'kaos/reactor/reorderable_effect_list.cc',
   'kaos/reactor/video_encoder.cc',
   'kaos/reactor/waveform_widget.cc',

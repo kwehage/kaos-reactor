@@ -6,10 +6,14 @@
 #include "kaos/reactor/effect_params.h"
 #include "kaos/reactor/particle_params.h"
 #include "kaos/reactor/scene_3d.h"
+#include "kaos/reactor/stained_glass.h"
+#include "kaos/reactor/watercolor.h"
 
+#include <QElapsedTimer>
 #include <QImage>
 #include <QPoint>
 #include <QRhiWidget>
+#include <iterator>
 #include <vector>
 
 class QRhiBuffer;
@@ -44,7 +48,9 @@ public:
 
     void set_image(const QImage& image);
     void set_frame_data(const FrameData& frame, const EffectParams& params);
-    void set_exporting(bool exporting);
+    void set_exporting(bool exporting, float fps = 60.f);
+    void set_stained_glass(const StainedGlassSetup& setup);
+    void set_watercolor(bool enabled);
     void set_export_resolution(QSize res);
     void set_cinematic(float zoom, float pan_x, float pan_y);
     void set_image_position(float pan_x, float pan_y, float zoom);
@@ -161,6 +167,46 @@ private:
     bool      image_dirty_{false};
     bool      exporting_{false};
     bool      grab_in_progress_{false};
+    float     export_dt_{1.f / 60.f};
+
+    StainedGlass      stained_glass_;
+    StainedGlassSetup glass_setup_{};
+    EffectParams      stage_params_{};
+    QElapsedTimer     glass_clock_;        // wall time between preview frames
+    QElapsedTimer     frame_data_clock_;   // time since the music last advanced
+
+    Watercolor    watercolor_;
+    bool          watercolor_enabled_{false};
+    QElapsedTimer watercolor_clock_;
+
+    // The effect order cut at each active stage: `stage` runs on the picture so far
+    // (0 for the main pass, which renders it), then `effects` in one image.frag pass.
+    struct Segment {
+        int              stage{0};
+        std::vector<int> effects;
+    };
+    std::vector<Segment> segments() const;
+    std::vector<int>     effect_order_;   // including the stages
+
+    // Effects after a stage keep their own feedback history: sharing one would feed
+    // the stage's output back through it, e.g. making the rays brighter every frame.
+    struct AfterStage {
+        QRhiBuffer*                 ubo{nullptr};
+        QRhiTexture*                feedback{nullptr};
+        QRhiShaderResourceBindings* bindings{nullptr};
+        quint64                     source_id{0};
+        bool                        was_active{false};
+    };
+    AfterStage after_stage_[std::size(kStageEffects)];
+    void draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after, QRhiTexture* source,
+                          const std::vector<int>& effects, const QRectF& region);
+
+    // ubo_data_ restricted to the effects that run before the first active stage.
+    EffectUBO main_pass_ubo() const;
+
+    // Runs the active stages and the effects ordered after them on scene_texture_, and
+    // returns the bindings the final blit should sample.
+    QRhiShaderResourceBindings* finish_scene(QRhiCommandBuffer* cb, const QRectF& region);
     EffectUBO ubo_data_{};
     float     time_{0.f};
 
@@ -293,6 +339,10 @@ private:
     float                       particle_elapsed_arr_[kMaxParticleEffects]{};
     int                         last_particle_modes_[kMaxParticleEffects]{};
     ParticleComputeUBO          particle_cubos_[kMaxParticleEffects]{};
+
+    // Time covered by this frame for a simulation stepped once per frame.
+    float step_seconds(QElapsedTimer& clock) const;
+    bool  music_is_live() const;
 
     // Shared pipelines (reused for all effect slots with compatible binding layout).
     QRhiComputePipeline*        particle_compute_{nullptr};

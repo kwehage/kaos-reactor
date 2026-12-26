@@ -1635,6 +1635,72 @@ void App::build_layout() {
             return lane;
         };
 
+        // Automatable extra parameter row (label | slider | Auto) for an effect
+        // panel. Field = slider value × scale; the lane's [0,1] maps onto the
+        // slider's [lo,hi] (rounded when `integral`). Registered in fx_extras_
+        // for save/load.
+        struct FxExtraSpec {
+            const char* key; const char* lbl; int lo, hi, def; float scale; bool integral;
+            float EffectParams::* field; const char* tip;
+        };
+        auto add_fx_extras = [&](QVBoxLayout* rows_l, QCheckBox* eff_cb, const char* group,
+                                 const QString& lane_prefix,
+                                 std::initializer_list<FxExtraSpec> specs_in) {
+            for (const FxExtraSpec& e : specs_in) {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel(e.lbl);
+                label->setFixedWidth(72);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* slider = new QSlider(Qt::Horizontal);
+                slider->setRange(e.lo, e.hi);
+                slider->setValue(e.def);
+                slider->setStyleSheet(slider_style);
+                slider->setToolTip(e.tip);
+                auto* auto_cb = new QCheckBox("Auto");
+                auto_cb->setStyleSheet(
+                    "QCheckBox { color: #555; font-size: 9px; }"
+                    "QCheckBox::indicator { width: 10px; height: 10px; }");
+                auto_cb->setFixedWidth(46);
+                row->addWidget(label);
+                row->addWidget(slider);
+                row->addWidget(auto_cb);
+                rows_l->addLayout(row);
+
+                const auto  field = e.field;
+                const float scale = e.scale;
+                const int   lo = e.lo, hi = e.hi;
+                const bool  integral = e.integral;
+                connect(slider, &QSlider::valueChanged, this, [this, field, scale, auto_cb](int v) {
+                    if (auto_cb->isChecked()) return;
+                    effect_params_.*field = v * scale;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+                auto* lane = new AutomationLaneWidget(lane_prefix + ": " + e.lbl,
+                                                      lanes_container_);
+                lane->setVisible(false);
+                static_cast<QVBoxLayout*>(lanes_container_->layout())->addWidget(lane);
+                connect(lane, &AutomationLaneWidget::lane_changed, this, [this]() {
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+                auto_3d_entries_.push_back({lane, auto_cb,
+                    [this, field, scale, lo, hi, integral](float v) {
+                        float raw = float(lo) + std::clamp(v, 0.f, 1.f) * float(hi - lo);
+                        if (integral) raw = std::round(raw);
+                        effect_params_.*field = raw * scale;
+                    }});
+                connect(auto_cb, &QCheckBox::toggled, this,
+                        [this, lane, slider, eff_cb, field, scale](bool on) {
+                            lane->setVisible(on && eff_cb->isChecked());
+                            slider->setEnabled(!on);
+                            if (!on) effect_params_.*field = slider->value() * scale;
+                            update_time_label(static_cast<int>(media_player_->position()));
+                        });
+                connect(eff_cb, &QCheckBox::toggled, lane, [lane, auto_cb](bool on) {
+                    lane->setVisible(on && auto_cb->isChecked());
+                });
+                fx_extras_.push_back({group, e.key, slider, auto_cb, lane, e.def});
+            }
+        };
         for (const auto& spec : specs) {
             // A plain QCheckBox header + collapsible QWidget avoids the empty
             // frame that QGroupBox draws regardless of flat/margin settings.
@@ -2022,6 +2088,221 @@ void App::build_layout() {
 
             parameter_layout->addWidget(cin_checkbox);
             parameter_layout->addWidget(cin_rows);
+        }
+
+        // ── Watercolor: the picture repainted with wet pigment on paper ──────────
+        {
+            auto* cb = new QCheckBox("Watercolor");
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            cb->setToolTip("Repaints the picture or video in watercolour that keeps flowing.\n"
+                           "Bass stirs the paint and beats drop water into it.\n"
+                           "Paints everything above it; drag it anywhere in Color or Warps.");
+            watercolor_enabled_cb_ = cb;
+
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            add_fx_extras(rows_l, cb, "watercolor", "Watercolor", {
+                {"brush", "Brush", 0, 100, 35, 0.01f, false, &EffectParams::paint_brush,
+                 "Size of the washes: higher simplifies the picture more."},
+                {"wetness", "Wetness", 0, 100, 70, 0.01f, false, &EffectParams::paint_wetness,
+                 "How far the paint flows and bleeds before the picture is painted over it again."},
+                {"follow", "Follow", 0, 100, 35, 0.01f, false, &EffectParams::paint_follow,
+                 "How quickly the paint catches up with the picture. Low lets it drift and smear "
+                 "for seconds; raise it for fast video."},
+                {"blooms", "Blooms", 0, 100, 50, 0.01f, false, &EffectParams::paint_blooms,
+                 "Spots of colour, taken from elsewhere in the picture, that burst open on beats."},
+                {"edges", "Edges", 0, 100, 40, 0.01f, false, &EffectParams::paint_edges,
+                 "Dark rims where a wash has dried."},
+                {"paper", "Paper", 0, 100, 15, 0.01f, false, &EffectParams::paint_paper,
+                 "Paper texture, and pigment settling into it."},
+                {"pigment", "Pigment", 0, 200, 100, 0.01f, false, &EffectParams::paint_pigment,
+                 "Strength of the paint: low is a pale wash, high is heavy and dark."},
+                {"coverage", "Coverage", 0, 100, 100, 0.01f, false, &EffectParams::paint_coverage,
+                 "How much of the paper is painted. Automate it from 0 to 100 to have the "
+                 "picture paint itself in."},
+                {"react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::paint_react,
+                 "How much bass stirs the paint and beats drop water into it."},
+            });
+
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            color_list_->add_panel(panel, FX_WATERCOLOR);
+            color_list_->share_panel(FX_WATERCOLOR, warp_list_);
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+            connect(cb, &QCheckBox::toggled, this, [this](bool on) {
+                preview_widget_->set_watercolor(on);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+        }
+
+        // ── Stained glass: lamp behind the picture + smoke in front of it ──────
+        {
+            auto* cb = new QCheckBox("Stained Glass");
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            cb->setToolTip("Light from behind shines through the bright parts of the picture "
+                           "and into smoke in front of it.\n"
+                           "Effects above it change the window; effects below it change the "
+                           "light and smoke too.\nDrag it anywhere in Color or Warps.");
+            glass_enabled_cb_ = cb;
+
+            auto* gl_rows = new QWidget();
+            gl_rows->setVisible(false);
+            auto* gl = new QVBoxLayout(gl_rows);
+            gl->setContentsMargins(8, 2, 4, 4);
+            gl->setSpacing(4);
+            auto* gl_panel = new QWidget();
+            auto* gl_pl = new QVBoxLayout(gl_panel);
+            gl_pl->setContentsMargins(0, 0, 0, 0);
+            gl_pl->setSpacing(0);
+            gl_pl->addWidget(cb);
+            gl_pl->addWidget(gl_rows);
+            color_list_->add_panel(gl_panel, FX_STAINED_GLASS);
+            color_list_->share_panel(FX_STAINED_GLASS, warp_list_);
+            connect(cb, &QCheckBox::toggled, gl_rows, &QWidget::setVisible);
+            auto push = [this]() { preview_widget_->set_stained_glass(glass_setup_); };
+
+            auto combo_row = [&](const char* lbl, QStringList items, int def, const char* tip) {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel(lbl);
+                label->setFixedWidth(72);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* combo = new QComboBox();
+                combo->addItems(items);
+                combo->setCurrentIndex(def);
+                combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+                combo->setToolTip(tip);
+                row->addWidget(label);
+                row->addWidget(combo, 1);
+                gl->addLayout(row);
+                return combo;
+            };
+            auto color_row = [&](float* rgb) {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel("Color");
+                label->setFixedWidth(72);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* sw = new QPushButton();
+                sw->setFixedHeight(20);
+                row->addWidget(label);
+                row->addWidget(sw, 1);
+                gl->addLayout(row);
+                auto paint = [sw, rgb]() {
+                    sw->setStyleSheet(
+                        QString("background: %1; border: 1px solid #555; border-radius: 3px;")
+                            .arg(QColor::fromRgbF(rgb[0], rgb[1], rgb[2]).name()));
+                };
+                paint();
+                connect(sw, &QPushButton::clicked, this, [this, rgb, paint, push]() {
+                    QColorDialog dlg(this);
+                    dlg.setOption(QColorDialog::DontUseNativeDialog);
+                    dlg.setCurrentColor(QColor::fromRgbF(rgb[0], rgb[1], rgb[2]));
+                    connect(&dlg, &QColorDialog::currentColorChanged, this,
+                            [rgb, paint, push](const QColor& c) {
+                        rgb[0] = float(c.redF());
+                        rgb[1] = float(c.greenF());
+                        rgb[2] = float(c.blueF());
+                        paint();
+                        push();
+                    });
+                    dlg.exec();
+                });
+                return std::function<void()>(paint);
+            };
+
+            sub_hdr(gl, "LIGHT");
+            glass_type_combo_ = combo_row("Type", {"Directional", "Spot"}, glass_setup_.light_type,
+                "Directional: parallel beams, like the sun (position is ignored).\n"
+                "Spot: beams fan out from a lamp behind the picture.");
+            auto paint_light = color_row(glass_setup_.light_color);
+            add_fx_extras(gl, cb, "stained_glass", "Glass", {
+                {"light", "Brightness", 0, 200, 60, 0.01f, false, &EffectParams::glass_light,
+                 "How bright the lamp is."},
+                {"light_react", "Music", 0, 100, 70, 0.01f, false, &EffectParams::glass_light_react,
+                 "How much the music drives the brightness: 0 = steady, 100 = dark in silence, "
+                 "swelling with loudness and flashing on beats."},
+                {"x", "Position X", -200, 200, 0, 0.01f, false, &EffectParams::glass_x,
+                 "Lamp position left/right (spot only). 100 = one picture height."},
+                {"y", "Position Y", -200, 200, 60, 0.01f, false, &EffectParams::glass_y,
+                 "Lamp position down/up (spot only). 100 = one picture height."},
+                {"distance", "Distance", 10, 400, 120, 0.01f, false, &EffectParams::glass_distance,
+                 "How far behind the picture the lamp is (spot only). Closer = beams fan out more."},
+                {"pan", "Pan", -75, 75, 0, 1.f, false, &EffectParams::glass_pan,
+                 "Turns the light left/right, in degrees. 0 = straight at the viewer."},
+                {"tilt", "Tilt", -75, 75, -25, 1.f, false, &EffectParams::glass_tilt,
+                 "Tilts the light down/up, in degrees. 0 = straight at the viewer."},
+                {"cone", "Cone", 5, 80, 40, 1.f, false, &EffectParams::glass_cone,
+                 "Half-angle of the spot's beam, in degrees (spot only)."},
+                {"softness", "Softness", 0, 100, 15, 0.01f, false, &EffectParams::glass_softness,
+                 "Size of the lamp: 0 = razor-sharp beams, higher = beams blur as they travel."},
+            });
+
+            sub_hdr(gl, "GLASS");
+            add_fx_extras(gl, cb, "stained_glass", "Glass", {
+                {"threshold", "Threshold", 0, 100, 25, 0.01f, false, &EffectParams::glass_threshold,
+                 "How bright a region must be to let light through. Darker areas act as solid leading."},
+                {"saturation", "Tint", 0, 300, 140, 0.01f, false, &EffectParams::glass_saturation,
+                 "How strongly the picture colours the light. 100 = its own colours."},
+                {"backlight", "Backlight", 0, 100, 70, 0.01f, false, &EffectParams::glass_backlight,
+                 "0 = the picture looks as normal, 100 = it is lit only by the lamp behind it."},
+            });
+
+            sub_hdr(gl, "SMOKE");
+            auto paint_smoke = color_row(glass_setup_.smoke_color);
+            add_fx_extras(gl, cb, "stained_glass", "Glass", {
+                {"density", "Density", 0, 200, 50, 0.01f, false, &EffectParams::glass_density,
+                 "How much smoke pours in from below."},
+                {"haze", "Haze", 0, 100, 35, 0.01f, false, &EffectParams::glass_haze,
+                 "Thin even mist that keeps the beams visible where there is no smoke."},
+                {"rise", "Rise", 0, 200, 50, 0.01f, false, &EffectParams::glass_rise,
+                 "How hot the smoke is, and so how fast it rises."},
+                {"turbulence", "Turbulence", 0, 200, 40, 0.01f, false, &EffectParams::glass_turbulence,
+                 "Swirls and curls in the smoke."},
+                {"fade", "Fade", 0, 100, 35, 0.01f, false, &EffectParams::glass_fade,
+                 "How quickly smoke thins out and disappears."},
+                {"wind", "Wind", -100, 100, 0, 0.01f, false, &EffectParams::glass_wind,
+                 "Sideways draught."},
+                {"ambient", "Ambient", 0, 100, 10, 0.01f, false, &EffectParams::glass_ambient,
+                 "Room light on the smoke, so it shows outside the beams too."},
+                {"smoke_react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::glass_smoke_react,
+                 "How much the music drives the smoke: bass pours more in, loudness makes it rise, "
+                 "beats kick it upward and highs stir it."},
+            });
+            glass_detail_combo_ = combo_row("Detail", {"Low", "Medium", "High"}, glass_setup_.detail,
+                "Resolution of the smoke simulation. Lower it if playback stutters.");
+
+            glass_sync_colors_ = [paint_light, paint_smoke, push]() {
+                paint_light();
+                paint_smoke();
+                push();
+            };
+            connect(cb, &QCheckBox::toggled, this, [this, push](bool on) {
+                glass_setup_.enabled = on;
+                push();
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            connect(glass_type_combo_, &QComboBox::currentIndexChanged, this, [this, push](int i) {
+                glass_setup_.light_type = i;
+                for (const char* key : {"x", "y", "distance", "cone"})
+                    for (auto& x : fx_extras_)
+                        if (x.group == "stained_glass" && x.key == key)
+                            x.slider->setEnabled(i == 1 && !x.auto_cb->isChecked());
+                push();
+            });
+            connect(glass_detail_combo_, &QComboBox::currentIndexChanged, this, [this, push](int i) {
+                glass_setup_.detail = i;
+                push();
+            });
         }
 
     }
@@ -2494,6 +2775,7 @@ void App::update_time_label(int ms) {
         faded.displacement_intensity *= fade;
         faded.perlin_intensity       *= fade;
 
+        faded.beat_env       = beat_envelope(ms / 1000.f);
         preview_widget_->set_frame_data(
             analysis_.frames[analysis_.frame_for_time(ms / 1000.f)], faded);
         waveform_widget_->set_position(pos_t);
@@ -2513,6 +2795,23 @@ void App::update_time_label(int ms) {
     } else {
         preview_widget_->set_cinematic(1.f, 0.f, 0.f);
     }
+}
+
+// Derived from the analysis (not a per-call latch) so realtime — where position
+// updates can skip the single beat frame — and export see identical bursts.
+float App::beat_envelope(float t_seconds, float decay_s) const {
+    if (analysis_.empty() || analysis_.fps <= 0.f) return 0.f;
+    const float kDecay    = std::max(0.01f, decay_s);
+    const float kLookback = std::max(0.5f, kDecay * 5.f);  // env < 1% beyond this
+    const int cur  = analysis_.frame_for_time(t_seconds);
+    const int stop = std::max(0, cur - int(kLookback * analysis_.fps));
+    for (int i = cur; i >= stop; --i) {
+        if (analysis_.frames[i].beat) {
+            const float since = std::max(0.f, t_seconds - float(i) / analysis_.fps);
+            return std::exp(-since / kDecay);
+        }
+    }
+    return 0.f;
 }
 
 void App::open_image() {
@@ -2664,7 +2963,7 @@ void App::export_video() {
     export_fps_          = fps;
     export_output_path_  = output_path;
 
-    preview_widget_->set_exporting(true);
+    preview_widget_->set_exporting(true, float(fps));
     preview_widget_->setFixedColorBufferSize(res);
 
     QString enc_error;
@@ -2740,6 +3039,7 @@ void App::export_tick() {
     faded.glow_intensity         *= fade;
     faded.displacement_intensity *= fade;
     faded.perlin_intensity       *= fade;
+    faded.beat_env             = beat_envelope(time_s);
 
     preview_widget_->set_frame_data(frame, faded);
 
@@ -2896,6 +3196,28 @@ void App::do_save_project(const QString& path) {
     }
     root["effects"] = effects;
 
+    {
+        std::map<QString, QJsonObject> groups;
+        for (const auto& x : fx_extras_) {
+            QJsonObject& g = groups[x.group];
+            g[x.key]             = x.slider->value();
+            g[x.key + "_auto"]   = x.auto_cb->isChecked();
+            g[x.key + "_points"] = points_to_json(x.lane);
+        }
+        for (const auto& [name, g] : groups) root[name] = g;
+    }
+    {
+        auto rgb = [](const float* c) { return QJsonArray{c[0], c[1], c[2]}; };
+        root["stained_glass_setup"] = QJsonObject{
+            {"enabled",     glass_setup_.enabled},
+            {"light_type",  glass_setup_.light_type},
+            {"detail",      glass_setup_.detail},
+            {"light_color", rgb(glass_setup_.light_color)},
+            {"smoke_color", rgb(glass_setup_.smoke_color)},
+        };
+        root["watercolor_setup"] = QJsonObject{{"enabled", watercolor_enabled_cb_->isChecked()}};
+    }
+
     QJsonDocument doc(root);
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
@@ -2938,6 +3260,11 @@ void App::do_load_project(const QString& path) {
         if (ew.feedback_slider) ew.feedback_slider->setValue(0);
         if (ew.scale_slider) ew.scale_slider->setValue(50);
     }
+    for (auto& x : fx_extras_) {
+        x.auto_cb->setChecked(false);
+        x.lane->set_points({});
+        x.slider->setValue(x.def);
+    }
 
     QString image = root["image_path"].toString();
     QString video = root["video_path"].toString();
@@ -2961,6 +3288,30 @@ void App::do_load_project(const QString& path) {
         }
         return pts;
     };
+
+    for (auto& x : fx_extras_) {
+        if (!root.contains(x.group)) continue;
+        const QJsonObject g = root[x.group].toObject();
+        x.slider->setValue(g[x.key].toInt(x.def));
+        x.lane->set_points(json_to_points(g[x.key + "_points"].toArray()));
+        x.auto_cb->setChecked(g[x.key + "_auto"].toBool());
+    }
+    {   // Missing keys (older projects) fall back to the defaults, i.e. off.
+        const QJsonObject g = root["stained_glass_setup"].toObject();
+        const StainedGlassSetup def;
+        auto rgb = [&](const char* key, const float* fallback, float* out) {
+            const QJsonArray a = g[key].toArray();
+            for (int i = 0; i < 3; ++i)
+                out[i] = float(a.size() == 3 ? a[i].toDouble() : double(fallback[i]));
+        };
+        rgb("light_color", def.light_color, glass_setup_.light_color);
+        rgb("smoke_color", def.smoke_color, glass_setup_.smoke_color);
+        glass_type_combo_->setCurrentIndex(g["light_type"].toInt(def.light_type));
+        glass_detail_combo_->setCurrentIndex(g["detail"].toInt(def.detail));
+        glass_enabled_cb_->setChecked(g["enabled"].toBool(def.enabled));
+        glass_sync_colors_();
+        watercolor_enabled_cb_->setChecked(root["watercolor_setup"].toObject()["enabled"].toBool());
+    }
 
     auto effects_arr = root["effects"].toArray();
     for (const auto& val : effects_arr) {
@@ -3006,10 +3357,21 @@ void App::do_load_project(const QString& path) {
         return order;
     };
 
-    if (root.contains("warp_order"))
-        warp_list_->set_order(load_order(root["warp_order"].toArray()));
-    if (root.contains("color_order"))
-        color_list_->set_order(load_order(root["color_order"].toArray()));
+    const QJsonArray warp_order  = root["warp_order"].toArray();
+    const QJsonArray color_order = root["color_order"].toArray();
+    for (int stage : kStageEffects) {
+        if (warp_order.contains(stage)) color_list_->move_panel_to(stage, warp_list_);
+        else                            warp_list_->move_panel_to(stage, color_list_);
+    }
+    if (root.contains("warp_order"))  warp_list_->set_order(load_order(warp_order));
+    if (root.contains("color_order")) color_list_->set_order(load_order(color_order));
+    for (int stage : kStageEffects) {   // saved before this stage existed: it goes last
+        if (warp_order.contains(stage) || color_order.contains(stage)) continue;
+        auto order = color_list_->order();
+        std::erase(order, stage);
+        order.push_back(stage);
+        color_list_->set_order(order);
+    }
 
     if (root.contains("cinematic")) {
         auto cin = root["cinematic"].toObject();

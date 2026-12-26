@@ -27,5 +27,20 @@
         <file>frustum_image.frag.qsb</file>
         <file>raytrace.comp.qsb</file>
         <file>rt_blit.frag.qsb</file>
+        <file>smoke_curl.comp.qsb</file>
+        <file>smoke_force.comp.qsb</file>
+        <file>smoke_divergence.comp.qsb</file>
+        <file>smoke_jacobi.comp.qsb</file>
+        <file>smoke_project.comp.qsb</file>
+        <file>smoke_advect.comp.qsb</file>
+        <file>smoke_correct.comp.qsb</file>
+        <file>smoke_emit.comp.qsb</file>
+        <file>smoke_shadow.comp.qsb</file>
+        <file>glass_transmit.frag.qsb</file>
+        <file>glass_rays.frag.qsb</file>
+        <file>glass_composite.frag.qsb</file>
+        <file>watercolor_seed.frag.qsb</file>
+        <file>watercolor_flow.frag.qsb</file>
+        <file>watercolor_paper.frag.qsb</file>
     </qresource>
 </RCC>
