@@ -37,6 +37,7 @@ link below, or file bug reports and feature requests on the
   - [Model Depth](#model-depth)
   - [GPU depth (optional)](#gpu-depth-optional)
   - [HUD](#hud)
+  - [Gaussian Splats](#gaussian-splats)
   - [Cinematic Zoom](#cinematic-zoom)
 - [Export](#export)
 - [Prerequisites](#prerequisites)
@@ -318,6 +319,29 @@ A heads-up display drawn over the finished picture, after every effect, and incl
 - **Spread** — 0 grows in one direction (set by Rotation), 3.14 in all directions.
 - **Music** — 0 grows steadily, 1 grows only with the music.
 
+### Gaussian Splats
+
+**3D ASSETS → Load Asset...** (or drag and drop) also opens Gaussian splat scenes: captured places and objects made of millions of soft, coloured ellipsoids, as trained with [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) (Kerbl et al., SIGGRAPH 2023). They show in both 3D render modes and in exports, depth-sorted on the GPU every frame and drawn together with the meshes, floor and particles. In the ray-traced mode they are drawn over the traced picture: they cast no shadows and show in no reflections.
+
+| Format | What it holds |
+|---|---|
+| `.ply` | The output of 3DGS training: positions, scales, rotations, opacities and view-dependent colour (spherical harmonics up to degree 3) |
+| `.ply` (compressed) | The SuperSplat / PlayCanvas layout: the same data quantised in chunks of 256 splats, about four times smaller |
+| `.splat` | The compact web format (antimatter15): colour without view dependence |
+| `.spz` | Niantic's compressed format, about ten times smaller than `.ply`: versions 1–3 (gzip) and version 4 (zstd); degree 4 spherical harmonics are dropped to degree 3 |
+
+`.spz` files are stored y-up, so they load without the upside-down turn that `.ply` and `.splat` files get. Reading `.spz` uses the system [zlib](https://zlib.net/) (zlib licence) for versions 1–3 and [Zstandard](https://facebook.github.io/zstd/) (`libzstd`, used under its BSD licence option) for version 4, both found by meson.
+
+Each scene is centred on its middle and scaled to a few units across when it loads, and turned upright (most captures are stored upside down); the Position, Rotation and Scale sliders then place it. Below them, **SPLAT MUSIC** sets how the song moves it. All start at rest, so the scene looks as captured:
+
+- **Scale Pulse** — the splats swell with the bass and on beats.
+- **Opacity** — overall opacity. **Opacity React** fades quiet passages and fills in loud ones.
+- **Breathing** — the spectrum pushes the scene outward in shells: low notes move the middle, high notes the edges.
+- **Scatter** — beats throw the splats apart; they drift back between beats.
+- **Color Shift** — the hue follows the brightness of the sound, and beats flash it brighter.
+
+Scenes, their settings and the 3D camera are saved with the project. A scene of 2 million splats adds about 6 ms per 1080p frame on an RTX 5060 Ti.
+
 ### Cinematic Zoom
 
 A separate camera-movement effect that runs independently of the audio-reactive effects and the manual pan/zoom controls. It animates purely over the length of the clip — no audio reactivity.
@@ -352,7 +376,7 @@ Effects fade in and out over the first and last 0.5 seconds of the export to mas
 
 ```bash
 sudo pacman -S meson ninja qt6-base vulkan-headers vulkan-icd-loader \
-               shaderc libsndfile fftw ffmpeg
+               shaderc libsndfile fftw ffmpeg zlib zstd
 ```
 
 For NVIDIA GPUs, also install `nvidia-utils`. If the driver was updated recently, reboot before running — a kernel/userspace version mismatch causes Vulkan to silently find no physical device (`nvidia-smi` will report the mismatch).
@@ -367,14 +391,14 @@ aqt install-qt linux desktop 6.8.0 -m qtmultimedia qtshadertools
 export PATH="$HOME/Qt/6.8.0/gcc_64/bin:$PATH"
 export CMAKE_PREFIX_PATH="$HOME/Qt/6.8.0/gcc_64"
 
-sudo apt install meson ninja-build libvulkan-dev libsndfile1-dev libfftw3-dev ffmpeg
+sudo apt install meson ninja-build libvulkan-dev libsndfile1-dev libfftw3-dev ffmpeg zlib1g-dev libzstd-dev
 ```
 
 ### Fedora
 
 ```bash
 sudo dnf install meson ninja-build qt6-qtbase-devel vulkan-headers \
-                 vulkan-loader-devel libsndfile-devel fftw-devel ffmpeg
+                 vulkan-loader-devel libsndfile-devel fftw-devel ffmpeg zlib-devel libzstd-devel
 ```
 
 ---
@@ -423,6 +447,16 @@ The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them in
 
 Load audio and an image via **File → Open Audio / Open Image**, or drag and drop files directly onto the preview. Use the timeline scrubber to preview the sync, then export when ready.
 
+| Option | Effect |
+|---|---|
+| `--audio`, `--image`, `--video` *path* | Load a song, picture or video at startup |
+| `--project` *path* | Open a project |
+| `--asset` *path* | Load a 3D asset or Gaussian splat scene |
+| `--export` *path.mp4* | Export once everything has loaded, then quit |
+| `--orbit` *degrees* | While exporting, turn the 3D camera about its target this many degrees per second |
+| `--raster` | Rasterized instead of ray-traced shading |
+| `--profile` | Print the GPU time of the 3D frame (and of the splat sort) every 120 frames |
+
 ### Trimming, fades and clip audio
 
 Select an image or video under **IMAGES / VIDEO** in the right panel. Its settings apply to every clip of it on the timeline, and are saved with the project.
@@ -442,6 +476,7 @@ Drag clips on the media timeline to move them, or drag their edges to change how
 |---|---|
 | Audio | WAV · FLAC · MP3 · OGG · AIFF |
 | Image | PNG · JPEG · BMP · TIFF |
+| 3D | glTF · GLB · OBJ · Gaussian splats: PLY (plain or compressed) · SPLAT · SPZ |
 | Export | MP4 (H.264 + AAC, via ffmpeg) |
 
 ---

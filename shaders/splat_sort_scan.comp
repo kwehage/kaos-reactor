@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "splat_sort_common.glsl"
+// Exclusive prefix sum over all block histograms, in one workgroup.
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) buffer Hist { uint hist[]; };
+
+shared uint s_sum[256];
+
+void main() {
+    uint lid   = gl_LocalInvocationID.x;
+    uint total = kRadix * s.blocks;
+    uint per   = (total + 255u) / 256u;
+    uint begin = min(lid * per, total);
+    uint end   = min(begin + per, total);
+    uint sum = 0u;
+    for (uint i = begin; i < end; ++i) sum += hist[i];
+    s_sum[lid] = sum;
+    barrier();
+    for (uint off = 1u; off < 256u; off <<= 1) {
+        uint v = lid >= off ? s_sum[lid - off] : 0u;
+        barrier();
+        s_sum[lid] += v;
+        barrier();
+    }
+    uint run = s_sum[lid] - sum;
+    for (uint i = begin; i < end; ++i) {
+        uint h = hist[i];
+        hist[i] = run;
+        run += h;
+    }
+}

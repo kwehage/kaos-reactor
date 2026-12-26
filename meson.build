@@ -11,6 +11,8 @@ qt6_dep     = dependency('qt6', modules : ['Core', 'Widgets', 'Gui', 'Concurrent
 nlohmann_json_dep = dependency('nlohmann_json')
 sndfile_dep    = dependency('sndfile')
 fftw3f_dep     = dependency('fftw3f')
+zlib_dep       = dependency('zlib')      # .spz versions 1-3 are gzip streams
+zstd_dep       = dependency('libzstd')   # .spz version 4 (zstd, used under its BSD licence)
 avcodec_dep    = dependency('libavcodec')
 avformat_dep   = dependency('libavformat')
 avutil_dep     = dependency('libavutil')
@@ -288,6 +290,18 @@ foreach _name : ['branches.comp', 'branches.vert', 'branches.frag']
   )
 endforeach
 
+# ── Gaussian splats: projection, radix sort, drawing ─────────────────────────
+splat_targets = []
+foreach _name : ['splat_preprocess.comp', 'splat_sort_hist.comp', 'splat_sort_scan.comp',
+                 'splat_sort_scatter.comp', 'splat.vert', 'splat.frag', 'splat_depth.frag']
+  splat_targets += custom_target(_name.underscorify() + '_qsb',
+    input   : 'shaders' / _name,
+    output  : _name + '.qsb',
+    depend_files : files('shaders/splat_common.glsl', 'shaders/splat_sort_common.glsl'),
+    command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+
 # Copy the QRC into the build directory so rcc resolves the .qsb references
 # relative to the same directory where the generated shader bundles land.
 shader_qrc = configure_file(
@@ -306,7 +320,8 @@ shader_res = custom_target('shader_resources',
             + fluid_comp_targets + fluid_srf_targets + frustum_targets
             + voronoi_comp_targets + glass_targets + watercolor_targets + datamosh_targets
             + pixel_sort_targets
-            + branches_targets,
+            + branches_targets
+            + splat_targets,
 )
 
 font_res = custom_target('font_resources',
@@ -349,6 +364,8 @@ sources = files(
   'kaos/reactor/camera_controller.cc',
   'kaos/reactor/scene_3d.cc',
   'kaos/reactor/scene_loader.cc',
+  'kaos/reactor/splat_cloud.cc',
+  'kaos/reactor/gaussian_splats.cc',
 )
 
 
@@ -370,7 +387,7 @@ executable('kaos-reactor',
   moc_files,
   shader_res,
   font_res,
-  dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep,
+  dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep, zlib_dep, zstd_dep,
                      avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep,
                      ort_deps, dependency('dl', required : host_machine.system() != 'windows')],
   cpp_args        : ort_args,

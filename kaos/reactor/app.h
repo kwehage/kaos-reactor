@@ -13,6 +13,8 @@
 #include "kaos/reactor/particle_params.h"
 #include "kaos/reactor/reorderable_effect_list.h"
 #include "kaos/reactor/scene_3d.h"
+#include "kaos/reactor/splat_cloud.h"
+#include "kaos/reactor/splat_params.h"
 #include "kaos/reactor/stained_glass_params.h"
 
 #include <QFutureWatcher>
@@ -70,6 +72,11 @@ public:
     void load_image(const QString& path);
     void load_audio(const QString& path);
     void load_video(const QString& path);
+    // Exports to `path` once the song and any splat scenes have loaded (no dialogs).
+    void export_when_ready(const QString& path, bool quit_after);
+    void set_raster_shading();
+    // Exports turn the 3D camera about its target by this many degrees per second.
+    void set_export_orbit(float degrees_per_second) { export_orbit_ = degrees_per_second; }
 
     enum class ShadingMode { Raster, Raytraced };
 
@@ -83,6 +90,7 @@ private slots:
     void export_do_grab();
     void on_analysis_done();
     void on_scene_loaded();
+    void on_splat_loaded();
     void on_video_frame(const QVideoFrame& frame);
     void toggle_playback();
     void save_project();
@@ -112,7 +120,25 @@ private:
     void export_cleanup();
     void do_save_project(const QString& path);
     void do_load_project(const QString& path);
+public:
     void load_3d_asset(const QString& path);
+    void load_project(const QString& path) { do_load_project(path); }
+    PreviewWidget* preview() const { return preview_widget_; }
+private:
+
+    // Gaussian splat scenes (.ply / .splat). Loads run one at a time on a worker thread.
+    struct SplatAsset {
+        QString           path;
+        Transform3D       transform{};
+        SplatEffectParams fx{};
+        bool              visible{true};
+    };
+    // Captures are usually y-down (COLMAP); turned upright by default.
+    static SplatAsset default_splat_asset(const QString& path);
+    void load_splat_asset(const SplatAsset& asset);
+    void start_next_splat_load();
+    void show_splat_settings(int object_id);   // sliders ← the asset's values
+    void remove_all_splats();
 
     PreviewWidget*  preview_widget_{nullptr};
     WaveformWidget* waveform_widget_{nullptr};
@@ -337,6 +363,16 @@ private:
 
     QFutureWatcher<AudioAnalysis>* analysis_watcher_{nullptr};
     QFutureWatcher<Scene3D>*       scene_watcher_{nullptr};
+    QFutureWatcher<std::shared_ptr<SplatCloud>>* splat_watcher_{nullptr};
+    std::vector<SplatAsset>        splat_queue_;      // waiting to load; front is loading
+    std::map<int, SplatAsset>      splat_assets_;     // by object id
+    QString                        export_path_override_;
+    bool                           quit_after_export_{false};
+    float                          export_orbit_{0.f};
+    Camera3D                       export_camera_{};
+    QWidget*                       mesh_only_detail_{nullptr};  // shading + material
+    QWidget*                       splat_detail_{nullptr};
+    QSlider*                       splat_sliders_[6]{};
     QListWidget*                   asset_browser_{nullptr};
     QListWidget*                   mesh_list_{nullptr};
     QComboBox*                     mesh_shading_combo_{nullptr};

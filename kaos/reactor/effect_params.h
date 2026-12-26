@@ -263,6 +263,7 @@ struct EffectParams {
     float tv_reactivity{0.75f};  // 0 = constant interference → 1 = clean when silent, worst when loud
     float tv_beat{0.7f};         // 0 = beats ignored → 1 = heavy reception loss on every beat
     float beat_env{0.f};      // runtime: 1 on a beat, decays; set per frame by App
+    float splat_scatter_env{0.f};  // runtime: slower beat envelope for the splat scatter
 
     float hypno_intensity{0.0f};
     float hypno_feedback{0.0f};

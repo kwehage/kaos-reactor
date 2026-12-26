@@ -59,5 +59,12 @@
         <file>branches.comp.qsb</file>
         <file>branches.vert.qsb</file>
         <file>branches.frag.qsb</file>
+        <file>splat_preprocess.comp.qsb</file>
+        <file>splat_sort_hist.comp.qsb</file>
+        <file>splat_sort_scan.comp.qsb</file>
+        <file>splat_sort_scatter.comp.qsb</file>
+        <file>splat.vert.qsb</file>
+        <file>splat.frag.qsb</file>
+        <file>splat_depth.frag.qsb</file>
     </qresource>
 </RCC>

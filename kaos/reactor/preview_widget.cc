@@ -17,6 +17,7 @@
 #include <rhi/qshader.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <utility>
 #include <cmath>
 
@@ -57,7 +58,7 @@ static bool is_video_file(const QString& path) {
 }
 
 static bool is_3d_asset_file(const QString& path) {
-    static const QSet<QString> exts{"gltf", "glb", "obj"};
+    static const QSet<QString> exts{"gltf", "glb", "obj", "ply", "splat", "spz"};
     return exts.contains(QFileInfo(path).suffix().toLower());
 }
 
@@ -289,6 +290,8 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
         for (int i = 0; i < n;    ++i) fft_data_[i] = frame.spectrum[i] / peak;
         for (int i = n; i < kBins; ++i) fft_data_[i] = 0.f;
     }
+    splats_.set_audio({frame.rms, frame.bass, frame.spectral_centroid, params.beat_env,
+                       params.splat_scatter_env, &fft_data_});
 
     // Fill light — direction and color from user config, intensity constant.
     ubo_3d_.light2_dir[0] = fill_light_base_.direction.x();
@@ -801,10 +804,12 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
     if (mode_ == RenderMode::k3D || mode_ == RenderMode::kRaytraced) {
         const QSize scene_size = scene_rt_->pixelSize();
         const QSize rt_size    = renderTarget()->pixelSize();
+        profile_begin();
         if (mode_ == RenderMode::kRaytraced && rt_pipeline_)
             render_raytrace(cb, scene_size, rt_size);
         else
             render_3d(cb, scene_size, rt_size);
+        profile_end();
         if (!exporting_) request_frame();
         return;
     }
@@ -1308,6 +1313,12 @@ void PreviewWidget::add_scene_object(const Scene3D& scene, int object_id) {
 }
 
 void PreviewWidget::remove_scene_object(int object_id) {
+    if (splats_.contains(object_id)) {
+        splats_.remove(object_id);
+        if (selected_object_id_ == object_id) selected_object_id_ = -1;
+        request_frame();
+        return;
+    }
     pending_ops_.erase(
         std::remove_if(pending_ops_.begin(), pending_ops_.end(),
             [object_id](const PendingOp& op) {
@@ -1335,12 +1346,70 @@ void PreviewWidget::set_selected_object(int object_id) {
 }
 
 void PreviewWidget::set_object_visible(int object_id, bool visible) {
+    splats_.set_visible(object_id, visible);
     for (auto& gm : gpu_meshes_) {
         if (gm.object_id == object_id)
             gm.visible = visible;
     }
     rt_scene_dirty_ = true;
     request_frame();
+}
+
+void PreviewWidget::add_splat_object(std::shared_ptr<const SplatCloud> cloud, int object_id) {
+    splats_.add(object_id, std::move(cloud));
+    selected_object_id_ = object_id;
+    request_frame();
+}
+
+void PreviewWidget::set_splat_params(int object_id, const SplatEffectParams& params) {
+    splats_.set_params(object_id, params);
+    request_frame();
+}
+
+void PreviewWidget::set_camera_3d(const Camera3D& camera) {
+    scene_3d_.camera = camera;
+    const float d = std::max(camera.distance, 0.1f);
+    camera_ctrl_.set_distance_limits(std::min(d * 0.01f, 0.05f), std::max(d * 20.f, 50.f));
+    request_frame();
+}
+
+float PreviewWidget::far_plane(float cam_dist, const QVector3D& cam_pos) const {
+    return std::max(cam_dist * 10.f, splats_.active() ? splats_.far_distance(cam_pos) : 0.f);
+}
+
+void PreviewWidget::prepare_splats(QRhiCommandBuffer* cb, const QMatrix4x4& view,
+                                   const QMatrix4x4& proj, const QSize& size,
+                                   float near_plane, float far_plane) {
+    if (!splats_.active()) return;
+    QElapsedTimer t;
+    if (profiling_) { rhi_->finish(); t.start(); }
+    splats_.prepare(rhi_, cb, scene_3d_rp_desc_, view, proj, size, near_plane, far_plane);
+    if (profiling_) {
+        rhi_->finish();
+        profile_splat_ms_ += double(t.nsecsElapsed()) * 1e-6;
+    }
+}
+
+void PreviewWidget::profile_begin() {
+    if (!profiling_) return;
+    rhi_->finish();
+    profile_clock_.start();
+}
+
+void PreviewWidget::profile_end() {
+    if (!profiling_) return;
+    rhi_->finish();
+    profile_frame_ms_ += double(profile_clock_.nsecsElapsed()) * 1e-6;
+    if (++profile_frames_ == 120) {
+        const QSize size = scene_rt_ ? scene_rt_->pixelSize() : QSize();
+        std::fprintf(stderr,
+                     "kaos-reactor profile %dx%d: 3D frame %.2f ms, splat projection + sort %.2f ms\n",
+                     size.width(), size.height(), profile_frame_ms_ / profile_frames_,
+                     profile_splat_ms_ / profile_frames_);
+        profile_frames_   = 0;
+        profile_frame_ms_ = 0.0;
+        profile_splat_ms_ = 0.0;
+    }
 }
 
 void PreviewWidget::set_selected_light(int idx) {
@@ -1353,6 +1422,7 @@ void PreviewWidget::set_effect_3d_params(const Effect3DParams& p) {
 
 void PreviewWidget::set_object_transform(const Transform3D& t) {
     object_transform_ = t;
+    splats_.set_transform(selected_object_id_, t);
     for (auto& gm : gpu_meshes_) {
         if (gm.object_id == selected_object_id_)
             gm.transform = t;
@@ -1438,6 +1508,7 @@ void PreviewWidget::releaseResources() {
     datamosh_.release();
     pixel_sort_.release();
     slit_scan_.release();
+    splats_.release();
     rhi_ = nullptr;
 }
 
@@ -2289,6 +2360,7 @@ void PreviewWidget::cleanup_frustum_resources() {
 }
 
 void PreviewWidget::cleanup_3d() {
+    splats_.release_graphics();   // drawn into scene_3d_rp_desc_
     cleanup_floor_mesh();
     cleanup_raytrace_resources();
     cleanup_particle_resources();
@@ -2584,14 +2656,15 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         shake.translate(shake_x_, shake_y_, 0.f);
         view = shake * view;
     }
+    QVector3D cam_pos = active_cam.position();
+    const float near_plane = cam_dist * 0.01f;
+    const float far_d      = far_plane(cam_dist, cam_pos);
     QMatrix4x4 proj;
     const float fov_y = is_world_view ? camera2_.fov_y : camera1_fov_;
     proj.perspective(fov_y,
                      float(scene_size.width()) / float(scene_size.height()),
-                     cam_dist * 0.01f, cam_dist * 10.f);
+                     near_plane, far_d);
     proj = rhi_->clipSpaceCorrMatrix() * proj;
-
-    QVector3D cam_pos = active_cam.position();
 
     upload_mesh_ubos(batch, view, proj, cam_pos);
 
@@ -2718,6 +2791,8 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
 
     const bool run_fluid_surface = false;
 
+    prepare_splats(cb, view, proj, scene_size, near_plane, far_d);
+
     // Dispatch compute for all active effects, then render.
     if (any_particles) {
         cb->beginComputePass(batch);
@@ -2784,6 +2859,10 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         cb->setVertexInput(0, 1, &vb, gpu_meshes_[i].ibuf, 0, QRhiCommandBuffer::IndexUInt32);
         cb->drawIndexed(gpu_meshes_[i].index_count);
     }
+
+    // Gaussian splats over the meshes; their opaque parts then hide the particles.
+    splats_.draw(cb, scene_size);
+    if (any_particles) splats_.draw_depth(cb, scene_size);
 
     // Draw each active particle effect in order (all within the same render pass).
     if (any_particles) {
@@ -3614,13 +3693,15 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
 
     const float ar  = float(scene_size.width()) / float(scene_size.height());
     QMatrix4x4 view = active_cam.view_matrix();
+    QVector3D  cam_pos    = active_cam.position();
+    const float near_plane = cam_dist * 0.01f;
+    const float far_d      = far_plane(cam_dist, cam_pos);
     QMatrix4x4 proj;
-    proj.perspective(fov_y, ar, cam_dist * 0.01f, cam_dist * 10.f);
+    proj.perspective(fov_y, ar, near_plane, far_d);
     proj = rhi_->clipSpaceCorrMatrix() * proj;
 
     QMatrix4x4 inv_view = view.inverted();
     QMatrix4x4 inv_proj = proj.inverted();
-    QVector3D  cam_pos  = active_cam.position();
 
     // Reset accumulation whenever the camera moves.
     const float* ivd = inv_view.constData();
@@ -3964,6 +4045,8 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
             cb->endComputePass();
         }
 
+        prepare_splats(cb, view, proj, scene_size, near_plane, far_d);
+
         // Render pass:
         //   1) blit bg_texture_ as a full-screen fill so the background is always
         //      visible in Camera view regardless of RT geometry coverage.
@@ -4019,6 +4102,11 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
             cb->setShaderResources(rt_blit_bindings_);
             cb->draw(6);
         }
+
+        // Gaussian splats are not path traced: they are drawn over the traced
+        // picture, depth tested against the meshes and floor drawn above.
+        splats_.draw(cb, scene_size);
+        if (any_particles) splats_.draw_depth(cb, scene_size);
 
         if (any_particles) {
             cb->setViewport({0.f, 0.f, float(scene_size.width()), float(scene_size.height())});
