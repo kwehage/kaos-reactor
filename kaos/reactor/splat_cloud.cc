@@ -4,6 +4,7 @@
 #include <QFileInfo>
 #include <QFloat16>
 #include <zlib.h>
+#include <zstd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -555,7 +556,7 @@ static SplatCloud load_splat(const QString& path) {
 // colours (8-bit, DC term scaled by 0.15), log scales (8-bit, /16 - 10), rotations (version 2:
 // x y z as 8-bit, w implied; version 3: smallest three, 2 + 3 × 10 bits, x y z w order) and
 // SH (8-bit, coefficient-major, colour inner). Data are in RUB coordinates (y up).
-// Version 4 uses zstd and is not read.
+// Version 4 holds the same arrays (with version 3 rotations), each in its own zstd stream.
 
 static bool gunzip(const uchar* data, qint64 size, std::vector<uchar>& out, QString& error) {
     z_stream zs{};
@@ -596,6 +597,73 @@ static bool gunzip(const uchar* data, qint64 size, std::vector<uchar>& out, QStr
     return true;
 }
 
+// Reads a version 4 .spz into `out` as the attribute arrays back to back. Each stream must
+// decompress to exactly the size its attribute needs, so a bad table cannot make the
+// reader allocate more than the header's point count implies.
+static bool read_spz_v4(const uchar* data, qint64 size, std::vector<uchar>& out,
+                        uint32_t& version, uint32_t& count, int& degree, int& frac_bits,
+                        QString& error) {
+    static constexpr size_t kHeader = 32;
+    static constexpr size_t kEntry  = 16;
+    if (size_t(size) < kHeader) {
+        error = ".spz header is truncated";
+        return false;
+    }
+    uint32_t toc = 0;
+    std::memcpy(&version, data + 4, 4);
+    std::memcpy(&count, data + 8, 4);
+    degree    = data[12];
+    frac_bits = data[13];
+    const int streams = data[15];
+    std::memcpy(&toc, data + 16, 4);
+    if (version != 4) {
+        error = QString("Unsupported .spz version %1").arg(version);
+        return false;
+    }
+    if (degree > 4 || count == 0 ||
+        count > uint32_t(std::numeric_limits<int>::max() / SplatCloud::kGeomWords)) {
+        error = ".spz header is out of range";
+        return false;
+    }
+    const size_t n   = count;
+    const size_t dim = size_t((degree + 1) * (degree + 1) - 1);
+    // positions, alphas, colours, scales, rotations, SH; empty streams are left out.
+    const size_t sizes[6] = {n * 9, n, n * 3, n * 3, n * 4, n * dim * 3};
+    const int expected = degree > 0 ? 6 : 5;
+    if (streams != expected || toc < kHeader ||
+        uint64_t(toc) + uint64_t(streams) * kEntry > uint64_t(size)) {
+        error = ".spz stream table is invalid";
+        return false;
+    }
+    size_t total = 0;
+    for (int i = 0; i < expected; ++i) total += sizes[i];
+    out.resize(total);
+    uint64_t offset = uint64_t(toc) + uint64_t(streams) * kEntry;
+    size_t written = 0;
+    for (int i = 0; i < expected; ++i) {
+        uint64_t csize = 0, usize = 0;
+        std::memcpy(&csize, data + toc + size_t(i) * kEntry, 8);
+        std::memcpy(&usize, data + toc + size_t(i) * kEntry + 8, 8);
+        if (usize != sizes[i] || csize > uint64_t(size) - offset) {
+            error = QString(".spz stream %1 has the wrong size").arg(i);
+            return false;
+        }
+        // The last stream may be followed by extension data in zstd skippable frames, which
+        // ZSTD_decompress steps over.
+        const size_t got = ZSTD_decompress(out.data() + written, sizes[i], data + offset,
+                                           size_t(csize));
+        if (ZSTD_isError(got) || got != sizes[i]) {
+            error = QString(".spz stream %1 is corrupt (%2)")
+                        .arg(i)
+                        .arg(ZSTD_isError(got) ? ZSTD_getErrorName(got) : "short");
+            return false;
+        }
+        written += sizes[i];
+        offset += csize;
+    }
+    return true;
+}
+
 static SplatCloud load_spz(const QString& path) {
     static constexpr float kColorScale = 0.15f;
     SplatCloud cloud;
@@ -611,37 +679,48 @@ static SplatCloud load_spz(const QString& path) {
         cloud.error = "Cannot read " + path;
         return cloud;
     }
+    // Both layouts are read into one buffer: the header fields, then the attribute arrays
+    // back to back from `base`, in file order.
+    std::vector<uchar> buf;
+    size_t base = 0;
+    uint32_t magic = 0, version = 0, count = 0;
+    int file_degree = 0, frac_bits = 0;
     if (std::memcmp(data, "NGSP", 4) == 0) {
-        cloud.error = "This .spz is version 4 (zstd compressed), which is not supported yet";
-        return cloud;
-    }
-    if (data[0] != 0x1f || data[1] != 0x8b) {
+        // Version 4: a plain 32-byte header, optional extension records, a table of
+        // [compressed size, decompressed size] u64 pairs, then one zstd stream per attribute.
+        const bool ok = read_spz_v4(data, size, buf, version, count, file_degree, frac_bits,
+                                    cloud.error);
+        file.unmap(const_cast<uchar*>(data));
+        if (!ok) return cloud;
+        magic = 0x5053474eu;
+    } else if (data[0] == 0x1f && data[1] == 0x8b) {
+        const bool ok = gunzip(data, size, buf, cloud.error);
+        file.unmap(const_cast<uchar*>(data));
+        if (!ok) return cloud;
+        if (buf.size() < 16) {
+            cloud.error = ".spz header is truncated";
+            return cloud;
+        }
+        std::memcpy(&magic, buf.data(), 4);
+        std::memcpy(&version, buf.data() + 4, 4);
+        std::memcpy(&count, buf.data() + 8, 4);
+        file_degree = buf[12];
+        frac_bits   = buf[13];
+        base        = 16;
+        if (version < 1 || version > 3) {
+            cloud.error = QString("Unsupported .spz version %1").arg(version);
+            return cloud;
+        }
+    } else {
+        file.unmap(const_cast<uchar*>(data));
         cloud.error = "Not an .spz file";
         return cloud;
     }
-    std::vector<uchar> buf;
-    const bool ok = gunzip(data, size, buf, cloud.error);
-    file.unmap(const_cast<uchar*>(data));
-    if (!ok) return cloud;
-    if (buf.size() < 16) {
-        cloud.error = ".spz header is truncated";
-        return cloud;
-    }
-    uint32_t magic, version, count;
-    std::memcpy(&magic, buf.data(), 4);
-    std::memcpy(&version, buf.data() + 4, 4);
-    std::memcpy(&count, buf.data() + 8, 4);
-    const int file_degree = buf[12];
-    const int frac_bits   = buf[13];
     if (magic != 0x5053474eu) {
         cloud.error = "Not an .spz file (bad magic)";
         return cloud;
     }
-    if (version < 1 || version > 3) {
-        cloud.error = QString("Unsupported .spz version %1").arg(version);
-        return cloud;
-    }
-    if (file_degree > 4 || count == 0 ||
+    if (file_degree > 4 || frac_bits > 24 || count == 0 ||
         count > uint32_t(std::numeric_limits<int>::max() / SplatCloud::kGeomWords)) {
         cloud.error = ".spz header is out of range";
         return cloud;
@@ -650,12 +729,12 @@ static SplatCloud load_spz(const QString& path) {
     const size_t file_dim = size_t((file_degree + 1) * (file_degree + 1) - 1);   // per channel
     const size_t pos_b    = n * 3 * (version == 1 ? 2 : 3);
     const size_t rot_b    = n * (version >= 3 ? 4 : 3);
-    const size_t need     = 16 + pos_b + n + n * 3 + n * 3 + rot_b + n * file_dim * 3;
+    const size_t need     = base + pos_b + n + n * 3 + n * 3 + rot_b + n * file_dim * 3;
     if (buf.size() < need) {
         cloud.error = ".spz data is truncated";
         return cloud;
     }
-    const uchar* pos   = buf.data() + 16;
+    const uchar* pos   = buf.data() + base;
     const uchar* alpha = pos + pos_b;
     const uchar* color = alpha + n;
     const uchar* scale = color + n * 3;

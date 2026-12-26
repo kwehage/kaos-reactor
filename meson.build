@@ -9,7 +9,8 @@ qt6_dep     = dependency('qt6', modules : ['Core', 'Widgets', 'Gui', 'Concurrent
 nlohmann_json_dep = dependency('nlohmann_json')
 sndfile_dep    = dependency('sndfile')
 fftw3f_dep     = dependency('fftw3f')
-zlib_dep       = dependency('zlib')   # .spz splat scenes are gzip streams
+zlib_dep       = dependency('zlib')      # .spz versions 1-3 are gzip streams
+zstd_dep       = dependency('libzstd')   # .spz version 4 (zstd, used under its BSD licence)
 avcodec_dep    = dependency('libavcodec')
 avformat_dep   = dependency('libavformat')
 avutil_dep     = dependency('libavutil')
@@ -308,7 +309,7 @@ executable('kaos-reactor',
   sources,
   moc_files,
   shader_res,
-  dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep, zlib_dep,
+  dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep, zlib_dep, zstd_dep,
                      avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep],
   include_directories : [inc, rhi_inc, third_party_inc],
   install         : true,

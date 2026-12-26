@@ -48,7 +48,7 @@ struct SplatCloud {
 struct SplatLoader {
     // .ply (the 3DGS training output: x y z, f_dc_*, f_rest_*, opacity, scale_*, rot_*,
     // or the PlayCanvas / SuperSplat compressed layout), .splat (antimatter15: 32 bytes per
-    // Gaussian, colour only) and .spz (Niantic, versions 1–3, gzip).
+    // Gaussian, colour only) and .spz (Niantic, versions 1–3 gzip, version 4 zstd).
     static SplatCloud load(const QString& path);
 
     static bool is_splat_file(const QString& path);
