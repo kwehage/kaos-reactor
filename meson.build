@@ -1,5 +1,6 @@
 project('kaos-reactor', 'cpp',
   version : '0.0.3',
+  license : 'GPL-3.0-or-later',
   default_options : ['cpp_std=c++20', 'warning_level=2'])
 
 qt6         = import('qt6')

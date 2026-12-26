@@ -11,7 +11,7 @@ rendering run locally and in real time. Switch on feedback for several effects a
 they start reading from each other's output frame to frame, compounding into rich, chaotic, 
 ever-evolving patterns — one of the most distinctive and fun things to explore in kaos::reactor.
 
-kaos::reactor is completely free. Use it without restriction for as long as you like.
+kaos::reactor is free and open source software, licensed under the GPL-3.0-or-later (see [License](#license)).
 If you find it useful and want to support development, you can buy me a coffee at the
 link below, or file bug reports and feature requests on the
 [GitHub issues page](https://github.com/kwehage/kaos-reactor/issues).
@@ -47,6 +47,7 @@ link below, or file bug reports and feature requests on the
 - [Build](#build)
 - [Run](#run)
 - [Supported formats](#supported-formats)
+- [License](#license)
 
 ---
 
@@ -351,3 +352,13 @@ Drag clips on the media timeline to move them, or drag their edges to change how
 | Audio | WAV · FLAC · MP3 · OGG · AIFF |
 | Image | PNG · JPEG · BMP · TIFF |
 | Export | MP4 (H.264 + AAC, via ffmpeg) |
+
+---
+
+## License
+
+Copyright (c) 2026 Kristopher Wehage
+
+kaos::reactor is free software: you can redistribute it and/or modify it under the terms of the [GNU General Public License](LICENSE) as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+Third-party components keep their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
