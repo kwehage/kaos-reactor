@@ -164,9 +164,11 @@ Repaints the picture or video in watercolor (in the Color list in **2D EFFECTS**
 | Format | What it holds |
 |---|---|
 | `.ply` | The output of 3DGS training: positions, scales, rotations, opacities and view-dependent colour (spherical harmonics up to degree 3) |
+| `.ply` (compressed) | The SuperSplat / PlayCanvas layout: the same data quantised in chunks of 256 splats, about four times smaller |
 | `.splat` | The compact web format (antimatter15): colour without view dependence |
+| `.spz` | Niantic's gzip-compressed format, versions 1–3, about ten times smaller than `.ply`; degree 4 spherical harmonics are dropped to degree 3 |
 
-Compressed `.ply` files (SuperSplat / PlayCanvas) and `.spz` are not read; export an uncompressed `.ply` from those tools.
+`.spz` version 4 (zstd compressed, written by spz 2.0 and later) is not read yet; save as version 3, or as `.ply`, to open those. `.spz` files are stored y-up, so they load without the upside-down turn that `.ply` and `.splat` files get. Reading `.spz` uses [zlib](https://zlib.net/) (zlib licence), the system library found by meson.
 
 Each scene is centred on its middle and scaled to a few units across when it loads, and turned upright (most captures are stored upside down); the Position, Rotation and Scale sliders then place it. Below them, **SPLAT MUSIC** sets how the song moves it. All start at rest, so the scene looks as captured:
 
@@ -212,7 +214,7 @@ Effects fade in and out over the first and last 0.5 seconds of the export to mas
 
 ```bash
 sudo pacman -S meson ninja qt6-base vulkan-headers vulkan-icd-loader \
-               shaderc libsndfile fftw ffmpeg
+               shaderc libsndfile fftw ffmpeg zlib
 ```
 
 For NVIDIA GPUs, also install `nvidia-utils`. If the driver was updated recently, reboot before running — a kernel/userspace version mismatch causes Vulkan to silently find no physical device (`nvidia-smi` will report the mismatch).
@@ -227,14 +229,14 @@ aqt install-qt linux desktop 6.8.0 -m qtmultimedia qtshadertools
 export PATH="$HOME/Qt/6.8.0/gcc_64/bin:$PATH"
 export CMAKE_PREFIX_PATH="$HOME/Qt/6.8.0/gcc_64"
 
-sudo apt install meson ninja-build libvulkan-dev libsndfile1-dev libfftw3-dev ffmpeg
+sudo apt install meson ninja-build libvulkan-dev libsndfile1-dev libfftw3-dev ffmpeg zlib1g-dev
 ```
 
 ### Fedora
 
 ```bash
 sudo dnf install meson ninja-build qt6-qtbase-devel vulkan-headers \
-                 vulkan-loader-devel libsndfile-devel fftw-devel ffmpeg
+                 vulkan-loader-devel libsndfile-devel fftw-devel ffmpeg zlib-devel
 ```
 
 ---
@@ -312,5 +314,5 @@ Drag clips on the media timeline to move them, or drag their edges to change how
 |---|---|
 | Audio | WAV · FLAC · MP3 · OGG · AIFF |
 | Image | PNG · JPEG · BMP · TIFF |
-| 3D | glTF · GLB · OBJ · Gaussian splats: PLY · SPLAT |
+| 3D | glTF · GLB · OBJ · Gaussian splats: PLY (plain or compressed) · SPLAT · SPZ |
 | Export | MP4 (H.264 + AAC, via ffmpeg) |
