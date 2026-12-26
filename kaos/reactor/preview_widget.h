@@ -7,6 +7,7 @@
 #include "kaos/reactor/effect_3d_params.h"
 #include "kaos/reactor/effect_params.h"
 #include "kaos/reactor/environment_params.h"
+#include "kaos/reactor/gaussian_splats.h"
 #include "kaos/reactor/particle_params.h"
 #include "kaos/reactor/scene_3d.h"
 #include "kaos/reactor/stained_glass.h"
@@ -99,6 +100,17 @@ public:
     void update_2d_params(const EffectParams& params);
     void set_environment(const EnvironmentParams& env);
     void clear_environment();
+
+    // Gaussian splat scenes share the object ids, visibility and transform of meshes.
+    void add_splat_object(std::shared_ptr<const SplatCloud> cloud, int object_id);
+    void set_splat_params(int object_id, const SplatEffectParams& params);
+
+    const Camera3D& camera_3d() const { return scene_3d_.camera; }
+    void set_camera_3d(const Camera3D& camera);
+
+    // Prints the GPU time of the 3D frame and of the splat projection + sort every
+    // 120 frames. Waits for the GPU between steps, so only for measuring.
+    void set_profiling(bool on) { profiling_ = on; }
 
     void begin_grab();
     void end_grab();
@@ -558,6 +570,21 @@ private:
 
     static constexpr int kRtMaxBounces = 1;
     static constexpr int kRtStride     = 1;
+
+    // ── Gaussian splats ───────────────────────────────────────────────────────
+    GaussianSplats splats_;
+    // Far plane that keeps every visible splat in view.
+    float far_plane(float cam_dist, const QVector3D& cam_pos) const;
+    void  prepare_splats(QRhiCommandBuffer* cb, const QMatrix4x4& view, const QMatrix4x4& proj,
+                         const QSize& size, float near_plane, float far_plane);
+
+    bool          profiling_{false};
+    QElapsedTimer profile_clock_;
+    double        profile_frame_ms_{0.0};
+    double        profile_splat_ms_{0.0};
+    int           profile_frames_{0};
+    void          profile_begin();
+    void          profile_end();
 
     // ── Environment ───────────────────────────────────────────────────────────
     EnvironmentParams env_params_{};
