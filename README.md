@@ -11,7 +11,7 @@ rendering run locally and in real time. Switch on feedback for several effects a
 they start reading from each other's output frame to frame, compounding into rich, chaotic, 
 ever-evolving patterns — one of the most distinctive and fun things to explore in kaos::reactor.
 
-kaos::reactor is completely free. Use it without restriction for as long as you like.
+kaos::reactor is free for non-commercial use (see [License](#license)).
 If you find it useful and want to support development, you can buy me a coffee at the
 link below, or file bug reports and feature requests on the
 [GitHub issues page](https://github.com/kwehage/kaos-reactor/issues).
@@ -41,6 +41,7 @@ link below, or file bug reports and feature requests on the
 - [Build](#build)
 - [Run](#run)
 - [Supported formats](#supported-formats)
+- [License](#license)
 
 ---
 
@@ -281,3 +282,13 @@ Drag clips on the media timeline to move them, or drag their edges to change how
 | Audio | WAV · FLAC · MP3 · OGG · AIFF |
 | Image | PNG · JPEG · BMP · TIFF |
 | Export | MP4 (H.264 + AAC, via ffmpeg) |
+
+---
+
+## License
+
+kaos::reactor is free for non-commercial use (personal use, hobby projects, research, education, and charitable, educational and public organizations) under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+
+Commercial use needs a separate commercial license from the author. Contact [Kristopher Wehage on GitHub](https://github.com/kwehage).
+
+Third-party components keep their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
