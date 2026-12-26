@@ -1,19 +1,48 @@
 project('kaos-reactor', 'cpp',
   version : '0.0.3',
+  license : 'GPL-3.0-or-later',
+  meson_version : '>=1.1',
   default_options : ['cpp_std=c++20', 'warning_level=2'])
 
 qt6         = import('qt6')
 fs          = import('fs')
-qt6_dep     = dependency('qt6', modules : ['Core', 'Widgets', 'Gui', 'Concurrent', 'Multimedia'],
+qt6_dep     = dependency('qt6', modules : ['Core', 'Widgets', 'Gui', 'Concurrent', 'Multimedia', 'Network'],
                          version : '>=6.6')
 nlohmann_json_dep = dependency('nlohmann_json')
 sndfile_dep    = dependency('sndfile')
 fftw3f_dep     = dependency('fftw3f')
+zlib_dep       = dependency('zlib')      # .spz versions 1-3 are gzip streams
+zstd_dep       = dependency('libzstd')   # .spz version 4 (zstd, used under its BSD licence)
 avcodec_dep    = dependency('libavcodec')
 avformat_dep   = dependency('libavformat')
 avutil_dep     = dependency('libavutil')
 swscale_dep    = dependency('libswscale')
 swresample_dep = dependency('libswresample')
+
+# ── Model Depth: ONNX Runtime, loaded at run time ─────────────────────────────
+# Only the headers are used at build time; the library is opened with dlopen /
+# LoadLibrary, so a user-installed GPU-enabled ONNX Runtime is used when present
+# (onnx_runtime.h). Without a system ONNX Runtime, Microsoft's CPU-only release
+# is downloaded (pinned, with its sha256) and installed with kaos-reactor:
+# <prefix>/lib/kaos-reactor/libonnxruntime.so.1, or onnxruntime.dll next to the
+# executable. Release builds force that fallback (--force-fallback-for).
+ort_wrap  = host_machine.system() == 'windows' ? 'onnxruntime-windows' : 'onnxruntime-linux'
+ort_dep   = dependency('libonnxruntime',
+                       fallback : [ort_wrap, 'onnxruntime_dep'],
+                       default_options : ['install_lib=true'])
+ort_deps  = [ort_dep.partial_dependency(compile_args : true, includes : true)]
+ort_args  = []
+if ort_dep.type_name() == 'internal'
+  # The subproject installs the library (install_lib); run from the build
+  # tree, it is found in the subproject.
+  ort_sub = subproject(ort_wrap)
+  ort_args += '-DKAOS_ORT_DEV_CPU_DIR="' + ort_sub.get_variable('lib_dir') + '"'
+endif
+if get_option('depth_gpu') == 'cuda'
+  # Development only: never installed (see meson.options).
+  ort_gpu = subproject('onnxruntime-gpu-linux')
+  ort_args += '-DKAOS_ORT_DEV_GPU_DIR="' + ort_gpu.get_variable('lib_dir') + '"'
+endif
 
 inc           = include_directories('.')
 third_party_inc = include_directories('third_party')
@@ -64,6 +93,12 @@ vert_qsb = custom_target('image_vert_qsb',
 frag_qsb = custom_target('image_frag_qsb',
   input   : 'shaders/image.frag',
   output  : 'image.frag.qsb',
+  command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
+hud_qsb = custom_target('hud_frag_qsb',
+  input   : 'shaders/hud.frag',
+  output  : 'hud.frag.qsb',
   command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
 )
 
@@ -220,11 +255,49 @@ foreach _name : ['watercolor_seed', 'watercolor_flow', 'watercolor_paper']
   )
 endforeach
 
+datamosh_targets = []
+foreach _name : ['datamosh_import', 'datamosh_motion', 'datamosh_decode', 'datamosh_out']
+  datamosh_targets += custom_target(_name + '_qsb',
+    input   : 'shaders' / (_name + '.frag'),
+    output  : _name + '.frag.qsb',
+    depend_files : files('shaders/datamosh_common.glsl'),
+    command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+
+pixel_sort_targets = []
+foreach _name : ['pixel_sort_import', 'pixel_sort_out', 'slit_scan_import', 'slit_scan_out']
+  pixel_sort_targets += custom_target(_name + '_qsb',
+    input   : 'shaders' / (_name + '.frag'),
+    output  : _name + '.frag.qsb',
+    depend_files : files('shaders/pixel_sort_common.glsl', 'shaders/slit_scan_common.glsl'),
+    command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+pixel_sort_targets += custom_target('pixel_sort_comp_qsb',
+  input   : 'shaders/pixel_sort.comp',
+  output  : 'pixel_sort.comp.qsb',
+  depend_files : files('shaders/pixel_sort_common.glsl'),
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
 branches_targets = []
 foreach _name : ['branches.comp', 'branches.vert', 'branches.frag']
   branches_targets += custom_target(_name.underscorify() + '_qsb',
     input   : 'shaders' / _name,
     output  : _name + '.qsb',
+    command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+
+# ── Gaussian splats: projection, radix sort, drawing ─────────────────────────
+splat_targets = []
+foreach _name : ['splat_preprocess.comp', 'splat_sort_hist.comp', 'splat_sort_scan.comp',
+                 'splat_sort_scatter.comp', 'splat.vert', 'splat.frag', 'splat_depth.frag']
+  splat_targets += custom_target(_name.underscorify() + '_qsb',
+    input   : 'shaders' / _name,
+    output  : _name + '.qsb',
+    depend_files : files('shaders/splat_common.glsl', 'shaders/splat_sort_common.glsl'),
     command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
   )
 endforeach
@@ -243,9 +316,19 @@ shader_res = custom_target('shader_resources',
   command : [rcc, '@INPUT@', '--name', 'shaders', '-o', '@OUTPUT@'],
   depends : [vert_qsb, frag_qsb, composite_qsb, pbr_vert_qsb, pbr_frag_qsb,
              particle_comp_qsb, particle_vert_qsb, particle_frag_qsb,
-             raytrace_comp_qsb, rt_blit_frag_qsb, camera_shake_qsb]
+             raytrace_comp_qsb, rt_blit_frag_qsb, camera_shake_qsb, hud_qsb]
             + fluid_comp_targets + fluid_srf_targets + frustum_targets
-            + voronoi_comp_targets + glass_targets + watercolor_targets + branches_targets,
+            + voronoi_comp_targets + glass_targets + watercolor_targets + datamosh_targets
+            + pixel_sort_targets
+            + branches_targets
+            + splat_targets,
+)
+
+font_res = custom_target('font_resources',
+  input   : 'third_party/fonts/fonts.qrc',
+  output  : 'qrc_fonts.cpp',
+  depend_files : files('third_party/fonts/LiberationMono-Regular.ttf'),
+  command : [rcc, '@INPUT@', '--name', 'fonts', '-o', '@OUTPUT@'],
 )
 
 # ── C++ sources ───────────────────────────────────────────────────────────────
@@ -262,6 +345,15 @@ sources = files(
   'kaos/reactor/camera_shake.cc',
   'kaos/reactor/shake_track.cc',
   'kaos/reactor/watercolor.cc',
+  'kaos/reactor/datamosh.cc',
+  'kaos/reactor/layer_decoder.cc',
+  'kaos/reactor/pixel_sort.cc',
+  'kaos/reactor/slit_scan.cc',
+  'kaos/reactor/hud.cc',
+  'kaos/reactor/onnx_runtime.cc',
+  'kaos/reactor/depth_model.cc',
+  'kaos/reactor/depth_pass.cc',
+  'kaos/reactor/app_depth.cc',
   'kaos/reactor/branch_grower.cc',
   'kaos/reactor/reorderable_effect_list.cc',
   'kaos/reactor/video_encoder.cc',
@@ -272,6 +364,8 @@ sources = files(
   'kaos/reactor/camera_controller.cc',
   'kaos/reactor/scene_3d.cc',
   'kaos/reactor/scene_loader.cc',
+  'kaos/reactor/splat_cloud.cc',
+  'kaos/reactor/gaussian_splats.cc',
 )
 
 
@@ -292,8 +386,11 @@ executable('kaos-reactor',
   sources,
   moc_files,
   shader_res,
-  dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep,
-                     avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep],
+  font_res,
+  dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep, zlib_dep, zstd_dep,
+                     avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep,
+                     ort_deps, dependency('dl', required : host_machine.system() != 'windows')],
+  cpp_args        : ort_args,
   include_directories : [inc, rhi_inc, third_party_inc],
   install         : true,
 )

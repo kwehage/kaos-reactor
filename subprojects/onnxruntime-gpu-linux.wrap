@@ -1,0 +1,10 @@
+# Development only (-Ddepth_gpu=cuda): Microsoft's official CUDA 13 build of
+# ONNX Runtime. Never installed or packaged; it needs the CUDA 13 runtime and
+# cuDNN 9, which NVIDIA licenses separately and which must not be redistributed
+# with kaos-reactor.
+[wrap-file]
+directory = onnxruntime-linux-x64-gpu_cuda13-1.32.0
+source_url = https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz
+source_filename = onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz
+source_hash = f7f4bdaa2db5edd0652e9c205f2cba18317f74af3bf2fdeefa34b5af160f10f0
+patch_directory = onnxruntime

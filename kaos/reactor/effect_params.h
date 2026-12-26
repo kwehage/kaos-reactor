@@ -47,7 +47,88 @@ enum EffectIndex : int {
     FX_CHECKER,
     FX_MELT,
     FX_BLEED,
+    FX_GRADIENT_MAP,
+    FX_LUT,
+    FX_MASK_GLOW,
+    FX_SLICES,
     FX_COUNT
+};
+
+// Slots in EffectUBO::effect_order (the count plus one per effect) and in the
+// per-effect compositing arrays.
+inline constexpr int kMaxEffectOrder = 48;
+inline constexpr int kMaskCount      = 3;
+inline constexpr int kGradientStops  = 8;
+
+// Blend modes for an effect over the picture it is applied to (and for layers).
+enum BlendMode {
+    kBlendNormal = 0,
+    kBlendScreen,
+    kBlendAdd,
+    kBlendMultiply,
+    kBlendDifference,
+    kBlendOverlay,
+    kBlendSoftLight,
+    kBlendCount
+};
+
+// Mask shapes. Every effect can be limited to one of the masks (see
+// EffectParams::fx_mask); the Gradient Map can colour by the distance from its edge,
+// and Mask Glow draws a halo around it.
+enum MaskShape {
+    kMaskOff = 0,
+    kMaskPortal,      // a circle deformed by flowing noise: an organic portal
+    kMaskCircle,
+    kMaskRing,
+    kMaskLuma,        // a luminance key: the picture's brightness between Low and High
+    kMaskImageEdges,  // the picture's own edges
+    kMaskFrameEdge,   // a border around the frame
+    kMaskLumaDepth,   // pseudo-depth: smoothed brightness, near at Luma Low, far at Luma High
+    kMaskModelDepth,  // depth from the Depth Anything model (computed per clip), near at Low
+    kMaskShapeCount
+};
+
+struct MaskParams {
+    float shape{0.f};        // MaskShape
+    float cx{0.5f};          // centre, as a fraction of the frame
+    float cy{0.5f};
+    float radius{0.3f};      // fraction of the frame height
+    float width{0.08f};      // ring and border width; edge threshold for Image Edges
+    float softness{0.04f};   // edge falloff
+    float noise{0.4f};       // portal: how far the noise deforms the edge
+    float noise_scale{0.4f}; // portal: size of the noise lobes (high = finer)
+    float speed{0.3f};       // portal: how fast the noise flows
+    float react{0.5f};       // how much the bass swells the shape and beats pulse it
+    float luma_lo{0.55f};    // luminance key range
+    float luma_hi{1.f};
+    float glow{0.6f};        // Mask Glow: halo strength
+    float glow_width{0.3f};  // Mask Glow: halo reach
+    float fringe{0.5f};      // Mask Glow: chromatic, iridescent fringe
+    float glow_hue{0.07f};   // Mask Glow: halo colour
+    float glow_sat{0.8f};
+    float phase{0.f};        // runtime: integrated noise flow
+};
+
+// An overlay layer: image or video clips on their own lane, drawn over the main
+// media with their own framing, mask, blend mode and opacity.
+inline constexpr int kOverlayLayers = 2;
+
+struct LayerParams {
+    float enabled{0.f};
+    float x{0.5f};          // centre, as a fraction of the frame
+    float y{0.5f};
+    float zoom{1.f};
+    float rotate{0.f};      // degrees
+    float spin{0.f};        // degrees per second
+    float opacity{1.f};
+    float react{0.f};       // how much the bass and beats pulse its opacity and size
+    float blend{0.f};       // BlendMode
+    float mask{0.f};        // 0 none, 1..kMaskCount
+    float mask_invert{0.f};
+    float over{0.f};        // 0 below the effects (they apply to it), 1 over them
+    float fit{0.f};         // 0 fills the frame, 1 shows all of it
+    float angle{0.f};       // runtime: rotate + integrated spin, radians
+    float fade{1.f};        // runtime: the clip's fade in and out
 };
 
 // These occupy a slot in the effect order but are separate stages, not part of
@@ -56,7 +137,11 @@ enum EffectIndex : int {
 inline constexpr int FX_STAINED_GLASS = 1000;
 inline constexpr int FX_AMP_SHAKE     = 1001;
 inline constexpr int FX_WATERCOLOR    = 1002;
-inline constexpr int kStageEffects[]  = {FX_WATERCOLOR, FX_STAINED_GLASS, FX_AMP_SHAKE};
+inline constexpr int FX_DATAMOSH      = 1003;
+inline constexpr int FX_PIXEL_SORT    = 1004;
+inline constexpr int FX_SLIT_SCAN     = 1005;
+inline constexpr int kStageEffects[]  = {FX_WATERCOLOR, FX_DATAMOSH, FX_PIXEL_SORT, FX_SLIT_SCAN,
+                                         FX_STAINED_GLASS, FX_AMP_SHAKE};
 
 inline constexpr bool is_uv_warp(int fx) {
     return fx == FX_WAVE || fx == FX_DISPLACEMENT || fx == FX_PERLIN ||
@@ -64,14 +149,14 @@ inline constexpr bool is_uv_warp(int fx) {
            fx == FX_KALEIDOSCOPE || fx == FX_PIXELATE || fx == FX_ZOOM ||
            fx == FX_TWIST || fx == FX_SHATTER || fx == FX_MIRROR ||
            fx == FX_TUNNEL || fx == FX_JULIA || fx == FX_BURNING_SHIP ||
-           fx == FX_NEWTON;
+           fx == FX_NEWTON || fx == FX_SLICES;
 }
 
 inline constexpr int kDefaultWarpOrder[] = {
     FX_JULIA, FX_BURNING_SHIP, FX_NEWTON,
     FX_BARREL, FX_ZOOM, FX_WAVE, FX_DISPLACEMENT, FX_PERLIN, FX_RIPPLE, FX_POLAR,
     FX_TWIST, FX_SHATTER, FX_MIRROR, FX_TUNNEL,
-    FX_PIXELATE, FX_KALEIDOSCOPE,
+    FX_PIXELATE, FX_KALEIDOSCOPE, FX_SLICES,
 };
 
 inline constexpr int kDefaultColorOrder[] = {
@@ -80,6 +165,7 @@ inline constexpr int kDefaultColorOrder[] = {
     FX_INVERT, FX_GREYSCALE,
     FX_DUOTONE, FX_CHANNEL_SWAP, FX_GLOW, FX_EDGE_GLOW, FX_EMBOSS,
     FX_MORPH, FX_VORONOI, FX_SCANLINES, FX_VIGNETTE, FX_FILM_GRAIN,
+    FX_GRADIENT_MAP, FX_LUT, FX_MASK_GLOW,
     FX_TRAILS,
 };
 
@@ -177,6 +263,7 @@ struct EffectParams {
     float tv_reactivity{0.75f};  // 0 = constant interference → 1 = clean when silent, worst when loud
     float tv_beat{0.7f};         // 0 = beats ignored → 1 = heavy reception loss on every beat
     float beat_env{0.f};      // runtime: 1 on a beat, decays; set per frame by App
+    float splat_scatter_env{0.f};  // runtime: slower beat envelope for the splat scatter
 
     float hypno_intensity{0.0f};
     float hypno_feedback{0.0f};
@@ -276,6 +363,113 @@ struct EffectParams {
     float paint_pigment{1.f};
     float paint_coverage{1.f};      // 0 = blank paper
     float paint_react{0.6f};
+
+    // Datamosh stage (see datamosh.h; not part of EffectUBO).
+    float mosh_mode{0.f};           // 0 I-frame drop, 1 P-frame hold, 2 both
+    float mosh_trigger{0.f};        // 0 beats, 1 onsets, 2 beats and onsets, 3 media cuts only,
+                                    // 4 hits, 5 kicks, 6 chugs
+    float mosh_accent{0.f};         // what lurches the vectors: 0 beats, 1 kicks, 2 chugs, 3 kicks and chugs
+    float mosh_style{0.f};          // 0 melt, 1 pull, 2 bloom wipe, 3 block reveal, 4 glitch cut, 5 random
+    float mosh_cuts{1.f};           // 1 = cuts between media items are moshed transitions
+    float mosh_chance{0.7f};        // share of triggers that drop / hold
+    float mosh_hold{1.5f};          // seconds before the clean keyframe
+    float mosh_block{16.f};         // macroblock size, pixels of a 1080-line picture
+    float mosh_vectors{1.f};        // motion vector gain
+    float mosh_residual{0.15f};     // how much of the new picture the residual carries
+    float mosh_intra{0.2f};         // how readily badly predicted blocks are coded fresh
+    float mosh_push{0.3f};          // music vector field (moves still pictures)
+    float mosh_compression{0.4f};   // residual quantisation, chroma block size
+    float mosh_reveal{0.5f};        // share of the episode spent bringing the picture back
+    float mosh_sustain{0.3f};       // loud passages hold the mosh
+    float mosh_react{0.6f};
+    float mosh_length_mode{1.f};    // 0 Hold seconds, 1 a number of beats
+    float mosh_beats{4.f};          // beats a mosh lasts (beat length mode)
+    float mosh_bar{1.f};            // 1 = the clean keyframe waits for the next bar
+    float mosh_kick{0.7f};          // each beat lurches the vectors
+    float mosh_snare{0.5f};         // onsets jitter the blocks and flash the residual
+    float mosh_beat_id{-1.f};       // runtime: analysis frame of the last beat
+    float mosh_onset_id{-1.f};      // runtime: analysis frame of the last onset
+    float mosh_frame{0.f};          // runtime: analysis frame now
+    float mosh_fps{60.f};           // runtime: analysis frames per second
+    float mosh_beat_count{0.f};     // runtime: beats up to now
+    float mosh_beat_period{0.5f};   // runtime: seconds between the last two beats
+    float mosh_onset_strength{0.f}; // runtime: spectral flux of the last onset
+    float mosh_kick_id{-1.f};       // runtime: analysis frames of the last kick, chug and hit
+    float mosh_chug_id{-1.f};
+    float mosh_hit_id{-1.f};
+    float mosh_kick_strength{0.f};
+    float mosh_chug_strength{0.f};
+
+    // Masks and per-effect compositing. fx_mask: 0 = no mask, 1..kMaskCount =
+    // that mask; the effect is then applied only inside it (outside with
+    // fx_mask_invert), blended over the picture with fx_blend (BlendMode) at
+    // fx_opacity. Indexed by effect id.
+    MaskParams masks[kMaskCount]{};
+    float mask_view{0.f};   // 1..kMaskCount: show that mask over the picture (for setting it up)
+    float fx_mask[kMaxEffectOrder]{};
+    float fx_mask_invert[kMaxEffectOrder]{};
+    float fx_blend[kMaxEffectOrder]{};
+    float fx_opacity[kMaxEffectOrder]{};   // 0 = fully applied (stored as 1 - opacity)
+
+    // Gradient map: luminance (or distance from a mask edge) looked up in a
+    // multi-stop gradient. Stops are r, g, b, position.
+    float grad_intensity{0.f};
+    float grad_feedback{0.f};
+    float grad_source{0.f};      // 0 luminance, 1..kMaskCount: distance from that mask's edge
+    float grad_spread{0.3f};     // reach of the edge distance, fraction of the frame height
+    float grad_luma{0.3f};       // with a mask source: how much the picture's luminance adds
+    float grad_cycle_speed{0.f}; // how fast the gradient scrolls through the picture
+    float grad_cycle{0.f};       // runtime: scroll phase (integrated with the music)
+    float grad_react{0.5f};      // beats push the gradient along, bass heats it
+    float grad_stop_count{2.f};
+    float grad_stops[kGradientStops][4]{{0.f, 0.f, 0.f, 0.f}, {1.f, 1.f, 1.f, 1.f}};
+
+    // 3D LUT (.cube) colour grade.
+    float lut_intensity{0.f};
+    float lut_feedback{0.f};
+
+    // Mask Glow: a halo with a chromatic fringe around a mask's edge.
+    float mask_glow_intensity{0.f};
+    float mask_glow_feedback{0.f};
+    float mask_glow_mask{1.f};   // 1..kMaskCount
+
+    LayerParams layers[kOverlayLayers]{};
+
+    // Strip Offset: the frame cut into strips that slide sideways on the beat.
+    float slice_intensity{0.f};
+    float slice_feedback{0.f};
+    float slice_count{0.3f};       // 4 to 64 strips
+    float slice_direction{0.f};    // 0 horizontal strips, 1 vertical
+    float slice_react{0.7f};
+    float slice_seed{0.f};         // runtime: the beat count, so strips move anew each beat
+
+    // Pixel Sort (a stage effect).
+    float sort_amount{1.f};
+    float sort_low{0.35f};         // key range that sorts
+    float sort_high{1.f};
+    float sort_key{0.f};           // 0 brightness, 1 hue, 2 saturation
+    float sort_direction{0.f};     // 0 rows, 1 columns
+    float sort_reverse{0.f};
+    float sort_length{0.5f};       // longest run, as a share of the line
+    float sort_react{0.6f};
+
+    // Slit-Scan (a stage effect).
+    float scan_amount{1.f};
+    float scan_delay{0.5f};        // share of SlitScan::kMaxDelay
+    float scan_mode{0.f};          // 0 rows, 1 columns, 2 radial, 3 brightness, 4 waves
+    float scan_reverse{0.f};
+    float scan_react{0.5f};
+    float scan_waves{0.3f};
+
+    // HUD overlay (drawn over everything; see Hud).
+    float hud_opacity{0.85f};
+    float hud_size{0.3f};          // text size
+    float hud_x{0.06f};            // text block, as a fraction of the frame
+    float hud_y{0.14f};
+    float hud_typing{0.4f};        // typing speed
+    float hud_flicker{0.3f};
+    float hud_react{0.5f};         // how much beats flash it and hits glitch it
+    float hud_grid{0.f};           // 0 = "+" marks in the corners only, up to a dense grid
 };
 
 // Mirror of the GLSL std140 UBO in image.frag — layout must match exactly.
@@ -453,12 +647,32 @@ struct EffectUBO {
     float bleed_ink{0.4f};
     float bleed_phase{0.f};
     float _bleed_pad{0.f};
-    // 11 vec4s packed: [0] = effect count, [1..count] = effect indices as floats.
-    // Sized for FX_COUNT (up to 43) indices + the count slot.
+    // 12 vec4s packed: [0] = effect count, [1..count] = effect indices as floats.
     // Access in GLSL: effect_order[slot/4][slot%4]
-    float effect_order[44]{};
+    float effect_order[kMaxEffectOrder]{};
+    // Per effect id: mask slot (0 none), invert, blend mode, opacity.
+    float fx_comp[kMaxEffectOrder][4]{};
+    // Per mask, 5 vec4s:
+    //   shape, cx, cy, radius | width, softness, noise, noise_scale |
+    //   phase (noise flow, integrated on the CPU), react, luma_lo, luma_hi |
+    //   glow, glow_width, fringe, _ | glow colour rgb, _
+    float masks[kMaskCount * 5][4]{};
+    float grad_stops[kGradientStops][4]{};
+    float grad_cfg[4]{};    // intensity, source, stop count, phase
+    float grad_cfg2[4]{};   // spread, luma, react, feedback
+    float lut_cfg[4]{};     // intensity, size, feedback, _
+    float glow_cfg[4]{};    // Mask Glow intensity, mask, feedback, mask view
+    // Per overlay layer:
+    //   opacity (with its fade), blend mode, mask (negative: inverted), over |
+    //   x, y, zoom, angle | aspect ratio, fit, present, react
+    float layer_cfg[kOverlayLayers][4]{};
+    float layer_xf[kOverlayLayers][4]{};
+    float layer_ext[kOverlayLayers][4]{};
+    float slice_cfg[4]{};    // Strip Offset intensity, count, direction, seed
+    float slice_cfg2[4]{};   // react, feedback, _, _
+    float depth_cfg[4]{};    // Model Depth map present, _, _, _
 };
-static_assert(sizeof(EffectUBO) == 816, "EffectUBO size must match GLSL std140 layout");
-static_assert(1 + FX_COUNT <= 44, "effect_order too small for FX_COUNT");
+static_assert(sizeof(EffectUBO) == 2176, "EffectUBO size must match GLSL std140 layout");
+static_assert(1 + FX_COUNT <= kMaxEffectOrder, "effect_order too small for FX_COUNT");
 
 } // namespace kaos::reactor

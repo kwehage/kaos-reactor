@@ -4,6 +4,7 @@
         <file>image.vert.qsb</file>
         <file>image.frag.qsb</file>
         <file>composite.frag.qsb</file>
+        <file>hud.frag.qsb</file>
         <file>pbr.vert.qsb</file>
         <file>pbr.frag.qsb</file>
         <file>particle_update.comp.qsb</file>
@@ -28,6 +29,11 @@
         <file>raytrace.comp.qsb</file>
         <file>rt_blit.frag.qsb</file>
         <file>voronoi_clear.comp.qsb</file>
+        <file>pixel_sort_import.frag.qsb</file>
+        <file>pixel_sort_out.frag.qsb</file>
+        <file>pixel_sort.comp.qsb</file>
+        <file>slit_scan_import.frag.qsb</file>
+        <file>slit_scan_out.frag.qsb</file>
         <file>voronoi_seed.comp.qsb</file>
         <file>voronoi_jfa.comp.qsb</file>
         <file>smoke_curl.comp.qsb</file>
@@ -46,8 +52,19 @@
         <file>watercolor_seed.frag.qsb</file>
         <file>watercolor_flow.frag.qsb</file>
         <file>watercolor_paper.frag.qsb</file>
+        <file>datamosh_import.frag.qsb</file>
+        <file>datamosh_motion.frag.qsb</file>
+        <file>datamosh_decode.frag.qsb</file>
+        <file>datamosh_out.frag.qsb</file>
         <file>branches.comp.qsb</file>
         <file>branches.vert.qsb</file>
         <file>branches.frag.qsb</file>
+        <file>splat_preprocess.comp.qsb</file>
+        <file>splat_sort_hist.comp.qsb</file>
+        <file>splat_sort_scan.comp.qsb</file>
+        <file>splat_sort_scatter.comp.qsb</file>
+        <file>splat.vert.qsb</file>
+        <file>splat.frag.qsb</file>
+        <file>splat_depth.frag.qsb</file>
     </qresource>
 </RCC>

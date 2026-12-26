@@ -7,9 +7,14 @@
 #include "kaos/reactor/effect_3d_params.h"
 #include "kaos/reactor/effect_params.h"
 #include "kaos/reactor/environment_params.h"
+#include "kaos/reactor/depth_pass.h"
+#include "kaos/reactor/hud.h"
+#include "kaos/reactor/layer_decoder.h"
 #include "kaos/reactor/particle_params.h"
 #include "kaos/reactor/reorderable_effect_list.h"
 #include "kaos/reactor/scene_3d.h"
+#include "kaos/reactor/splat_cloud.h"
+#include "kaos/reactor/splat_params.h"
 #include "kaos/reactor/stained_glass_params.h"
 
 #include <QFutureWatcher>
@@ -18,6 +23,7 @@
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QString>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -30,6 +36,10 @@ QT_FORWARD_DECLARE_CLASS(QComboBox)
 QT_FORWARD_DECLARE_CLASS(QDoubleSpinBox)
 QT_FORWARD_DECLARE_CLASS(QFrame)
 QT_FORWARD_DECLARE_CLASS(QLabel)
+QT_FORWARD_DECLARE_CLASS(QLineEdit)
+QT_FORWARD_DECLARE_CLASS(QPlainTextEdit)
+QT_FORWARD_DECLARE_CLASS(QNetworkAccessManager)
+QT_FORWARD_DECLARE_CLASS(QProgressDialog)
 QT_FORWARD_DECLARE_CLASS(QListWidget)
 QT_FORWARD_DECLARE_CLASS(QListWidgetItem)
 QT_FORWARD_DECLARE_CLASS(QMediaPlayer)
@@ -62,6 +72,11 @@ public:
     void load_image(const QString& path);
     void load_audio(const QString& path);
     void load_video(const QString& path);
+    // Exports to `path` once the song and any splat scenes have loaded (no dialogs).
+    void export_when_ready(const QString& path, bool quit_after);
+    void set_raster_shading();
+    // Exports turn the 3D camera about its target by this many degrees per second.
+    void set_export_orbit(float degrees_per_second) { export_orbit_ = degrees_per_second; }
 
     enum class ShadingMode { Raster, Raytraced };
 
@@ -75,6 +90,7 @@ private slots:
     void export_do_grab();
     void on_analysis_done();
     void on_scene_loaded();
+    void on_splat_loaded();
     void on_video_frame(const QVideoFrame& frame);
     void toggle_playback();
     void save_project();
@@ -86,13 +102,43 @@ protected:
 
 private:
     void build_menu();
+    // Model Depth (app_depth.cc).
+    void build_depth_menu();
+    void fetch_depth_model();
+    void use_downloaded_depth_model();
+    void compute_model_depth();
+    // Computes the depth of the clips that have none, with depth_settings_.
+    void start_model_depth();
+    void choose_onnx_runtime();
+    bool model_depth_in_use() const;
+    // Shows the depth of the picture on screen: `media_path` (empty: none), at the
+    // video frame starting at `frame_ms`.
+    void update_model_depth(const QString& media_path, bool is_video, double frame_ms);
     void build_layout();
     void sync_song_time(qint64 pos_ms);
     void update_time_label(int ms);
     void export_cleanup();
     void do_save_project(const QString& path);
     void do_load_project(const QString& path);
+public:
     void load_3d_asset(const QString& path);
+    void load_project(const QString& path) { do_load_project(path); }
+    PreviewWidget* preview() const { return preview_widget_; }
+private:
+
+    // Gaussian splat scenes (.ply / .splat). Loads run one at a time on a worker thread.
+    struct SplatAsset {
+        QString           path;
+        Transform3D       transform{};
+        SplatEffectParams fx{};
+        bool              visible{true};
+    };
+    // Captures are usually y-down (COLMAP); turned upright by default.
+    static SplatAsset default_splat_asset(const QString& path);
+    void load_splat_asset(const SplatAsset& asset);
+    void start_next_splat_load();
+    void show_splat_settings(int object_id);   // sliders ← the asset's values
+    void remove_all_splats();
 
     PreviewWidget*  preview_widget_{nullptr};
     WaveformWidget* waveform_widget_{nullptr};
@@ -246,6 +292,9 @@ private:
     void   try_apply_shuffle_seek();  // apply pending random offset once seekable
     float  media_current_t() const;
     float  beat_envelope(float t_seconds, float decay_s = 0.12f) const;  // 1 at a beat, exp decay
+    enum class MusicEvent { kBeat, kOnset, kKick, kChug, kHit };
+    int    last_event_frame(float t_seconds, MusicEvent kind) const;  // analysis frame of the last one, -1 none
+    void   set_mosh_timing(EffectParams& p, float t_seconds) const;
     int    media_library_count() const;
 
     // ── Shuffle mode ────────────────────────────────────────────────────────
@@ -314,6 +363,16 @@ private:
 
     QFutureWatcher<AudioAnalysis>* analysis_watcher_{nullptr};
     QFutureWatcher<Scene3D>*       scene_watcher_{nullptr};
+    QFutureWatcher<std::shared_ptr<SplatCloud>>* splat_watcher_{nullptr};
+    std::vector<SplatAsset>        splat_queue_;      // waiting to load; front is loading
+    std::map<int, SplatAsset>      splat_assets_;     // by object id
+    QString                        export_path_override_;
+    bool                           quit_after_export_{false};
+    float                          export_orbit_{0.f};
+    Camera3D                       export_camera_{};
+    QWidget*                       mesh_only_detail_{nullptr};  // shading + material
+    QWidget*                       splat_detail_{nullptr};
+    QSlider*                       splat_sliders_[6]{};
     QListWidget*                   asset_browser_{nullptr};
     QListWidget*                   mesh_list_{nullptr};
     QComboBox*                     mesh_shading_combo_{nullptr};
@@ -455,6 +514,83 @@ private:
     QCheckBox* glass_enabled_cb_{nullptr};
     QCheckBox* shake_enabled_cb_{nullptr};
     QCheckBox* watercolor_enabled_cb_{nullptr};
+    QCheckBox* datamosh_enabled_cb_{nullptr};
+    QCheckBox* pixel_sort_enabled_cb_{nullptr};
+    QComboBox* sort_dir_combo_{nullptr};
+    QComboBox* sort_key_combo_{nullptr};
+    QComboBox* sort_order_combo_{nullptr};
+    QCheckBox* slit_scan_enabled_cb_{nullptr};
+    QComboBox* scan_mode_combo_{nullptr};
+    QComboBox* scan_order_combo_{nullptr};
+    QComboBox* slice_dir_combo_{nullptr};
+    QComboBox* mosh_mode_combo_{nullptr};
+    QComboBox* mosh_trigger_combo_{nullptr};
+    QComboBox* mosh_style_combo_{nullptr};
+    QCheckBox* mosh_cuts_cb_{nullptr};
+    QComboBox* mosh_length_combo_{nullptr};
+    QComboBox* mosh_accent_combo_{nullptr};
+
+    // Masks, per-effect compositing, Gradient Map, LUT, Mask Glow.
+    QCheckBox* masks_cb_{nullptr};
+    QComboBox* mask_view_combo_{nullptr};
+    MediaTimelineWidget*          layer_lane_[kOverlayLayers]{};
+    std::unique_ptr<LayerDecoder> layer_decoder_[kOverlayLayers];
+    QString                       layer_shown_key_[kOverlayLayers];
+    QCheckBox* layers_cb_{nullptr};
+    QCheckBox*      hud_cb_{nullptr};
+    QPlainTextEdit* hud_text_edit_{nullptr};
+    QCheckBox*      hud_marks_cb_{nullptr};
+    QCheckBox*      hud_frame_cb_{nullptr};
+    QCheckBox*      hud_lines_cb_{nullptr};
+    QCheckBox*      hud_readouts_cb_{nullptr};
+    HudSetup        hud_setup_;
+    DepthSettings                 depth_settings_;
+    std::unique_ptr<LayerDecoder> depth_decoder_;
+    QString                       depth_shown_;      // the depth file shown now
+    QImage                        depth_still_;
+    QFutureWatcher<void>*         depth_watcher_{nullptr};
+    std::atomic<bool>             depth_cancel_{false};
+    QProgressDialog*              depth_progress_{nullptr};
+    QNetworkAccessManager*        depth_net_{nullptr};
+    QCheckBox* layer_cb_[kOverlayLayers]{};
+    QComboBox* layer_blend_combo_[kOverlayLayers]{};
+    QComboBox* layer_mask_combo_[kOverlayLayers]{};
+    QCheckBox* layer_invert_cb_[kOverlayLayers]{};
+    QComboBox* layer_place_combo_[kOverlayLayers]{};
+    QComboBox* layer_fit_combo_[kOverlayLayers]{};
+    QComboBox* mask_shape_combo_[kMaskCount]{};
+    QComboBox* grad_preset_combo_{nullptr};
+    QLineEdit* grad_stops_edit_{nullptr};
+    QComboBox* grad_source_combo_{nullptr};
+    QComboBox* glow_mask_combo_{nullptr};
+    QLabel*    lut_label_{nullptr};
+    QString    lut_path_;
+    struct FxCompWidgets {
+        QComboBox* mask{nullptr};
+        QCheckBox* invert{nullptr};
+        QComboBox* blend{nullptr};   // none for warps
+        QSlider*   opacity{nullptr};
+    };
+    FxCompWidgets fx_comp_widgets_[FX_COUNT]{};
+    void load_lut(const QString& path);
+    // Overlay layers: their lanes, what each shows at a time, and the per-frame
+    // state (fade, spin) that goes with the effect parameters.
+    void update_layers(float t_seconds);
+    void set_layer_state(EffectParams& p, float t_seconds) const;
+    // The clip of overlay `layer` showing at `t_seconds` (-1 for none), and how far
+    // into it that is.
+    int  layer_clip_at(int layer, float t_seconds, double* local_ms) const;
+    void set_effect_phases(EffectParams& p, float t_seconds) const;
+    static QString     DefaultHudText();
+    static QStringList BlendModeNames();
+    static QStringList GradientPresetNames();
+    static QString     GradientPresetStops(int preset);   // empty for Custom
+    static void        ParseGradientStops(const QString& text, EffectParams& p);
+    // Reads a .cube 3D LUT: size^3 RGBA texels, red fastest. False on a bad file.
+    static bool        ReadCubeLut(const QString& path, std::vector<float>& rgba, int& size,
+                                   QString& error);
+    QCheckBox* mosh_bar_cb_{nullptr};
+    int        shuffle_cut_count_{0};   // shuffle jumps so far: each is a cut for Datamosh
     QComboBox* glass_type_combo_{nullptr};
     QComboBox* glass_detail_combo_{nullptr};
     std::function<void()> glass_sync_colors_;   // repaints the swatches and pushes the setup
@@ -487,6 +623,7 @@ private:
         std::vector<ControlPoint> pts;
     };
     mutable SpinCache          hypno_spin_, rings_spin_, checker_spin_, melt_spin_, bleed_spin_;
+    mutable SpinCache          grad_spin_, mask_spin_[kMaskCount], layer_spin_[kOverlayLayers];
     mutable std::vector<float> spin_base_;   // music_rate per analysis frame
     mutable float              spin_base_dur_{-1.f};
     float spin_at(float t_seconds, SpinCache& c) const;  // turns, unwrapped

@@ -1,0 +1,6 @@
+# Development only: also fetch Microsoft's CUDA build of ONNX Runtime
+# (subprojects/onnxruntime-gpu-linux.wrap) and look for it first at run time.
+# Never installed and never in a release: release builds use none, and users
+# install a GPU runtime themselves (README, GPU depth).
+option('depth_gpu', type : 'combo', choices : ['none', 'cuda'], value : 'none',
+       description : 'Development only: use the CUDA build of ONNX Runtime from a subproject')

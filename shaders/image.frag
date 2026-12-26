@@ -7,6 +7,11 @@ layout(binding = 0) uniform sampler2D u_image;
 layout(binding = 2) uniform sampler2D u_feedback;
 layout(binding = 3) uniform sampler2D u_image_b;
 layout(binding = 4) uniform sampler2D u_voronoi_map;
+// 3D LUT as N slices of N x N side by side (blue selects the slice).
+layout(binding = 5) uniform sampler2D u_lut;
+layout(binding = 6) uniform sampler2D u_layer0;   // overlay layers
+layout(binding = 7) uniform sampler2D u_layer1;
+layout(binding = 8) uniform sampler2D u_depth;    // Model Depth of the picture (white far)
 
 layout(std140, binding = 1) uniform UBO {
     float rms;
@@ -169,7 +174,20 @@ layout(std140, binding = 1) uniform UBO {
     float bleed_ink;
     float bleed_phase;
     float _bleed_pad;
-    vec4 effect_order[11];
+    vec4 effect_order[12];
+    vec4 fx_comp[48];     // per effect id: mask slot (0 none), invert, blend mode, 1 - opacity
+    vec4 masks[15];       // 5 per mask, see EffectUBO
+    vec4 grad_stops[8];   // r, g, b, position
+    vec4 grad_cfg;        // intensity, source, stop count, phase
+    vec4 grad_cfg2;       // spread, luma, react, feedback
+    vec4 lut_cfg;         // intensity, size, feedback, _
+    vec4 glow_cfg;        // Mask Glow intensity, mask, feedback, mask view
+    vec4 layer_cfg[2];    // opacity, blend, mask (negative: inverted), over
+    vec4 layer_xf[2];     // x, y, zoom, angle
+    vec4 layer_ext[2];    // aspect ratio, fit, present, react
+    vec4 slice_cfg;       // Strip Offset intensity, count, direction, seed
+    vec4 slice_cfg2;      // react, feedback
+    vec4 depth_cfg;       // Model Depth map present
 } u;
 
 const int FX_WAVE         = 0;
@@ -214,7 +232,22 @@ const int FX_RINGS        = 38;
 const int FX_CHECKER      = 39;
 const int FX_MELT         = 40;
 const int FX_BLEED        = 41;
-const int FX_COUNT        = 42;
+const int FX_GRADIENT_MAP = 42;
+const int FX_LUT          = 43;
+const int FX_MASK_GLOW    = 44;
+const int FX_SLICES       = 45;
+const int FX_COUNT        = 46;
+
+const int MASK_COUNT  = 3;
+const int MASK_OFF    = 0;
+const int MASK_PORTAL = 1;
+const int MASK_CIRCLE = 2;
+const int MASK_RING   = 3;
+const int MASK_LUMA   = 4;
+const int MASK_EDGES  = 5;
+const int MASK_FRAME  = 6;
+const int MASK_DEPTH  = 7;   // pseudo-depth from smoothed brightness
+const int MASK_MODEL_DEPTH = 8;   // depth from the model, per clip
 
 int fx_at(int i) {
     int slot = i + 1;
@@ -251,12 +284,56 @@ vec4 sample_positioned(sampler2D tex, vec2 uv, float ar, float px, float py, flo
 // Samples the active background source: a crossfade blend of image A (u_image)
 // and image B (u_image_b), each independently framed. crossfade == 0 → A only
 // (the common case), so the second sample is skipped.
+// ── Overlay layers ────────────────────────────────────────────────────────────
+
+const int LAYER_COUNT = 2;
+// Each layer's weight at this fragment (opacity, fade, music and mask), set once
+// in main() so the many source taps do not evaluate the mask again.
+float g_layer_w[2] = float[2](0.0, 0.0);
+
+// Samples overlay layer i at a frame position: centred at (x, y), rotated, zoomed,
+// and filling the frame (or showing all of itself, for fit). Transparent outside.
+vec4 sample_layer(int i, vec2 uv) {
+    vec4  x  = u.layer_xf[i], e = u.layer_ext[i];
+    float z  = max(x.z, 0.01) * (1.0 + e.w * (0.12 * u.beat_env + 0.06 * u.bass));
+    // In frame coordinates from the top left on every backend; the layer's
+    // image is uploaded unflipped, so its first row is at t.y = 0.
+    vec2  p  = vec2(uv.x, u.y_up > 0.5 ? 1.0 - uv.y : uv.y);
+    vec2  q  = (p - x.xy) * vec2(u.viewport_ar, 1.0);
+    float ca = cos(x.w), sa = sin(x.w);
+    q = mat2(ca, -sa, sa, ca) * q / z;
+    float ar = max(e.x, 1e-3);
+    float h  = e.y < 0.5 ? max(1.0, u.viewport_ar / ar) : min(1.0, u.viewport_ar / ar);
+    vec2  t  = q / (vec2(ar, 1.0) * h) + 0.5;
+    if (any(lessThan(t, vec2(0.0))) || any(greaterThan(t, vec2(1.0)))) return vec4(0.0);
+    return i == 0 ? texture(u_layer0, t) : texture(u_layer1, t);
+}
+
+vec3 blend_mode(vec3 a, vec3 b, int mode);
+
+vec3 composite_layer(int i, vec3 base, vec2 uv, float w) {
+    vec4 l = sample_layer(i, uv);
+    float a = l.a * w;
+    if (a <= 0.0) return base;
+    return mix(base, blend_mode(base, l.rgb, int(u.layer_cfg[i].y + 0.5)), a);
+}
+
+// Composites the layers that sit below (over = 0) or over (1) the effects.
+vec3 composite_layers(vec3 base, vec2 uv, float over) {
+    for (int i = 0; i < LAYER_COUNT; i++)
+        if (g_layer_w[i] > 0.0 && abs(u.layer_cfg[i].w - over) < 0.5)
+            base = composite_layer(i, base, uv, g_layer_w[i]);
+    return base;
+}
+
 vec4 src_sample(vec2 uv) {
     vec4 a = sample_positioned(u_image, uv, u.image_ar, u.pan_x, u.pan_y, u.zoom_scale);
-    if (u.crossfade <= 0.0) return vec4(a.rgb * (1.0 - u.source_dim), a.a);
-    vec4 b = sample_positioned(u_image_b, uv, u.image_ar_b, u.pan_x_b, u.pan_y_b, u.zoom_scale_b);
-    vec4 ab = mix(a, b, u.crossfade);
-    return vec4(ab.rgb * (1.0 - u.source_dim), ab.a);
+    vec4 ab = a;
+    if (u.crossfade > 0.0) {
+        vec4 b = sample_positioned(u_image_b, uv, u.image_ar_b, u.pan_x_b, u.pan_y_b, u.zoom_scale_b);
+        ab = mix(a, b, u.crossfade);
+    }
+    return vec4(composite_layers(ab.rgb * (1.0 - u.source_dim), uv, 0.0), ab.a);
 }
 
 // ── Colour helpers ────────────────────────────────────────────────────────────
@@ -292,6 +369,276 @@ float value_noise(vec2 p) {
         mix(hash21(i),                    hash21(i + vec2(1.0, 0.0)), f.x),
         mix(hash21(i + vec2(0.0, 1.0)),   hash21(i + vec2(1.0, 1.0)), f.x),
         f.y);
+}
+
+// ── Masks, blend modes, gradient map, LUT ────────────────────────────────────
+
+float luma_of(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+// Value noise with an integer hash of the lattice point, so each corner value is
+// exactly the same in the cells that share it. (The float hash can come out
+// slightly differently in neighbouring cells, which tears a smooth rim into rays.)
+float lattice_hash(ivec2 i) {
+    uint h = uint(i.x) * 0x8da6b343u ^ uint(i.y) * 0xd8163841u;
+    h ^= h >> 15;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12;
+    h *= 0x297a2d39u;
+    h ^= h >> 15;
+    return float(h & 0xffffffu) / 16777215.0;
+}
+
+float mask_noise(vec2 p) {
+    vec2  fl = floor(p);
+    ivec2 i  = ivec2(fl);
+    vec2  f  = p - fl;
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(lattice_hash(i),               lattice_hash(i + ivec2(1, 0)), f.x),
+               mix(lattice_hash(i + ivec2(0, 1)), lattice_hash(i + ivec2(1, 1)), f.x), f.y);
+}
+
+float fbm2(vec2 p) {
+    float a = 0.5, sum = 0.0;
+    for (int i = 0; i < 4; i++) {
+        sum += a * mask_noise(p);
+        p = p * 2.03 + 17.1;
+        a *= 0.5;
+    }
+    return sum;   // about 0..0.94, mean 0.47
+}
+
+// Screen position for masks: x right, y down from the top of the frame.
+vec2 mask_pos() {
+    return vec2(frag_uv.x, u.y_up > 0.5 ? 1.0 - frag_uv.y : frag_uv.y);
+}
+
+int mask_shape(int m) { return int(u.masks[m * 5].x + 0.5); }
+
+bool mask_is_field(int shape) {
+    return shape == MASK_LUMA || shape == MASK_EDGES || shape == MASK_DEPTH ||
+           shape == MASK_MODEL_DEPTH;
+}
+
+// Signed distance (negative inside, in frame heights) to the edge of an analytic
+// mask shape. The bass swells the shape and beats pulse it, by the mask's React.
+float mask_sd(int m, vec2 p) {
+    vec4  a = u.masks[m * 5], b = u.masks[m * 5 + 1], c = u.masks[m * 5 + 2];
+    int   shape = int(a.x + 0.5);
+    float react = c.y;
+    float swell = 1.0 + react * (0.35 * u.bass + 0.25 * u.beat_env);
+    vec2  q = (p - a.yz) * vec2(u.viewport_ar, 1.0);
+    float r = a.w * swell;
+    if (shape == MASK_PORTAL) {
+        // The rim is pushed in and out by noise flowing around it, and the whole
+        // shape is warped by a second, finer noise: an organic, breathing portal.
+        float ang = atan(q.y, q.x);
+        vec2  dir = vec2(cos(ang), sin(ang));
+        float sc  = 1.0 + 6.0 * b.w;
+        float amt = b.z * (1.0 + react * u.rms);
+        float n1  = fbm2(dir * sc + vec2(c.x, -0.7 * c.x)) - 0.47;
+        float n2  = mask_noise(q * sc * 0.8 / max(r, 0.05) + vec2(-0.6 * c.x, c.x)) - 0.5;
+        // Fade the deformation out towards the centre, where the angular noise would
+        // otherwise converge into rays.
+        float l = length(q);
+        return l - r * (1.0 + smoothstep(0.0, 0.8 * r, l) * (1.2 * amt * n1 + 0.35 * amt * n2));
+    }
+    if (shape == MASK_CIRCLE) return length(q) - r;
+    if (shape == MASK_RING)   return abs(length(q) - r) - 0.5 * b.x * swell;
+    if (shape == MASK_FRAME) {
+        vec2 e = min(p, 1.0 - p) * vec2(u.viewport_ar, 1.0);
+        return min(e.x, e.y) - b.x * swell;   // inside = the border
+    }
+    return 1e3;
+}
+
+float edge_strength(vec2 uv) {
+    vec2 px = vec2(1.0 / u.viewport_ar, 1.0) * 0.0018;
+    float tl = luma_of(src_sample(uv + px * vec2(-1.0, -1.0)).rgb);
+    float tc = luma_of(src_sample(uv + px * vec2( 0.0, -1.0)).rgb);
+    float tr = luma_of(src_sample(uv + px * vec2( 1.0, -1.0)).rgb);
+    float ml = luma_of(src_sample(uv + px * vec2(-1.0,  0.0)).rgb);
+    float mr = luma_of(src_sample(uv + px * vec2( 1.0,  0.0)).rgb);
+    float bl = luma_of(src_sample(uv + px * vec2(-1.0,  1.0)).rgb);
+    float bc = luma_of(src_sample(uv + px * vec2( 0.0,  1.0)).rgb);
+    float br = luma_of(src_sample(uv + px * vec2( 1.0,  1.0)).rgb);
+    float gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+    float gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+    return clamp(length(vec2(gx, gy)) * 1.5, 0.0, 1.0);
+}
+
+// Coverage 0..1 of mask m at screen position p. `col` is the picture there (for
+// the luminance key; x < 0 = sample the source at uv). `extra` widens the edge.
+// Pseudo-depth: brightness smoothed over a wide area (so texture and small
+// highlights drop out and only the large-scale haze remains), mapped from Luma
+// Low (near, 0) to Luma High (far, 1). In fog, mist and aerial perspective the
+// distance is brighter; Invert flips it for dark distances (night, tunnels).
+float luma_depth(int m, vec2 uv, float extra) {
+    vec4  b = u.masks[m * 5 + 1], c = u.masks[m * 5 + 2];
+    float r = 0.02 + 0.5 * max(b.y, 0.0) + extra;
+    vec2  a = vec2(r / u.viewport_ar, r);
+    float sum = luma_of(src_sample(uv).rgb), wsum = 1.0;
+    for (int i = 0; i < 20; ++i) {
+        float ang = float(i) * 2.39996;               // golden angle spiral
+        float rad = sqrt((float(i) + 0.5) / 20.0);
+        float w   = 1.0 - 0.5 * rad;
+        sum  += w * luma_of(src_sample(uv + a * rad * vec2(cos(ang), sin(ang))).rgb);
+        wsum += w;
+    }
+    float l  = sum / wsum;
+    float lo = c.z - 0.12 * c.y * u.beat_env, hi = max(c.w, lo + 1e-3);
+    return smoothstep(lo, hi, l);
+}
+
+// Depth from the model (0 near, 1 far), framed like the picture, mapped from
+// Luma Low (near) to Luma High (far). Without a depth map, everything is near.
+float model_depth(int m, vec2 uv, float extra) {
+    if (u.depth_cfg.x < 0.5) return 0.0;
+    vec4  b = u.masks[m * 5 + 1], c = u.masks[m * 5 + 2];
+    float d = sample_positioned(u_depth, uv, u.image_ar, u.pan_x, u.pan_y, u.zoom_scale).r;
+    float soft = max(b.y, 1e-3) + extra;
+    float lo = c.z - 0.12 * c.y * u.beat_env, hi = max(c.w, lo + 1e-3);
+    return smoothstep(lo - soft, hi + soft, d);
+}
+
+float mask_cover(int m, vec2 p, vec3 col, vec2 uv, float extra) {
+    vec4  b = u.masks[m * 5 + 1], c = u.masks[m * 5 + 2];
+    int   shape = mask_shape(m);
+    float soft  = max(b.y, 1e-3) + extra;
+    if (shape == MASK_OFF) return 1.0;
+    if (shape == MASK_LUMA) {
+        if (col.x < 0.0) col = src_sample(uv).rgb;
+        float l  = luma_of(col);
+        float lo = c.z - 0.15 * c.y * u.beat_env, hi = c.w;   // beats open the key
+        float k  = smoothstep(lo - soft, lo + soft, l);
+        if (hi < 0.999) k *= 1.0 - smoothstep(hi - soft, hi + soft, l);
+        return k;
+    }
+    if (shape == MASK_DEPTH) return luma_depth(m, uv, extra);
+    if (shape == MASK_MODEL_DEPTH) return model_depth(m, uv, extra);
+    if (shape == MASK_EDGES) {
+        float e = edge_strength(uv);
+        return smoothstep(b.x - soft, b.x + soft, e);
+    }
+    return 1.0 - smoothstep(-soft, soft, mask_sd(m, p));
+}
+
+// Signed distance to mask m's edge; for the luminance key and image edges, which
+// have no geometry, an estimate from the coverage.
+float mask_dist(int m, vec2 p, vec3 col, vec2 uv) {
+    int shape = mask_shape(m);
+    if (!mask_is_field(shape)) return mask_sd(m, p);
+    return (0.5 - mask_cover(m, p, col, uv, 0.0)) * 0.2;
+}
+
+vec3 blend_mode(vec3 a, vec3 b, int mode) {
+    if (mode == 1) return 1.0 - (1.0 - a) * (1.0 - b);                      // screen
+    if (mode == 2) return min(a + b, vec3(1.0));                             // add
+    if (mode == 3) return a * b;                                             // multiply
+    if (mode == 4) return abs(a - b);                                        // difference
+    if (mode == 5) return mix(2.0 * a * b, 1.0 - 2.0 * (1.0 - a) * (1.0 - b),
+                              step(0.5, a));                                 // overlay
+    if (mode == 6) {                                                         // soft light
+        vec3 d = mix(((16.0 * a - 12.0) * a + 4.0) * a, sqrt(max(a, 0.0)), step(0.25, a));
+        return mix(a - (1.0 - 2.0 * b) * a * (1.0 - a), a + (2.0 * b - 1.0) * (d - a), step(0.5, b));
+    }
+    return b;
+}
+
+bool fx_has_comp(int fx) {
+    vec4 c = u.fx_comp[fx];
+    return c.x > 0.5 || c.z > 0.5 || c.w > 0.0;
+}
+
+// How much of effect fx is applied here: its opacity, times its mask's coverage.
+float fx_weight(int fx, vec2 p, vec3 col, vec2 uv) {
+    vec4  c = u.fx_comp[fx];
+    float w = 1.0 - c.w;
+    int   m = int(c.x + 0.5);
+    if (m >= 1 && m <= MASK_COUNT && mask_shape(m - 1) != MASK_OFF) {
+        float cov = mask_cover(m - 1, p, col, uv, 0.0);
+        w *= c.y > 0.5 ? 1.0 - cov : cov;
+    }
+    return w;
+}
+
+vec3 fx_composite(int fx, vec3 pre, vec3 post, vec2 p, vec2 uv) {
+    vec3 b = blend_mode(pre, post, int(u.fx_comp[fx].z + 0.5));
+    return mix(pre, b, fx_weight(fx, p, pre, uv));
+}
+
+vec3 grad_lookup(float t) {
+    int  n = int(u.grad_cfg.z + 0.5);
+    vec3 c = u.grad_stops[0].rgb;
+    for (int i = 1; i < 8; i++) {
+        if (i >= n) break;
+        vec4 s0 = u.grad_stops[i - 1], s1 = u.grad_stops[i];
+        if (t >= s0.w) c = mix(s0.rgb, s1.rgb, clamp((t - s0.w) / max(s1.w - s0.w, 1e-4), 0.0, 1.0));
+    }
+    return c;
+}
+
+// Gradient map: luminance, or the distance from a mask's edge (hot at the edge),
+// looked up in the gradient. Beats push the gradient along; the bass heats it.
+vec3 apply_gradient_map(vec3 color, vec2 p, vec2 uv) {
+    float l     = luma_of(color);
+    float t     = l;
+    int   src   = int(u.grad_cfg.y + 0.5);
+    float react = u.grad_cfg2.z;
+    if (src >= 1 && src <= MASK_COUNT && mask_shape(src - 1) != MASK_OFF) {
+        float spread = max(u.grad_cfg2.x * (1.0 + 0.6 * react * u.bass), 1e-3);
+        float e = (mask_shape(src - 1) == MASK_DEPTH || mask_shape(src - 1) == MASK_MODEL_DEPTH)
+                ? pow(mask_cover(src - 1, p, color, uv, 0.0), 1.0 / spread)   // colour by depth
+                : clamp(1.0 - abs(mask_dist(src - 1, p, color, uv)) / spread, 0.0, 1.0);
+        t = mix(e, e * (0.35 + 1.3 * l), u.grad_cfg2.y);
+    }
+    t = t * (1.0 + 0.3 * react * u.bass) + u.grad_cfg.w + 0.12 * react * u.beat_env;
+    t = 1.0 - abs(1.0 - mod(t, 2.0));   // scrolls back and forth, never wraps abruptly
+    return mix(color, grad_lookup(t), u.grad_cfg.x);
+}
+
+vec3 apply_lut(vec3 c) {
+    float n = u.lut_cfg.y;
+    vec3  x = clamp(c, 0.0, 1.0) * (n - 1.0);
+    float z0 = floor(x.z), z1 = min(z0 + 1.0, n - 1.0);
+    float y  = (x.y + 0.5) / n;
+    vec3  a  = texture(u_lut, vec2((z0 * n + x.x + 0.5) / (n * n), y)).rgb;
+    vec3  b  = texture(u_lut, vec2((z1 * n + x.x + 0.5) / (n * n), y)).rgb;
+    return mix(c, mix(a, b, x.z - z0), u.lut_cfg.x);
+}
+
+// Mask Glow: an additive halo around a mask's edge with a chromatic, iridescent
+// fringe: each colour channel sees the edge slightly shifted, and the hue drifts
+// around the rim. Beats flare it.
+vec3 apply_mask_glow(vec3 color, vec2 p, vec2 uv) {
+    int m = int(u.glow_cfg.y + 0.5) - 1;
+    if (m < 0 || m >= MASK_COUNT || mask_shape(m) == MASK_OFF) return color;
+    vec4  a = u.masks[m * 5], d = u.masks[m * 5 + 3], e = u.masks[m * 5 + 4];
+    float react = u.masks[m * 5 + 2].y;
+    float amt   = 0.7 * u.glow_cfg.x * d.x * (1.0 + react * (0.9 * u.beat_env + 0.5 * u.bass));
+    float reach = max(d.y * 0.2, 1e-3) * (1.0 + 0.5 * react * u.bass);
+    float fr    = d.z;
+    vec3  base  = hsv_to_rgb(vec3(e.x, e.y, 1.0));
+    vec3  glow;
+    if (mask_is_field(mask_shape(m))) {
+        float inner = mask_cover(m, p, color, uv, 0.0);
+        float outer = mask_cover(m, p, color, uv, reach);
+        float g = clamp(outer - 0.6 * inner, 0.0, 1.0);
+        glow = base * g * g;
+    } else {
+        // A broad halo outside the edge, plus a thin rim where each colour channel
+        // sees the edge slightly shifted (a chromatic fringe) and the hue drifts
+        // around the rim (iridescence).
+        float sd   = mask_sd(m, p);
+        float halo = exp(-max(sd, 0.0) / reach) * exp(min(sd, 0.0) / (0.3 * reach));
+        vec3  s    = vec3(sd) - vec3(-1.0, 0.0, 1.0) * 0.12 * reach;
+        vec3  rim  = exp(-abs(s) / (0.12 * reach));
+        vec2  q    = (p - a.yz) * vec2(u.viewport_ar, 1.0);
+        float ang  = atan(q.y, q.x) / 6.2831853;
+        vec3  iri  = hsv_to_rgb(vec3(fract(e.x + 2.0 * ang + 0.05 * u.time), 0.7, 1.0));
+        glow = base * halo * (1.0 - 0.5 * fr) + fr * rim * mix(vec3(1.0), iri, 0.6);
+    }
+    // Screen rather than add, so a bright picture does not clip to flat white.
+    return 1.0 - (1.0 - color) * (1.0 - clamp(amt * glow, 0.0, 1.0));
 }
 
 // ── UV effects ────────────────────────────────────────────────────────────────
@@ -636,6 +983,22 @@ vec2 shatter_warp(vec2 uv) {
     return clamp(uv + disp, 0.0, 1.0);
 }
 
+vec2 slice_warp(vec2 uv) {
+    // Cuts the frame into strips; on each beat some of them jump sideways (wrapping
+    // round), by more with louder bass.
+    float n     = 4.0 + floor(u.slice_cfg.y * 60.0);
+    bool  vert  = u.slice_cfg.z > 0.5;
+    float id    = floor((vert ? uv.x : uv.y) * n);
+    float seed  = u.slice_cfg.w;
+    float h     = hash21(vec2(id, seed * 1.37 + 3.1)) - 0.5;
+    float moves = step(0.45, hash21(vec2(id + 17.0, seed * 0.71 + 9.2)));
+    float drive = u.slice_cfg.x * (0.25 + u.slice_cfg2.x * (1.2 * u.beat_env + 0.6 * u.bass));
+    float off   = h * 0.35 * drive * moves;
+    if (vert) uv.y = fract(uv.y + off);
+    else      uv.x = fract(uv.x + off);
+    return uv;
+}
+
 vec2 mirror_warp(vec2 uv) {
     // Reflect UV across an axis that rotates with spectral centroid.
     // Blend strength spikes on beats, creating stroboscopic mirror flashes.
@@ -790,7 +1153,8 @@ vec3 graded_tap(vec2 uv, int before) {
     vec3 c = src_sample(uv).rgb;
     for (int j = 0; j < FX_COUNT; j++) {
         if (j >= before) break;
-        int fx = fx_at(j);
+        int  fx  = fx_at(j);
+        vec3 pre = c;
         if      (fx == FX_HUE_SHIFT    && u.hue_shift_intensity    > 0.0) c = hue_shift(c);
         else if (fx == FX_SATURATION   && u.saturation_intensity   > 0.0) c = apply_saturation(c);
         else if (fx == FX_BRIGHTNESS   && u.brightness_intensity   > 0.0) c = apply_brightness(c);
@@ -800,6 +1164,10 @@ vec3 graded_tap(vec2 uv, int before) {
         else if (fx == FX_CHANNEL_SWAP && u.channel_swap_intensity > 0.0) c = apply_channel_swap(c);
         else if (fx == FX_INVERT       && u.invert_intensity       > 0.0) c = apply_invert(c);
         else if (fx == FX_GREYSCALE    && u.greyscale_intensity    > 0.0) c = apply_greyscale(c);
+        else if (fx == FX_LUT && u.lut_cfg.x > 0.0 && u.lut_cfg.y > 1.5)  c = apply_lut(c);
+        // A masked or blended effect, composited as in the main loop (with the mask
+        // taken at this fragment: the taps are close to it).
+        if (fx_has_comp(fx)) c = fx_composite(fx, pre, c, mask_pos(), uv);
     }
     return c;
 }
@@ -1104,6 +1472,23 @@ vec3 apply_tv(vec3 color, vec2 uv, int idx) {
     return mix(color, clamp(sig, 0.0, 1.0), smoothstep(0.0, 0.15, bad));
 }
 
+// Layer i's weight at this fragment: opacity (with its fade), pulsed by the music,
+// times its mask.
+float layer_weight(int i, vec2 p) {
+    vec4 c = u.layer_cfg[i], e = u.layer_ext[i];
+    if (e.z < 0.5 || c.x <= 0.0) return 0.0;
+    float w = c.x * mix(1.0, clamp(0.35 + 0.9 * u.bass + 0.5 * u.beat_env, 0.0, 1.0), e.w);
+    int m = int(abs(c.z) + 0.5) - 1;
+    if (m >= 0 && m < MASK_COUNT && mask_shape(m) != MASK_OFF) {
+        // The luma key looks at the main picture under the layer.
+        vec3  under = sample_positioned(u_image, frag_uv, u.image_ar, u.pan_x, u.pan_y,
+                                        u.zoom_scale).rgb;
+        float cov   = mask_cover(m, p, under, frag_uv, 0.0);
+        w *= c.z < 0.0 ? 1.0 - cov : cov;
+    }
+    return w;
+}
+
 void main() {
     vec2 uv = frag_uv;
 
@@ -1119,12 +1504,17 @@ void main() {
     vec2  uv_fb   = fb_uv;
     float warp_fb = 0.0;
 
-    int fx_count = int(u.effect_order[0].x);
+    int  fx_count = int(u.effect_order[0].x);
+    vec2 mp       = mask_pos();
+    for (int i = 0; i < LAYER_COUNT; i++) g_layer_w[i] = layer_weight(i, mp);
+    vec2 uv_layers = uv;  // the frame position, before the warps
 
     // Phase 1: UV warps in user-specified order.
     for (int i = 0; i < FX_COUNT; i++) {
         if (i >= fx_count) break;
-        int fx = fx_at(i);
+        int  fx  = fx_at(i);
+        vec2 uv0 = uv, fb0 = uv_fb;
+        bool hit = true;
 
         if (fx == FX_JULIA && u.julia_intensity > 0.0) {
             uv = julia_warp_uv(uv); uv_fb = julia_warp_uv(uv_fb);
@@ -1186,9 +1576,21 @@ void main() {
             uv = pixelate_uv(uv); uv_fb = pixelate_uv(uv_fb);
             warp_fb = max(warp_fb, u.pixelate_feedback);
         }
+        else if (fx == FX_SLICES && u.slice_cfg.x > 0.0) {
+            uv = slice_warp(uv); uv_fb = slice_warp(uv_fb);
+            warp_fb = max(warp_fb, u.slice_cfg2.y);
+        }
         else if (fx == FX_KALEIDOSCOPE && u.kaleidoscope_intensity > 0.0) {
             uv = kaleidoscope_uv(uv); uv_fb = kaleidoscope_uv(uv_fb);
             warp_fb = max(warp_fb, u.kaleidoscope_feedback);
+        }
+        else hit = false;
+
+        // A masked warp moves the picture only inside its mask.
+        if (hit && fx_has_comp(fx)) {
+            float w = fx_weight(fx, mp, vec3(-1.0), uv0);
+            uv    = mix(uv0, uv, w);
+            uv_fb = mix(fb0, uv_fb, w);
         }
     }
 
@@ -1207,7 +1609,10 @@ void main() {
 
     for (int i = 0; i < FX_COUNT; i++) {
         if (i >= fx_count) break;
-        int fx = fx_at(i);
+        int  fx  = fx_at(i);
+        bool was = sampled;
+        vec3 pre = was ? color.rgb : vec3(0.0);
+        bool hit = true;
 
         if (fx == FX_GLITCH && u.glitch_intensity > 0.0 && !sampled) {
             color = apply_glitch(uv, uv_fb); sampled = true;
@@ -1284,6 +1689,22 @@ void main() {
         else if (fx == FX_FILM_GRAIN && u.film_grain_intensity > 0.0) {
             ENSURE_SAMPLED() FB_BLEND(u.film_grain_feedback) color.rgb = apply_film_grain(color.rgb, uv);
         }
+        else if (fx == FX_GRADIENT_MAP && u.grad_cfg.x > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.grad_cfg2.w) color.rgb = apply_gradient_map(color.rgb, mp, uv);
+        }
+        else if (fx == FX_LUT && u.lut_cfg.x > 0.0 && u.lut_cfg.y > 1.5) {
+            ENSURE_SAMPLED() FB_BLEND(u.lut_cfg.z) color.rgb = apply_lut(color.rgb);
+        }
+        else if (fx == FX_MASK_GLOW && u.glow_cfg.x > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.glow_cfg.z) color.rgb = apply_mask_glow(color.rgb, mp, uv);
+        }
+        else hit = false;
+
+        // Masked or blended effect: composite its result over the picture before it.
+        if (hit && fx_has_comp(fx)) {
+            if (!was) pre = mix(src_sample(uv), texture(u_feedback, uv_fb), warp_fb).rgb;
+            color.rgb = fx_composite(fx, pre, color.rgb, mp, uv);
+        }
     }
 
     ENSURE_SAMPLED()
@@ -1295,6 +1716,16 @@ void main() {
         vec3  prev  = texture(u_feedback, fb_uv).rgb;
         float decay = 1.0 - u.feedback_intensity * (0.05 + u.rms * 0.4);
         color.rgb   = mix(color.rgb, prev * decay, u.feedback_intensity * 0.9);
+    }
+
+    // Layers over the effects.
+    color.rgb = composite_layers(color.rgb, uv_layers, 1.0);
+
+    // Mask view: the chosen mask over a dimmed picture, for setting it up.
+    int view = int(u.glow_cfg.w + 0.5) - 1;
+    if (view >= 0 && view < MASK_COUNT && mask_shape(view) != MASK_OFF) {
+        float cov = mask_cover(view, mp, color.rgb, uv, 0.0);
+        color.rgb = mix(color.rgb * 0.2, color.rgb, cov) + 0.18 * cov * vec3(1.0, 0.25, 0.6);
     }
 
     out_color = color;

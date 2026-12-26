@@ -319,6 +319,11 @@ void MediaTimelineWidget::paintEvent(QPaintEvent*) {
     p.fillRect(r, QColor(0x0e, 0x0e, 0x0e));
     p.setPen(QColor(0x2a, 0x2a, 0x2a));
     p.drawRect(r);
+    if (!label_.isEmpty()) {
+        p.setPen(QColor(0x50, 0x50, 0x50));
+        p.drawText(r.adjusted(6, 0, -6, 0), Qt::AlignVCenter | Qt::AlignLeft,
+                   clips_.empty() ? label_ + " — drop media here" : label_);
+    }
 
     for (int i = 0; i < int(clips_.size()); ++i) {
         const MediaClip& c = clips_[i];

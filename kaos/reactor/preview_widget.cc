@@ -17,6 +17,7 @@
 #include <rhi/qshader.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <utility>
 #include <cmath>
 
@@ -57,7 +58,7 @@ static bool is_video_file(const QString& path) {
 }
 
 static bool is_3d_asset_file(const QString& path) {
-    static const QSet<QString> exts{"gltf", "glb", "obj"};
+    static const QSet<QString> exts{"gltf", "glb", "obj", "ply", "splat", "spz"};
     return exts.contains(QFileInfo(path).suffix().toLower());
 }
 
@@ -267,6 +268,7 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_data_.bleed_width = params.bleed_width;
     ubo_data_.bleed_ink = params.bleed_ink;
     ubo_data_.bleed_phase = params.bleed_phase;
+    pack_compositing(params);
 
     ubo_3d_.audio[0] = frame.rms;
     ubo_3d_.audio[1] = frame.bass;
@@ -288,6 +290,8 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
         for (int i = 0; i < n;    ++i) fft_data_[i] = frame.spectrum[i] / peak;
         for (int i = n; i < kBins; ++i) fft_data_[i] = 0.f;
     }
+    splats_.set_audio({frame.rms, frame.bass, frame.spectral_centroid, params.beat_env,
+                       params.splat_scatter_env, &fft_data_});
 
     // Fill light — direction and color from user config, intensity constant.
     ubo_3d_.light2_dir[0] = fill_light_base_.direction.x();
@@ -392,6 +396,189 @@ void PreviewWidget::prepare_upload() {
 // Uploads the second crossfade source into texture_b_ if set_image_b() was
 // called since the last frame, resizing the texture (and rebinding the SRBs
 // that reference it) when the incoming image dimensions change.
+// The Model Depth map of the picture showing now (null: none). Uploaded the way
+// the picture is, so the shader frames it with the picture's own position.
+void PreviewWidget::set_depth_image(const QImage& image) {
+    if (image.isNull()) {
+        if (ubo_data_.depth_cfg[0] == 0.f && !depth_dirty_) return;
+        pending_depth_ = QImage();
+    } else {
+        const QImage rgba = image.convertToFormat(QImage::Format_RGBA8888);
+        pending_depth_ = rhi_ && rhi_->isYUpInNDC() ? rgba.flipped(Qt::Vertical) : rgba;
+    }
+    depth_dirty_ = true;
+    request_frame();
+}
+
+void PreviewWidget::set_layer_image(int i, const QImage& image) {
+    if (i < 0 || i >= kOverlayLayers) return;
+    if (image.isNull()) {
+        if (layer_present_[i] == 0.f && !layer_dirty_[i]) return;
+        pending_layer_[i] = QImage();
+    } else {
+        // Not flipped for OpenGL: the shader samples it in top-down coordinates.
+        pending_layer_[i] = image.convertToFormat(QImage::Format_RGBA8888);
+    }
+    layer_dirty_[i] = true;
+    request_frame();
+}
+
+// Uploads the layer images given to set_layer_image(), resizing a texture (and
+// rebinding the SRBs that use it) when the size changes. A layer with no image
+// keeps a 1x1 texture and is marked absent, so the shader skips it.
+void PreviewWidget::upload_layers_if_dirty(QRhiCommandBuffer* cb) {
+    QRhiResourceUpdateBatch* batch = nullptr;
+    bool rebind = false;
+    if (depth_dirty_ && depth_texture_) {
+        const QImage& img = pending_depth_;
+        const QSize size = img.isNull() ? QSize(1, 1) : img.size();
+        if (depth_texture_->pixelSize() != size) {
+            delete depth_texture_;
+            depth_texture_ = rhi_->newTexture(QRhiTexture::RGBA8, size, 1);
+            depth_texture_->create();
+            rebind = true;
+        }
+        if (!img.isNull()) {
+            batch = rhi_->nextResourceUpdateBatch();
+            batch->uploadTexture(depth_texture_, img);
+        }
+        ubo_data_.depth_cfg[0] = img.isNull() ? 0.f : 1.f;
+        depth_dirty_ = false;
+    }
+    for (int i = 0; i < kOverlayLayers; ++i) {
+        if (!layer_dirty_[i] || !layer_texture_[i]) continue;
+        const QImage& img = pending_layer_[i];
+        const QSize size = img.isNull() ? QSize(1, 1) : img.size();
+        if (layer_texture_[i]->pixelSize() != size) {
+            delete layer_texture_[i];
+            layer_texture_[i] = rhi_->newTexture(QRhiTexture::RGBA8, size, 1);
+            layer_texture_[i]->create();
+            rebind = true;
+        }
+        if (!img.isNull()) {
+            if (!batch) batch = rhi_->nextResourceUpdateBatch();
+            batch->uploadTexture(layer_texture_[i], img);
+        }
+        layer_present_[i] = img.isNull() ? 0.f : 1.f;
+        layer_ar_[i]      = img.isNull() || img.height() == 0
+            ? 1.f : float(img.width()) / float(img.height());
+        ubo_data_.layer_ext[i][0] = layer_ar_[i];
+        ubo_data_.layer_ext[i][2] = layer_present_[i];
+        layer_dirty_[i] = false;
+    }
+    if (rebind) {
+        rebuild_bindings();
+        rebuild_3d_fx_bindings();
+    }
+    if (batch) cb->resourceUpdate(batch);
+}
+
+void PreviewWidget::set_lut(std::vector<float> rgba, int size) {
+    pending_lut_      = std::move(rgba);
+    pending_lut_size_ = size;
+    lut_dirty_        = true;
+    request_frame();
+}
+
+// Uploads a LUT given to set_lut(): N slices of N x N texels side by side, red
+// along x within a slice, green along y, blue selecting the slice.
+void PreviewWidget::upload_lut_if_dirty(QRhiCommandBuffer* cb) {
+    if (!lut_dirty_ || !lut_texture_) return;
+    const int  n    = pending_lut_size_;
+    const bool have = n >= 2 && pending_lut_.size() == size_t(n) * size_t(n) * size_t(n) * 4;
+    const QSize size = have ? QSize(n * n, n) : QSize(1, 1);
+    if (lut_texture_->pixelSize() != size) {
+        delete lut_texture_;
+        lut_texture_ = rhi_->newTexture(QRhiTexture::RGBA32F, size, 1);
+        lut_texture_->create();
+        rebuild_bindings();
+        rebuild_3d_fx_bindings();
+    }
+    std::vector<float> texels = have ? pending_lut_ : std::vector<float>{1.f, 1.f, 1.f, 1.f};
+    if (have) {
+        // .cube order is red fastest, then green, then blue.
+        for (int b = 0; b < n; ++b)
+            for (int g = 0; g < n; ++g)
+                for (int r = 0; r < n; ++r) {
+                    const size_t src = (size_t(b) * n * n + size_t(g) * n + size_t(r)) * 4;
+                    const size_t dst = (size_t(g) * n * n + size_t(b) * n + size_t(r)) * 4;
+                    std::copy_n(pending_lut_.begin() + std::ptrdiff_t(src), 4,
+                                texels.begin() + std::ptrdiff_t(dst));
+                }
+    }
+    QRhiTextureSubresourceUploadDescription desc(texels.data(), quint32(texels.size() * sizeof(float)));
+    auto* batch = rhi_->nextResourceUpdateBatch();
+    batch->uploadTexture(lut_texture_, QRhiTextureUploadDescription({QRhiTextureUploadEntry(0, 0, desc)}));
+    cb->resourceUpdate(batch);
+    lut_size_  = have ? n : 0;
+    lut_dirty_ = false;
+    ubo_data_.lut_cfg[1] = float(lut_size_);
+}
+
+// Masks, per-effect compositing, gradient map, LUT and Mask Glow, from the
+// parameters into ubo_data_.
+void PreviewWidget::pack_compositing(const EffectParams& p) {
+    EffectUBO& u = ubo_data_;
+    for (int fx = 0; fx < kMaxEffectOrder; ++fx) {
+        u.fx_comp[fx][0] = p.fx_mask[fx];
+        u.fx_comp[fx][1] = p.fx_mask_invert[fx];
+        u.fx_comp[fx][2] = p.fx_blend[fx];
+        u.fx_comp[fx][3] = std::clamp(p.fx_opacity[fx], 0.f, 1.f);
+    }
+    for (int m = 0; m < kMaskCount; ++m) {
+        const MaskParams& k = p.masks[m];
+        float(*v)[4] = &u.masks[m * 5];
+        const float rgb[4] = {k.glow_hue, k.glow_sat, 0.f, 0.f};
+        const float rows[5][4] = {
+            {k.shape, k.cx, k.cy, k.radius},
+            {k.width, k.softness, k.noise, k.noise_scale},
+            {k.phase, k.react, k.luma_lo, k.luma_hi},
+            {k.glow, k.glow_width, k.fringe, 0.f},
+            {rgb[0], rgb[1], rgb[2], rgb[3]},
+        };
+        for (int r = 0; r < 5; ++r) std::copy_n(rows[r], 4, v[r]);
+    }
+    const int stops = std::clamp(int(p.grad_stop_count), 1, kGradientStops);
+    for (int i = 0; i < kGradientStops; ++i) std::copy_n(p.grad_stops[std::min(i, stops - 1)], 4, u.grad_stops[i]);
+    u.grad_cfg[0]  = p.grad_intensity;
+    u.grad_cfg[1]  = p.grad_source;
+    u.grad_cfg[2]  = float(stops);
+    u.grad_cfg[3]  = p.grad_cycle;
+    u.grad_cfg2[0] = p.grad_spread;
+    u.grad_cfg2[1] = p.grad_luma;
+    u.grad_cfg2[2] = p.grad_react;
+    u.grad_cfg2[3] = p.grad_feedback;
+    u.lut_cfg[0]   = p.lut_intensity;
+    u.lut_cfg[1]   = float(lut_size_);
+    u.lut_cfg[2]   = p.lut_feedback;
+    u.glow_cfg[0]  = p.mask_glow_intensity;
+    u.glow_cfg[1]  = p.mask_glow_mask;
+    u.glow_cfg[2]  = p.mask_glow_feedback;
+    u.glow_cfg[3]  = p.mask_view;
+    u.slice_cfg[0]  = p.slice_intensity;
+    u.slice_cfg[1]  = p.slice_count;
+    u.slice_cfg[2]  = p.slice_direction;
+    u.slice_cfg[3]  = p.slice_seed;
+    u.slice_cfg2[0] = p.slice_react;
+    u.slice_cfg2[1] = p.slice_feedback;
+    for (int i = 0; i < kOverlayLayers; ++i) {
+        const LayerParams& l = p.layers[i];
+        const bool on = l.enabled > 0.5f;
+        u.layer_cfg[i][0] = on ? std::clamp(l.opacity * l.fade, 0.f, 1.f) : 0.f;
+        u.layer_cfg[i][1] = l.blend;
+        u.layer_cfg[i][2] = l.mask_invert > 0.5f ? -l.mask : l.mask;
+        u.layer_cfg[i][3] = l.over > 0.5f ? 1.f : 0.f;
+        u.layer_xf[i][0]  = l.x;
+        u.layer_xf[i][1]  = l.y;
+        u.layer_xf[i][2]  = l.zoom;
+        u.layer_xf[i][3]  = l.angle;
+        u.layer_ext[i][0] = layer_ar_[i];
+        u.layer_ext[i][1] = l.fit;
+        u.layer_ext[i][2] = layer_present_[i];
+        u.layer_ext[i][3] = l.react;
+    }
+}
+
 void PreviewWidget::upload_image_b_if_dirty(QRhiResourceUpdateBatch* batch) {
     if (!image_b_dirty_ || pending_image_b_.isNull() || !texture_b_) return;
     if (texture_b_->pixelSize() != pending_image_b_.size()) {
@@ -490,10 +677,28 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
 
     init_voronoi_resources();
 
+    if (!lut_texture_) {   // a 1x1 stand-in until a LUT is loaded (lut_size_ 0 skips it)
+        lut_texture_ = rhi_->newTexture(QRhiTexture::RGBA32F, QSize(1, 1), 1);
+        lut_texture_->create();
+        lut_dirty_ = true;
+    }
+    for (int i = 0; i < kOverlayLayers; ++i) {
+        if (layer_texture_[i]) continue;  // 1x1 stand-ins until a layer shows something
+        layer_texture_[i] = rhi_->newTexture(QRhiTexture::RGBA8, QSize(1, 1), 1);
+        layer_texture_[i]->create();
+        layer_dirty_[i] = true;
+    }
+    if (!depth_texture_) {   // a 1x1 stand-in until there is a depth map
+        depth_texture_ = rhi_->newTexture(QRhiTexture::RGBA8, QSize(1, 1), 1);
+        depth_texture_->create();
+        depth_dirty_ = true;
+    }
+
     rebuild_bindings();
     rebuild_pipeline();
     rebuild_composite_bindings();
     rebuild_composite_pipeline();
+    rebuild_hud_pipeline();
 
     // Black-fill feedback so first frame has no garbage contribution.
     QImage black(fb_size, QImage::Format_RGBA8888);
@@ -522,7 +727,7 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
 namespace {
 
 void pack_effect_order(EffectUBO& ubo, const std::vector<int>& order) {
-    const int n = std::min(static_cast<int>(order.size()), 43);
+    const int n = std::min(static_cast<int>(order.size()), kMaxEffectOrder - 1);
     ubo.effect_order[0] = static_cast<float>(n);
     for (int i = 0; i < n; i++)
         ubo.effect_order[i + 1] = static_cast<float>(order[i]);
@@ -550,6 +755,9 @@ std::vector<PreviewWidget::Segment> PreviewWidget::segments() const {
         const bool active = fx == FX_STAINED_GLASS ? glass_setup_.enabled
                           : fx == FX_AMP_SHAKE     ? shake_enabled_ && shake_track_ != nullptr
                           : fx == FX_WATERCOLOR    ? watercolor_enabled_
+                          : fx == FX_DATAMOSH      ? datamosh_enabled_
+                          : fx == FX_PIXEL_SORT    ? pixel_sort_enabled_
+                          : fx == FX_SLIT_SCAN     ? slit_scan_enabled_
                                                    : false;
         if (fx < FX_COUNT)          out.back().effects.push_back(fx);
         else if (active && !world)  out.push_back({fx, {}});
@@ -596,10 +804,12 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
     if (mode_ == RenderMode::k3D || mode_ == RenderMode::kRaytraced) {
         const QSize scene_size = scene_rt_->pixelSize();
         const QSize rt_size    = renderTarget()->pixelSize();
+        profile_begin();
         if (mode_ == RenderMode::kRaytraced && rt_pipeline_)
             render_raytrace(cb, scene_size, rt_size);
         else
             render_3d(cb, scene_size, rt_size);
+        profile_end();
         if (!exporting_) request_frame();
         return;
     }
@@ -656,6 +866,8 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
         image_dirty_ = false;
     }
     upload_image_b_if_dirty(batch);
+    upload_lut_if_dirty(cb);
+    upload_layers_if_dirty(cb);
 
     const EffectUBO main_ubo = main_pass_ubo();
     batch->updateDynamicBuffer(uniform_buffer_, 0, sizeof(EffectUBO), &main_ubo);
@@ -682,11 +894,17 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
         {ubo_data_.fb_uv_offset_x, ubo_data_.fb_uv_offset_y,
          ubo_data_.fb_uv_scale_x,  ubo_data_.fb_uv_scale_y});
     const QSize rt_size = renderTarget()->pixelSize();
-    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
+    const QRhiViewport picture_vp(ubo_data_.fb_uv_offset_x * float(rt_size.width()),
+                                  ubo_data_.fb_uv_offset_y * float(rt_size.height()),
+                                  ubo_data_.fb_uv_scale_x * float(rt_size.width()),
+                                  ubo_data_.fb_uv_scale_y * float(rt_size.height()));
+    QRhiResourceUpdateBatch* hud_batch = prepare_hud(picture_vp);
+    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, hud_batch);
     cb->setGraphicsPipeline(composite_pipeline_);
     cb->setViewport({0, 0, float(rt_size.width()), float(rt_size.height())});
     cb->setShaderResources(final_bindings);
     cb->draw(6);
+    draw_hud(cb, picture_vp);
     cb->endPass();
 
     if (!exporting_)
@@ -711,6 +929,38 @@ void PreviewWidget::set_watercolor(bool enabled) {
     }
     watercolor_enabled_ = enabled;
     request_frame();
+}
+
+void PreviewWidget::set_datamosh(bool enabled) {
+    if (enabled && !datamosh_enabled_) {
+        datamosh_.start_over();
+        datamosh_clock_.invalidate();
+    }
+    datamosh_enabled_ = enabled;
+    request_frame();
+}
+
+void PreviewWidget::set_pixel_sort(bool enabled) {
+    pixel_sort_enabled_ = enabled;
+    request_frame();
+}
+
+void PreviewWidget::set_slit_scan(bool enabled) {
+    if (enabled && !slit_scan_enabled_) {
+        slit_scan_.start_over();
+        slit_scan_clock_.invalidate();
+    }
+    slit_scan_enabled_ = enabled;
+    request_frame();
+}
+
+void PreviewWidget::refresh_datamosh() {
+    datamosh_.refresh();
+    request_frame();
+}
+
+void PreviewWidget::set_media_cut(int id) {
+    media_cut_id_ = id;
 }
 
 void PreviewWidget::set_shake_track(std::shared_ptr<const ShakeTrack> track) {
@@ -789,6 +1039,38 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
                                                live ? ubo_data_.beat_env : 0.f});
             picture  = watercolor_.output_texture();
             bindings = watercolor_.output_bindings();
+        } else if (chain[i].stage == FX_DATAMOSH) {
+            const bool live = music_is_live();
+            datamosh_.render(rhi_, cb, {picture, bg_texture_, region, size,
+                                        step_seconds(datamosh_clock_)},
+                             stage_params_,
+                             {live ? ubo_data_.rms : 0.f, live ? ubo_data_.bass : 0.f,
+                              int(stage_params_.mosh_beat_id), int(stage_params_.mosh_onset_id),
+                              media_cut_id_, int(stage_params_.mosh_frame),
+                              stage_params_.mosh_fps, int(stage_params_.mosh_beat_count),
+                              stage_params_.mosh_beat_period,
+                              live ? stage_params_.mosh_onset_strength : 0.f,
+                              int(stage_params_.mosh_kick_id), int(stage_params_.mosh_chug_id),
+                              int(stage_params_.mosh_hit_id),
+                              live ? stage_params_.mosh_kick_strength : 0.f,
+                              live ? stage_params_.mosh_chug_strength : 0.f});
+            picture  = datamosh_.output_texture();
+            bindings = datamosh_.output_bindings();
+        } else if (chain[i].stage == FX_PIXEL_SORT) {
+            const bool live = music_is_live();
+            pixel_sort_.render(rhi_, cb, {picture, bg_texture_, region, size}, stage_params_,
+                               {live ? ubo_data_.bass : 0.f, live ? ubo_data_.beat_env : 0.f,
+                                int(stage_params_.mosh_beat_count)});
+            picture  = pixel_sort_.output_texture();
+            bindings = pixel_sort_.output_bindings();
+        } else if (chain[i].stage == FX_SLIT_SCAN) {
+            const bool live = music_is_live();
+            slit_scan_.render(rhi_, cb, {picture, bg_texture_, region, size,
+                                         step_seconds(slit_scan_clock_)},
+                              stage_params_,
+                              {live ? ubo_data_.bass : 0.f, live ? ubo_data_.beat_env : 0.f});
+            picture  = slit_scan_.output_texture();
+            bindings = slit_scan_.output_bindings();
         } else {
             double t = song_time_;
             if (song_running_ && !exporting_)
@@ -825,6 +1107,10 @@ void PreviewWidget::draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after,
             B::sampledTexture(2, B::FragmentStage, after.feedback, sampler_),
             B::sampledTexture(3, B::FragmentStage, texture_b_, sampler_),
             B::sampledTexture(4, B::FragmentStage, vor_map_a_, vor_map_sampler_),
+            B::sampledTexture(5, B::FragmentStage, lut_texture_, sampler_),
+            B::sampledTexture(6, B::FragmentStage, layer_texture_[0], sampler_),
+            B::sampledTexture(7, B::FragmentStage, layer_texture_[1], sampler_),
+            B::sampledTexture(8, B::FragmentStage, depth_texture_, sampler_),
         });
         after.bindings->create();
         after.source_id = source->globalResourceId();
@@ -846,6 +1132,7 @@ void PreviewWidget::draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after,
     ubo.cinematic_pan_y = 0.f;
     ubo.crossfade       = 0.f;
     ubo.source_dim      = 0.f;
+    for (auto& e : ubo.layer_ext) e[2] = 0.f;  // the layers were drawn in the main pass
     ubo.fb_uv_offset_x  = float(region.x());
     ubo.fb_uv_offset_y  = float(region.y());
     ubo.fb_uv_scale_x   = float(region.width());
@@ -874,6 +1161,8 @@ void PreviewWidget::set_exporting(bool exporting, float fps) {
     if (exporting) {   // identical simulations on every export
         stained_glass_.reset_smoke();
         watercolor_.start_over();
+        datamosh_.start_over();
+        slit_scan_.start_over();
         for (int i = 0; i < particle_effect_count_; ++i)
             if (is_branches(i)) last_particle_modes_[i] = -1;
     }
@@ -1024,6 +1313,12 @@ void PreviewWidget::add_scene_object(const Scene3D& scene, int object_id) {
 }
 
 void PreviewWidget::remove_scene_object(int object_id) {
+    if (splats_.contains(object_id)) {
+        splats_.remove(object_id);
+        if (selected_object_id_ == object_id) selected_object_id_ = -1;
+        request_frame();
+        return;
+    }
     pending_ops_.erase(
         std::remove_if(pending_ops_.begin(), pending_ops_.end(),
             [object_id](const PendingOp& op) {
@@ -1051,12 +1346,70 @@ void PreviewWidget::set_selected_object(int object_id) {
 }
 
 void PreviewWidget::set_object_visible(int object_id, bool visible) {
+    splats_.set_visible(object_id, visible);
     for (auto& gm : gpu_meshes_) {
         if (gm.object_id == object_id)
             gm.visible = visible;
     }
     rt_scene_dirty_ = true;
     request_frame();
+}
+
+void PreviewWidget::add_splat_object(std::shared_ptr<const SplatCloud> cloud, int object_id) {
+    splats_.add(object_id, std::move(cloud));
+    selected_object_id_ = object_id;
+    request_frame();
+}
+
+void PreviewWidget::set_splat_params(int object_id, const SplatEffectParams& params) {
+    splats_.set_params(object_id, params);
+    request_frame();
+}
+
+void PreviewWidget::set_camera_3d(const Camera3D& camera) {
+    scene_3d_.camera = camera;
+    const float d = std::max(camera.distance, 0.1f);
+    camera_ctrl_.set_distance_limits(std::min(d * 0.01f, 0.05f), std::max(d * 20.f, 50.f));
+    request_frame();
+}
+
+float PreviewWidget::far_plane(float cam_dist, const QVector3D& cam_pos) const {
+    return std::max(cam_dist * 10.f, splats_.active() ? splats_.far_distance(cam_pos) : 0.f);
+}
+
+void PreviewWidget::prepare_splats(QRhiCommandBuffer* cb, const QMatrix4x4& view,
+                                   const QMatrix4x4& proj, const QSize& size,
+                                   float near_plane, float far_plane) {
+    if (!splats_.active()) return;
+    QElapsedTimer t;
+    if (profiling_) { rhi_->finish(); t.start(); }
+    splats_.prepare(rhi_, cb, scene_3d_rp_desc_, view, proj, size, near_plane, far_plane);
+    if (profiling_) {
+        rhi_->finish();
+        profile_splat_ms_ += double(t.nsecsElapsed()) * 1e-6;
+    }
+}
+
+void PreviewWidget::profile_begin() {
+    if (!profiling_) return;
+    rhi_->finish();
+    profile_clock_.start();
+}
+
+void PreviewWidget::profile_end() {
+    if (!profiling_) return;
+    rhi_->finish();
+    profile_frame_ms_ += double(profile_clock_.nsecsElapsed()) * 1e-6;
+    if (++profile_frames_ == 120) {
+        const QSize size = scene_rt_ ? scene_rt_->pixelSize() : QSize();
+        std::fprintf(stderr,
+                     "kaos-reactor profile %dx%d: 3D frame %.2f ms, splat projection + sort %.2f ms\n",
+                     size.width(), size.height(), profile_frame_ms_ / profile_frames_,
+                     profile_splat_ms_ / profile_frames_);
+        profile_frames_   = 0;
+        profile_frame_ms_ = 0.0;
+        profile_splat_ms_ = 0.0;
+    }
 }
 
 void PreviewWidget::set_selected_light(int idx) {
@@ -1069,6 +1422,7 @@ void PreviewWidget::set_effect_3d_params(const Effect3DParams& p) {
 
 void PreviewWidget::set_object_transform(const Transform3D& t) {
     object_transform_ = t;
+    splats_.set_transform(selected_object_id_, t);
     for (auto& gm : gpu_meshes_) {
         if (gm.object_id == selected_object_id_)
             gm.transform = t;
@@ -1144,9 +1498,17 @@ void PreviewWidget::releaseResources() {
     cleanup();
     delete texture_;    texture_   = nullptr;
     delete texture_b_;  texture_b_ = nullptr;
+    delete lut_texture_; lut_texture_ = nullptr;
+    for (QRhiTexture*& t : layer_texture_) { delete t; t = nullptr; }
+    delete depth_texture_;
+    depth_texture_ = nullptr;
     stained_glass_.release();
     camera_shake_.release();
     watercolor_.release();
+    datamosh_.release();
+    pixel_sort_.release();
+    slit_scan_.release();
+    splats_.release();
     rhi_ = nullptr;
 }
 
@@ -1998,6 +2360,7 @@ void PreviewWidget::cleanup_frustum_resources() {
 }
 
 void PreviewWidget::cleanup_3d() {
+    splats_.release_graphics();   // drawn into scene_3d_rp_desc_
     cleanup_floor_mesh();
     cleanup_raytrace_resources();
     cleanup_particle_resources();
@@ -2239,6 +2602,8 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         upload_image_b_if_dirty(upload_batch_b);
         cb->resourceUpdate(upload_batch_b);
     }
+    upload_lut_if_dirty(cb);
+    upload_layers_if_dirty(cb);
 
     run_voronoi_compute(cb);
 
@@ -2291,14 +2656,15 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         shake.translate(shake_x_, shake_y_, 0.f);
         view = shake * view;
     }
+    QVector3D cam_pos = active_cam.position();
+    const float near_plane = cam_dist * 0.01f;
+    const float far_d      = far_plane(cam_dist, cam_pos);
     QMatrix4x4 proj;
     const float fov_y = is_world_view ? camera2_.fov_y : camera1_fov_;
     proj.perspective(fov_y,
                      float(scene_size.width()) / float(scene_size.height()),
-                     cam_dist * 0.01f, cam_dist * 10.f);
+                     near_plane, far_d);
     proj = rhi_->clipSpaceCorrMatrix() * proj;
-
-    QVector3D cam_pos = active_cam.position();
 
     upload_mesh_ubos(batch, view, proj, cam_pos);
 
@@ -2425,6 +2791,8 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
 
     const bool run_fluid_surface = false;
 
+    prepare_splats(cb, view, proj, scene_size, near_plane, far_d);
+
     // Dispatch compute for all active effects, then render.
     if (any_particles) {
         cb->beginComputePass(batch);
@@ -2491,6 +2859,10 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         cb->setVertexInput(0, 1, &vb, gpu_meshes_[i].ibuf, 0, QRhiCommandBuffer::IndexUInt32);
         cb->drawIndexed(gpu_meshes_[i].index_count);
     }
+
+    // Gaussian splats over the meshes; their opaque parts then hide the particles.
+    splats_.draw(cb, scene_size);
+    if (any_particles) splats_.draw_depth(cb, scene_size);
 
     // Draw each active particle effect in order (all within the same render pass).
     if (any_particles) {
@@ -2621,11 +2993,14 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
 
     // Pass 3: composite scene_texture_ onto the widget render target.
     auto* final_bindings = is_world_view ? composite_bindings_ : finish_scene(cb, {0, 0, 1, 1});
-    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
+    const QRhiViewport picture_vp(0.f, 0.f, float(rt_size.width()), float(rt_size.height()));
+    QRhiResourceUpdateBatch* hud_batch = prepare_hud(picture_vp);
+    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, hud_batch);
     cb->setGraphicsPipeline(composite_pipeline_);
     cb->setViewport({0.f, 0.f, float(rt_size.width()), float(rt_size.height())});
     cb->setShaderResources(final_bindings);
     cb->draw(6);
+    draw_hud(cb, picture_vp);
     cb->endPass();
 }
 
@@ -3243,6 +3618,8 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
         upload_image_b_if_dirty(upload_batch_b);
         cb->resourceUpdate(upload_batch_b);
     }
+    upload_lut_if_dirty(cb);
+    upload_layers_if_dirty(cb);
 
     run_voronoi_compute(cb);
 
@@ -3316,13 +3693,15 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
 
     const float ar  = float(scene_size.width()) / float(scene_size.height());
     QMatrix4x4 view = active_cam.view_matrix();
+    QVector3D  cam_pos    = active_cam.position();
+    const float near_plane = cam_dist * 0.01f;
+    const float far_d      = far_plane(cam_dist, cam_pos);
     QMatrix4x4 proj;
-    proj.perspective(fov_y, ar, cam_dist * 0.01f, cam_dist * 10.f);
+    proj.perspective(fov_y, ar, near_plane, far_d);
     proj = rhi_->clipSpaceCorrMatrix() * proj;
 
     QMatrix4x4 inv_view = view.inverted();
     QMatrix4x4 inv_proj = proj.inverted();
-    QVector3D  cam_pos  = active_cam.position();
 
     // Reset accumulation whenever the camera moves.
     const float* ivd = inv_view.constData();
@@ -3666,6 +4045,8 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
             cb->endComputePass();
         }
 
+        prepare_splats(cb, view, proj, scene_size, near_plane, far_d);
+
         // Render pass:
         //   1) blit bg_texture_ as a full-screen fill so the background is always
         //      visible in Camera view regardless of RT geometry coverage.
@@ -3721,6 +4102,11 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
             cb->setShaderResources(rt_blit_bindings_);
             cb->draw(6);
         }
+
+        // Gaussian splats are not path traced: they are drawn over the traced
+        // picture, depth tested against the meshes and floor drawn above.
+        splats_.draw(cb, scene_size);
+        if (any_particles) splats_.draw_depth(cb, scene_size);
 
         if (any_particles) {
             cb->setViewport({0.f, 0.f, float(scene_size.width()), float(scene_size.height())});
@@ -3787,11 +4173,14 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
     // Blit scene_texture_ (effected composite, alpha=1 everywhere) to the widget.
     // The composite shader is used: mix(bg, scene, scene.a) == scene when scene.a==1.
     auto* final_bindings = is_world_view ? composite_bindings_ : finish_scene(cb, {0, 0, 1, 1});
-    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
+    const QRhiViewport picture_vp(0.f, 0.f, float(rt_size.width()), float(rt_size.height()));
+    QRhiResourceUpdateBatch* hud_batch = prepare_hud(picture_vp);
+    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, hud_batch);
     cb->setGraphicsPipeline(composite_pipeline_);
     cb->setViewport({0.f, 0.f, float(rt_size.width()), float(rt_size.height())});
     cb->setShaderResources(final_bindings);
     cb->draw(6);
+    draw_hud(cb, picture_vp);
     cb->endPass();
 }
 
@@ -3803,9 +4192,15 @@ void PreviewWidget::cleanup() {
     stained_glass_.release_frame_resources();
     camera_shake_.release_frame_resources();
     watercolor_.release_frame_resources();
+    datamosh_.release_frame_resources();
+    pixel_sort_.release_frame_resources();
+    slit_scan_.release_frame_resources();
     delete bindings_3d_fx_;      bindings_3d_fx_      = nullptr;
     delete scene_3d_cap_;        scene_3d_cap_        = nullptr;
     delete composite_pipeline_;    composite_pipeline_    = nullptr;
+    delete hud_pipeline_;          hud_pipeline_          = nullptr;
+    delete hud_srb_;               hud_srb_               = nullptr;
+    delete hud_texture_;           hud_texture_           = nullptr;
     delete composite_bindings_;    composite_bindings_    = nullptr;
     delete scene_rp_desc_;         scene_rp_desc_         = nullptr;
     delete scene_rt_;              scene_rt_               = nullptr;
@@ -3843,6 +4238,14 @@ void PreviewWidget::rebuild_bindings() {
             3, QRhiShaderResourceBinding::FragmentStage, texture_b_, sampler_),
         QRhiShaderResourceBinding::sampledTexture(
             4, QRhiShaderResourceBinding::FragmentStage, vor_map_a_, vor_map_sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            5, QRhiShaderResourceBinding::FragmentStage, lut_texture_, sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            6, QRhiShaderResourceBinding::FragmentStage, layer_texture_[0], sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            7, QRhiShaderResourceBinding::FragmentStage, layer_texture_[1], sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            8, QRhiShaderResourceBinding::FragmentStage, depth_texture_, sampler_),
     });
     bindings_->create();
     rebuild_rt_post_bindings();
@@ -3866,6 +4269,14 @@ void PreviewWidget::rebuild_rt_post_bindings() {
             3, QRhiShaderResourceBinding::FragmentStage, texture_b_, sampler_),
         QRhiShaderResourceBinding::sampledTexture(
             4, QRhiShaderResourceBinding::FragmentStage, vor_map_a_, vor_map_sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            5, QRhiShaderResourceBinding::FragmentStage, lut_texture_, sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            6, QRhiShaderResourceBinding::FragmentStage, layer_texture_[0], sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            7, QRhiShaderResourceBinding::FragmentStage, layer_texture_[1], sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            8, QRhiShaderResourceBinding::FragmentStage, depth_texture_, sampler_),
     });
     rt_post_effects_bindings_->create();
 }
@@ -4055,6 +4466,84 @@ void PreviewWidget::rebuild_composite_bindings() {
     composite_bindings_->create();
 }
 
+void PreviewWidget::set_hud(const HudSetup& setup) {
+    hud_setup_ = setup;
+    request_frame();
+}
+
+// The HUD pipeline draws a premultiplied picture over the final composite.
+void PreviewWidget::rebuild_hud_pipeline() {
+    if (!hud_texture_) {
+        hud_texture_ = rhi_->newTexture(QRhiTexture::RGBA8, QSize(1, 1), 1);
+        hud_texture_->create();
+    }
+    delete hud_srb_;
+    hud_srb_ = rhi_->newShaderResourceBindings();
+    hud_srb_->setBindings({QRhiShaderResourceBinding::sampledTexture(
+        0, QRhiShaderResourceBinding::FragmentStage, hud_texture_, sampler_)});
+    hud_srb_->create();
+    delete hud_pipeline_;
+    hud_pipeline_ = rhi_->newGraphicsPipeline();
+    hud_pipeline_->setShaderStages({
+        { QRhiShaderStage::Vertex,   load_shader("image.vert.qsb") },
+        { QRhiShaderStage::Fragment, load_shader("hud.frag.qsb") },
+    });
+    QRhiGraphicsPipeline::TargetBlend blend;
+    blend.enable   = true;
+    blend.srcColor = QRhiGraphicsPipeline::One;
+    blend.dstColor = QRhiGraphicsPipeline::OneMinusSrcAlpha;
+    blend.srcAlpha = QRhiGraphicsPipeline::One;
+    blend.dstAlpha = QRhiGraphicsPipeline::OneMinusSrcAlpha;
+    hud_pipeline_->setTargetBlends({blend});
+    hud_pipeline_->setVertexInputLayout({});
+    hud_pipeline_->setShaderResourceBindings(hud_srb_);
+    hud_pipeline_->setRenderPassDescriptor(renderTarget()->renderPassDescriptor());
+    hud_pipeline_->setTopology(QRhiGraphicsPipeline::Triangles);
+    hud_pipeline_->setCullMode(QRhiGraphicsPipeline::None);
+    hud_pipeline_->create();
+}
+
+// Draws the HUD for this frame (if it changed) and returns the upload for the
+// final pass; null when there is nothing to upload.
+QRhiResourceUpdateBatch* PreviewWidget::prepare_hud(const QRhiViewport& vp) {
+    hud_visible_ = false;
+    if (!hud_setup_.enabled || !hud_pipeline_) return nullptr;
+    const QSize size(std::max(1, int(std::lround(vp.viewport()[2]))),
+                     std::max(1, int(std::lround(vp.viewport()[3]))));
+    double t = song_time_;
+    if (song_running_ && !exporting_)
+        t += std::min(double(song_clock_.nsecsElapsed()) * 1e-9, 0.2);
+    const bool live = music_is_live();
+    const HudMusic music{live ? ubo_data_.rms : 0.f, live ? ubo_data_.bass : 0.f,
+                         live ? ubo_data_.mid : 0.f, live ? ubo_data_.treble : 0.f,
+                         live ? ubo_data_.beat_env : 0.f, int(stage_params_.mosh_beat_count)};
+    // The picture's cache key changes whenever the HUD redraws it.
+    const QImage& img = hud_.render(size, hud_setup_, stage_params_, music, t);
+    hud_visible_ = true;
+    if (img.cacheKey() == hud_uploaded_key_ && hud_texture_->pixelSize() == img.size())
+        return nullptr;
+    if (hud_texture_->pixelSize() != img.size()) {
+        delete hud_texture_;
+        hud_texture_ = rhi_->newTexture(QRhiTexture::RGBA8, img.size(), 1);
+        hud_texture_->create();
+        hud_srb_->setBindings({QRhiShaderResourceBinding::sampledTexture(
+            0, QRhiShaderResourceBinding::FragmentStage, hud_texture_, sampler_)});
+        hud_srb_->create();
+    }
+    auto* batch = rhi_->nextResourceUpdateBatch();
+    batch->uploadTexture(hud_texture_, y_up_in_ndc_ ? img.flipped(Qt::Vertical) : img);
+    hud_uploaded_key_ = img.cacheKey();
+    return batch;
+}
+
+void PreviewWidget::draw_hud(QRhiCommandBuffer* cb, const QRhiViewport& vp) {
+    if (!hud_visible_) return;
+    cb->setGraphicsPipeline(hud_pipeline_);
+    cb->setViewport(vp);
+    cb->setShaderResources(hud_srb_);
+    cb->draw(6);
+}
+
 void PreviewWidget::rebuild_composite_pipeline() {
     delete composite_pipeline_;
     composite_pipeline_ = rhi_->newGraphicsPipeline();
@@ -4086,6 +4575,14 @@ void PreviewWidget::rebuild_3d_fx_bindings() {
             3, QRhiShaderResourceBinding::FragmentStage, texture_b_, sampler_),
         QRhiShaderResourceBinding::sampledTexture(
             4, QRhiShaderResourceBinding::FragmentStage, vor_map_a_, vor_map_sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            5, QRhiShaderResourceBinding::FragmentStage, lut_texture_, sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            6, QRhiShaderResourceBinding::FragmentStage, layer_texture_[0], sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            7, QRhiShaderResourceBinding::FragmentStage, layer_texture_[1], sampler_),
+        QRhiShaderResourceBinding::sampledTexture(
+            8, QRhiShaderResourceBinding::FragmentStage, depth_texture_, sampler_),
     });
     bindings_3d_fx_->create();
 }
@@ -4185,6 +4682,7 @@ void PreviewWidget::update_2d_params(const EffectParams& params) {
     ubo_data_.bleed_ink = params.bleed_ink;
     ubo_data_.bleed_phase = params.bleed_phase;
     request_frame();
+    pack_compositing(params);
 }
 
 } // namespace kaos::reactor

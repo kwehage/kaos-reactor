@@ -1,0 +1,63 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "splat_sort_common.glsl"
+// Stable scatter of one block. Each chunk of 256 keys ranks itself with a scan of
+// one-hot digit counts, packed as 16 lanes of 16 bits in two uvec4s per thread.
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly  buffer KeysIn  { uint keys_in[]; };
+layout(std430, binding = 2) readonly  buffer ValsIn  { uint vals_in[]; };
+layout(std430, binding = 3) writeonly buffer KeysOut { uint keys_out[]; };
+layout(std430, binding = 4) writeonly buffer ValsOut { uint vals_out[]; };
+layout(std430, binding = 5) readonly  buffer Hist    { uint hist[]; };
+
+shared uint  s_base[kRadix];
+shared uvec4 s_lo[256];   // digits 0–7
+shared uvec4 s_hi[256];   // digits 8–15
+
+uint lane(uvec4 lo, uvec4 hi, uint d) {
+    uint w    = (d >> 1) & 3u;
+    uint word = d < 8u ? lo[w] : hi[w];
+    return (word >> ((d & 1u) * 16u)) & 0xFFFFu;
+}
+
+void main() {
+    uint lid   = gl_LocalInvocationID.x;
+    uint block = gl_WorkGroupID.x;
+    if (lid < kRadix) s_base[lid] = hist[lid * s.blocks + block];
+    barrier();
+
+    for (uint c = 0u; c < kSortChunks; ++c) {
+        uint idx   = block * kSortBlock + c * kSortThreads + lid;
+        bool valid = idx < s.count;
+        uint key   = valid ? keys_in[idx] : 0u;
+        uint val   = valid ? vals_in[idx] : 0u;
+        uint d     = (key >> s.shift) & 15u;
+
+        uvec4 lo = uvec4(0u), hi = uvec4(0u);
+        if (valid) {
+            uint bit = 1u << ((d & 1u) * 16u);
+            uint w   = (d >> 1) & 3u;
+            if (d < 8u) lo[w] = bit; else hi[w] = bit;
+        }
+        s_lo[lid] = lo;
+        s_hi[lid] = hi;
+        barrier();
+        for (uint off = 1u; off < 256u; off <<= 1) {
+            uvec4 plo = lid >= off ? s_lo[lid - off] : uvec4(0u);
+            uvec4 phi = lid >= off ? s_hi[lid - off] : uvec4(0u);
+            barrier();
+            s_lo[lid] += plo;
+            s_hi[lid] += phi;
+            barrier();
+        }
+        if (valid) {
+            uint rank = lane(s_lo[lid], s_hi[lid], d) - 1u;   // inclusive count - self
+            uint dest = s_base[d] + rank;
+            keys_out[dest] = key;
+            vals_out[dest] = val;
+        }
+        barrier();
+        if (lid < kRadix) s_base[lid] += lane(s_lo[255], s_hi[255], lid);
+        barrier();
+    }
+}

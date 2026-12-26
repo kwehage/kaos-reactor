@@ -27,6 +27,8 @@
 #include <QMediaPlayer>
 #include <QCheckBox>
 #include <QFileDialog>
+#include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QImage>
@@ -44,6 +46,7 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QStatusBar>
+#include <QColor>
 #include <QVBoxLayout>
 #include <QVideoFrame>
 #include <QVideoSink>
@@ -78,6 +81,7 @@ constexpr int kAssetMesh        = 0;   // loaded .gltf/.glb/.obj
 constexpr int kAssetPrim        = 1;   // built-in primitive (sphere)
 constexpr int kAssetParticle    = 2;   // particle effect instance
 constexpr int kAssetEnvironment = 3;   // sky / cloud / floor environment
+constexpr int kAssetSplat       = 4;   // Gaussian splat scene (.ply / .splat)
 
 constexpr std::array<const char*, 29> kParticleModeNames = {
     "Dust", "Lorenz", "Plasma", "Gravity Wells",
@@ -227,6 +231,10 @@ App::App(QWidget* parent) : QMainWindow(parent) {
     scene_watcher_ = new QFutureWatcher<Scene3D>(this);
     connect(scene_watcher_, &QFutureWatcher<Scene3D>::finished,
             this, &App::on_scene_loaded);
+
+    splat_watcher_ = new QFutureWatcher<std::shared_ptr<SplatCloud>>(this);
+    connect(splat_watcher_, &QFutureWatcher<std::shared_ptr<SplatCloud>>::finished,
+            this, &App::on_splat_loaded);
 
     soundtrack_watcher_ = new QFutureWatcher<SoundtrackJob>(this);
     connect(soundtrack_watcher_, &QFutureWatcher<SoundtrackJob>::finished,
@@ -462,6 +470,7 @@ void App::build_menu() {
     auto* edit_menu    = menuBar()->addMenu("&Edit");
     auto* prefs_action = edit_menu->addAction("Preferences...");
     connect(prefs_action, &QAction::triggered, this, &App::show_preferences);
+    build_depth_menu();
 }
 
 void App::build_layout() {
@@ -740,6 +749,8 @@ void App::build_layout() {
                 media_settings_.erase(path);
                 if (pan_zoom_edit_path_ == path) pan_zoom_edit_path_.clear();
                 if (media_timeline_) media_timeline_->remove_clips_for_path(path);
+                for (MediaTimelineWidget* l : layer_lane_)
+                    if (l) l->remove_clips_for_path(path);
                 delete media_browser_->takeItem(media_browser_->row(item));
 
                 if (media_library_count() == 0) {
@@ -1039,7 +1050,7 @@ void App::build_layout() {
         {
             auto* asset_drop = new MediaDropFilter(asset_browser_,
                 [this](const QString& path) {
-                    static const QSet<QString> asset_exts{"gltf", "glb", "obj"};
+                    static const QSet<QString> asset_exts{"gltf", "glb", "obj", "ply", "splat", "spz"};
                     if (asset_exts.contains(QFileInfo(path).suffix().toLower()))
                         load_3d_asset(path);
                 });
@@ -1291,6 +1302,8 @@ void App::build_layout() {
                 t.roll  = live_roll_;
                 t.scale = live_scale_;
                 preview_widget_->set_object_transform(t);
+                auto splat = splat_assets_.find(selected_object_id_);
+                if (splat != splat_assets_.end()) splat->second.transform = t;
             };
 
             auto push_material = [this]() {
@@ -1390,7 +1403,14 @@ void App::build_layout() {
                 });
             }
 
-            sub_hdr(dl, "SHADING");
+            // Shading and material apply to meshes only; splat scenes hide them.
+            mesh_only_detail_ = new QWidget();
+            auto* mesh_vl = new QVBoxLayout(mesh_only_detail_);
+            mesh_vl->setContentsMargins(0, 0, 0, 0);
+            mesh_vl->setSpacing(4);
+            dl->addWidget(mesh_only_detail_);
+
+            sub_hdr(mesh_vl, "SHADING");
             {
                 auto* row = new QWidget();
                 auto* rl  = new QHBoxLayout(row);
@@ -1407,14 +1427,14 @@ void App::build_layout() {
                     preview_widget_->set_mesh_flat_shading(selected_object_id_, idx == 1);
                 });
                 rl->addWidget(mesh_shading_combo_, 1);
-                dl->addWidget(row);
+                mesh_vl->addWidget(row);
             }
 
-            sub_hdr(dl, "MATERIAL");
+            sub_hdr(mesh_vl, "MATERIAL");
             mesh_list_ = new QListWidget;
             mesh_list_->setMaximumHeight(72);
             mesh_list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-            dl->addWidget(mesh_list_);
+            mesh_vl->addWidget(mesh_list_);
             // Material albedo — color swatch replaces separate R/G/B sliders.
             {
                 auto* row = new QWidget();
@@ -1459,10 +1479,10 @@ void App::build_layout() {
                 });
                 rl->addWidget(mat_color_swatch_, 1);
                 rl->addWidget(auto_cb);
-                dl->addWidget(row);
+                mesh_vl->addWidget(row);
             }
             {
-                auto [s, _] = add_auto_row(dl, "Metallic", 0, 100, 20, "Asset: Metallic",
+                auto [s, _] = add_auto_row(mesh_vl, "Metallic", 0, 100, 20, "Asset: Metallic",
                     [this, push_material](float v) {
                         live_mat_metallic_ = v; push_material();
                     }, 1.0, 0, true);
@@ -1472,7 +1492,7 @@ void App::build_layout() {
                 });
             }
             {
-                auto [s, _] = add_auto_row(dl, "Roughness", 0, 100, 60, "Asset: Roughness",
+                auto [s, _] = add_auto_row(mesh_vl, "Roughness", 0, 100, 60, "Asset: Roughness",
                     [this, push_material](float v) {
                         live_mat_roughness_ = v; push_material();
                     }, 1.0, 0, true);
@@ -1502,6 +1522,50 @@ void App::build_layout() {
             push_transform();
         }
 
+        // Music settings of the selected Gaussian splat scene (under its transform).
+        splat_detail_ = new QWidget();
+        splat_detail_->setVisible(false);
+        assets_bl->addWidget(splat_detail_);
+        {
+            auto* svl = new QVBoxLayout(splat_detail_);
+            svl->setContentsMargins(0, 4, 0, 0);
+            svl->setSpacing(4);
+            sub_hdr(svl, "SPLAT MUSIC");
+            struct Row { const char* name; const char* lane; float SplatEffectParams::* field;
+                         int def; const char* tip; };
+            const Row rows[6] = {
+                {"Scale Pulse", "Splat: Scale Pulse", &SplatEffectParams::scale_pulse, 0,
+                 "The Gaussians swell with the bass and on beats."},
+                {"Opacity", "Splat: Opacity", &SplatEffectParams::opacity, 100,
+                 "Overall opacity of the scene."},
+                {"Opacity React", "Splat: Opacity React", &SplatEffectParams::opacity_react, 0,
+                 "Quiet passages fade the scene, loud ones fill it in."},
+                {"Breathing", "Splat: Breathing", &SplatEffectParams::breathing, 0,
+                 "The spectrum pushes the scene outward in shells: lows near the "
+                 "middle, highs at the edges."},
+                {"Scatter", "Splat: Scatter", &SplatEffectParams::scatter, 0,
+                 "Beats throw the Gaussians apart; they drift back between beats."},
+                {"Color Shift", "Splat: Color Shift", &SplatEffectParams::color_shift, 0,
+                 "Hue follows the brightness of the sound; beats flash it brighter."},
+            };
+            for (int i = 0; i < 6; ++i) {
+                const Row& r = rows[i];
+                auto field = r.field;
+                auto apply = [this, field](float v) {
+                    auto it = splat_assets_.find(selected_object_id_);
+                    if (it == splat_assets_.end()) return;
+                    it->second.fx.*field = v;
+                    preview_widget_->set_splat_params(it->first, it->second.fx);
+                };
+                auto [slider, cb] = add_auto_row(svl, r.name, 0, 100, r.def, r.lane, apply,
+                                                 0.01, 2);
+                slider->setToolTip(r.tip);
+                splat_sliders_[i] = slider;
+                connect(slider, &QSlider::valueChanged, this,
+                        [apply](int v) { apply(float(v) / 100.f); });
+            }
+        }
+
         // Shared remove action for both the Remove button and the Delete key.
         auto do_remove = [this, remove_btn]() {
             auto* item = asset_browser_->currentItem();
@@ -1515,7 +1579,14 @@ void App::build_layout() {
                 delete w;
             };
 
-            if (type == kAssetEnvironment) {
+            if (type == kAssetSplat) {
+                const int obj_id = item->data(Qt::UserRole + 3).toInt();
+                preview_widget_->remove_scene_object(obj_id);
+                splat_assets_.erase(obj_id);
+                if (selected_object_id_ == obj_id) selected_object_id_ = -1;
+                asset_detail_->setVisible(false);
+                splat_detail_->setVisible(false);
+            } else if (type == kAssetEnvironment) {
                 env_active_ = false;
                 env_params_.active = false;
                 preview_widget_->clear_environment();
@@ -1559,7 +1630,8 @@ void App::build_layout() {
                 for (int i = 0; i < asset_browser_->count(); ++i) {
                     auto* it = asset_browser_->item(i);
                     const int t = it->data(Qt::UserRole).toInt();
-                    if (it != item && t != kAssetParticle && t != kAssetEnvironment)
+                    if (it != item && t != kAssetParticle && t != kAssetEnvironment
+                            && t != kAssetSplat)
                         has_other_mesh = true;
                 }
                 if (!has_other_mesh) {
@@ -1592,10 +1664,22 @@ void App::build_layout() {
                         asset_detail_->setVisible(false);
                         ptl_detail_->setVisible(false);
                         env_detail_->setVisible(false);
+                        splat_detail_->setVisible(false);
                         return;
                     }
                     const int type = item->data(Qt::UserRole).toInt();
-                    if (type == kAssetParticle) {
+                    splat_detail_->setVisible(type == kAssetSplat);
+                    mesh_only_detail_->setVisible(type != kAssetSplat);
+                    if (type == kAssetSplat) {
+                        ptl_detail_->setVisible(false);
+                        env_detail_->setVisible(false);
+                        const int obj_id = item->data(Qt::UserRole + 3).toInt();
+                        selected_object_id_ = obj_id;
+                        preview_widget_->set_selected_object(obj_id);
+                        show_splat_settings(obj_id);
+                        asset_detail_->setVisible(true);
+                        asset_detail_->parentWidget()->adjustSize();
+                    } else if (type == kAssetParticle) {
                         const int idx = item->data(Qt::UserRole + 1).toInt();
                         asset_detail_->setVisible(false);
                         env_detail_->setVisible(false);
@@ -2241,6 +2325,8 @@ void App::build_layout() {
         struct FxExtraSpec {
             const char* key; const char* lbl; int lo, hi, def; float scale; bool integral;
             float EffectParams::* field; const char* tip;
+            // For a parameter that is not a plain EffectParams member (a mask's).
+            std::function<float&(EffectParams&)> ref{};
         };
         auto add_fx_extras = [&](QVBoxLayout* rows_l, QCheckBox* eff_cb, const char* group,
                                  const QString& lane_prefix,
@@ -2265,13 +2351,17 @@ void App::build_layout() {
                 row->addWidget(auto_cb);
                 rows_l->addLayout(row);
 
-                const auto  field = e.field;
+                const auto  member = e.field;
+                const std::function<float&(EffectParams&)> field = e.ref
+                    ? e.ref
+                    : std::function<float&(EffectParams&)>(
+                          [member](EffectParams& p) -> float& { return p.*member; });
                 const float scale = e.scale;
                 const int   lo = e.lo, hi = e.hi;
                 const bool  integral = e.integral;
                 connect(slider, &QSlider::valueChanged, this, [this, field, scale, auto_cb](int v) {
                     if (auto_cb->isChecked()) return;
-                    effect_params_.*field = v * scale;
+                    field(effect_params_) = v * scale;
                     update_time_label(static_cast<int>(media_player_->position()));
                 });
                 auto* lane = new AutomationLaneWidget(lane_prefix + ": " + e.lbl,
@@ -2285,13 +2375,13 @@ void App::build_layout() {
                     [this, field, scale, lo, hi, integral](float v) {
                         float raw = float(lo) + std::clamp(v, 0.f, 1.f) * float(hi - lo);
                         if (integral) raw = std::round(raw);
-                        effect_params_.*field = raw * scale;
+                        field(effect_params_) = raw * scale;
                     }});
                 connect(auto_cb, &QCheckBox::toggled, this,
                         [this, lane, slider, eff_cb, field, scale](bool on) {
                             lane->setVisible(on && eff_cb->isChecked());
                             slider->setEnabled(!on);
-                            if (!on) effect_params_.*field = slider->value() * scale;
+                            if (!on) field(effect_params_) = slider->value() * scale;
                             update_time_label(static_cast<int>(media_player_->position()));
                         });
                 connect(eff_cb, &QCheckBox::toggled, lane, [lane, auto_cb](bool on) {
@@ -3558,6 +3648,650 @@ void App::build_layout() {
             effect_panels[FX_BLEED] = panel;
         }
 
+        // ── Masks: shapes that limit any effect, colour the Gradient Map, or glow ──
+        {
+            auto* cb = new QCheckBox("Masks");
+            cb->setChecked(false);
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            cb->setToolTip("Shapes that any effect can be limited to (its Mask row), that the "
+                           "Gradient Map can colour by, and that Mask Glow draws a halo around.");
+            masks_cb_ = cb;
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+
+            auto add_combo = [&](QVBoxLayout* l, const char* lbl, QStringList items, int def,
+                                 const char* tip) {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel(lbl);
+                label->setFixedWidth(72);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* combo = new QComboBox();
+                combo->addItems(items);
+                combo->setCurrentIndex(def);
+                combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+                combo->setToolTip(tip);
+                row->addWidget(label);
+                row->addWidget(combo, 1);
+                l->addLayout(row);
+                return combo;
+            };
+
+            mask_view_combo_ = add_combo(rows_l, "Show", {"Off", "Mask 1", "Mask 2", "Mask 3"}, 0,
+                "Shows a mask over the dimmed picture while setting it up.");
+            connect(mask_view_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                effect_params_.mask_view = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+
+            static const char* const kMaskGroups[kMaskCount] = {"mask1", "mask2", "mask3"};
+            for (int m = 0; m < kMaskCount; ++m) {
+                auto* head = new QLabel(QString("Mask %1").arg(m + 1));
+                head->setStyleSheet("color: #888; font-size: 10px; font-weight: bold; padding-top: 4px;");
+                rows_l->addWidget(head);
+                QComboBox* shape = add_combo(rows_l, "Shape",
+                    {"Off", "Portal", "Circle", "Ring", "Luma Key", "Image Edges", "Frame Edge",
+                     "Luma Depth", "Model Depth"}, 0,
+                    "Portal: a circle whose rim flows with noise, an organic opening.\n"
+                    "Circle, Ring: plain shapes.\nLuma Key: the picture's brightness between Luma "
+                    "Low and Luma High.\nImage Edges: the picture's own outlines.\nFrame Edge: a "
+                    "border around the frame.\nLuma Depth: a pseudo-depth from the brightness smoothed "
+                    "over a wide area, near at Luma Low and far at Luma High (fog and haze are "
+                    "brighter with distance; Invert for dark distances). Softness widens the "
+                    "smoothing. As a Gradient Map source it colours by depth.\nModel Depth: depth from "
+                    "the Depth Anything model, computed once per clip (Depth > Compute Model "
+                    "Depth), near at Luma Low and far at Luma High.");
+                mask_shape_combo_[m] = shape;
+                connect(shape, &QComboBox::currentIndexChanged, this, [this, m](int i) {
+                    effect_params_.masks[m].shape = float(i);
+                    if (i == kMaskModelDepth) {
+                        depth_shown_.clear();
+                        update_media_display(media_display_s_, false);
+                    }
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+                const QString lane = QString("Mask %1").arg(m + 1);
+                auto ref = [m](float MaskParams::* f) {
+                    return std::function<float&(EffectParams&)>(
+                        [m, f](EffectParams& p) -> float& { return p.masks[m].*f; });
+                };
+                add_fx_extras(rows_l, cb, kMaskGroups[m], lane, {
+                    {"x", "Centre X", 0, 100, 50, 0.01f, false, nullptr,
+                     "Centre, from the left of the frame.", ref(&MaskParams::cx)},
+                    {"y", "Centre Y", 0, 100, 50, 0.01f, false, nullptr,
+                     "Centre, from the top of the frame.", ref(&MaskParams::cy)},
+                    {"radius", "Radius", 0, 100, 30, 0.01f, false, nullptr,
+                     "Size of the portal, circle or ring, as a fraction of the frame height.",
+                     ref(&MaskParams::radius)},
+                    {"width", "Width", 0, 100, 8, 0.01f, false, nullptr,
+                     "Ring and border width; for Image Edges, how strong an edge must be.",
+                     ref(&MaskParams::width)},
+                    {"softness", "Softness", 0, 100, 4, 0.01f, false, nullptr,
+                     "How soft the mask's edge is.", ref(&MaskParams::softness)},
+                    {"noise", "Noise", 0, 100, 40, 0.01f, false, nullptr,
+                     "Portal: how far the flowing noise pushes the rim in and out.",
+                     ref(&MaskParams::noise)},
+                    {"scale", "Lobes", 0, 100, 40, 0.01f, false, nullptr,
+                     "Portal: low = a few big lobes, high = many fine ones.",
+                     ref(&MaskParams::noise_scale)},
+                    {"speed", "Flow", 0, 100, 30, 0.01f, false, nullptr,
+                     "Portal: how fast the noise flows around the rim; it speeds up with the music.",
+                     ref(&MaskParams::speed)},
+                    {"react", "React", 0, 100, 50, 0.01f, false, nullptr,
+                     "How much the bass swells the shape and beats pulse it (and open the luma "
+                     "key, and flare the glow).", ref(&MaskParams::react)},
+                    {"low", "Luma Low", 0, 100, 55, 0.01f, false, nullptr,
+                     "Luma Key: the darkest brightness inside the mask.", ref(&MaskParams::luma_lo)},
+                    {"high", "Luma High", 0, 100, 100, 0.01f, false, nullptr,
+                     "Luma Key: the brightest brightness inside the mask.", ref(&MaskParams::luma_hi)},
+                    {"glow", "Glow", 0, 100, 60, 0.01f, false, nullptr,
+                     "Mask Glow: halo strength.", ref(&MaskParams::glow)},
+                    {"glow_width", "Glow Reach", 0, 100, 30, 0.01f, false, nullptr,
+                     "Mask Glow: how far the halo reaches.", ref(&MaskParams::glow_width)},
+                    {"fringe", "Fringe", 0, 100, 50, 0.01f, false, nullptr,
+                     "Mask Glow: chromatic, iridescent fringe; each colour sees the edge "
+                     "slightly shifted and the hue drifts around the rim.", ref(&MaskParams::fringe)},
+                    {"hue", "Glow Hue", 0, 100, 7, 0.01f, false, nullptr,
+                     "Mask Glow: colour of the halo.", ref(&MaskParams::glow_hue)},
+                    {"sat", "Glow Sat", 0, 100, 80, 0.01f, false, nullptr,
+                     "Mask Glow: saturation of the halo (0 = white).", ref(&MaskParams::glow_sat)},
+                });
+                FxExtra& sp = find_extra(kMaskGroups[m], "speed");
+                mask_spin_[m].speed_slider = sp.slider;
+                mask_spin_[m].speed_auto   = sp.auto_cb;
+                mask_spin_[m].speed_lane   = sp.lane;
+            }
+
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            parameter_layout->addWidget(panel);
+        }
+
+        // ── Layers: image or video clips on their own lanes, over the main media ──
+        {
+            auto* cb = new QCheckBox("Layers");
+            cb->setChecked(false);
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            layers_cb_ = cb;
+            cb->setToolTip("Overlay layers: drop images or videos on a layer's lane below the "
+                           "media lane. Each layer has its own framing, mask, blend mode and "
+                           "opacity.");
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+
+            auto add_combo = [&](QVBoxLayout* l, const char* lbl, QStringList items, int def,
+                                 const char* tip) {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel(lbl);
+                label->setFixedWidth(72);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* combo = new QComboBox();
+                combo->addItems(items);
+                combo->setCurrentIndex(def);
+                combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+                combo->setToolTip(tip);
+                row->addWidget(label);
+                row->addWidget(combo, 1);
+                l->addLayout(row);
+                return combo;
+            };
+            const auto refresh = [this]() {
+                update_time_label(static_cast<int>(media_player_->position()));
+            };
+
+            static const char* const kLayerGroups[kOverlayLayers] = {"layer1", "layer2"};
+            for (int i = 0; i < kOverlayLayers; ++i) {
+                auto* on = new QCheckBox(QString("Layer %1").arg(i + 1));
+                on->setStyleSheet("QCheckBox { color: #bbb; font-size: 11px; font-weight: bold; "
+                                  "padding-top: 4px; }");
+                on->setToolTip("Shows this layer's lane. Drop images or videos on it.");
+                layer_cb_[i] = on;
+                rows_l->addWidget(on);
+                connect(on, &QCheckBox::toggled, this, [this, i, refresh](bool v) {
+                    effect_params_.layers[i].enabled = v ? 1.f : 0.f;
+                    if (layer_lane_[i]) layer_lane_[i]->setVisible(v);
+                    refresh();
+                });
+
+                QComboBox* place = add_combo(rows_l, "Place", {"Below Effects", "Over Effects"}, 0,
+                    "Below Effects: the layer joins the picture before the warps and colour "
+                    "effects, so they apply to it.\nOver Effects: drawn over the warps and colour "
+                    "effects; Datamosh and the other stage effects still apply to it.");
+                layer_place_combo_[i] = place;
+                connect(place, &QComboBox::currentIndexChanged, this, [this, i, refresh](int v) {
+                    effect_params_.layers[i].over = float(v);
+                    refresh();
+                });
+                QComboBox* fit = add_combo(rows_l, "Fit", {"Fill", "Fit"}, 0,
+                    "Fill: the layer covers the frame at zoom 100.\nFit: all of it shows.");
+                layer_fit_combo_[i] = fit;
+                connect(fit, &QComboBox::currentIndexChanged, this, [this, i, refresh](int v) {
+                    effect_params_.layers[i].fit = float(v);
+                    refresh();
+                });
+                QComboBox* blend = add_combo(rows_l, "Blend", BlendModeNames(), 0,
+                    "How the layer combines with the picture under it. Screen drops a dark "
+                    "background (fire, smoke, light leaks).");
+                layer_blend_combo_[i] = blend;
+                connect(blend, &QComboBox::currentIndexChanged, this, [this, i, refresh](int v) {
+                    effect_params_.layers[i].blend = float(v);
+                    refresh();
+                });
+
+                auto* mrow = new QHBoxLayout();
+                auto* mlabel = new QLabel("Mask");
+                mlabel->setFixedWidth(72);
+                mlabel->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* mask = new QComboBox();
+                mask->addItems({"None", "Mask 1", "Mask 2", "Mask 3"});
+                mask->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+                mask->setToolTip("Shows the layer only inside this mask (see Masks).");
+                auto* inv = new QCheckBox("Invert");
+                inv->setStyleSheet("QCheckBox { color: #aaa; font-size: 10px; }");
+                inv->setToolTip("Shows the layer outside the mask instead.");
+                mrow->addWidget(mlabel);
+                mrow->addWidget(mask, 1);
+                mrow->addWidget(inv);
+                rows_l->addLayout(mrow);
+                layer_mask_combo_[i] = mask;
+                layer_invert_cb_[i]  = inv;
+                connect(mask, &QComboBox::currentIndexChanged, this, [this, i, refresh](int v) {
+                    effect_params_.layers[i].mask = float(v);
+                    refresh();
+                });
+                connect(inv, &QCheckBox::toggled, this, [this, i, refresh](bool v) {
+                    effect_params_.layers[i].mask_invert = v ? 1.f : 0.f;
+                    refresh();
+                });
+
+                const QString lane = QString("Layer %1").arg(i + 1);
+                auto ref = [i](float LayerParams::* f) {
+                    return std::function<float&(EffectParams&)>(
+                        [i, f](EffectParams& p) -> float& { return p.layers[i].*f; });
+                };
+                add_fx_extras(rows_l, on, kLayerGroups[i], lane, {
+                    {"x", "Centre X", -50, 150, 50, 0.01f, false, nullptr,
+                     "Where the layer's centre sits, from the left of the frame.",
+                     ref(&LayerParams::x)},
+                    {"y", "Centre Y", -50, 150, 50, 0.01f, false, nullptr,
+                     "Where the layer's centre sits, from the top of the frame.",
+                     ref(&LayerParams::y)},
+                    {"zoom", "Zoom", 5, 400, 100, 0.01f, false, nullptr,
+                     "Size of the layer; 100 = filling (or fitting) the frame.",
+                     ref(&LayerParams::zoom)},
+                    {"rotate", "Rotate", -180, 180, 0, 1.f, false, nullptr,
+                     "Rotation, in degrees.", ref(&LayerParams::rotate)},
+                    {"spin", "Spin", -100, 100, 0, 0.01f, false, nullptr,
+                     "Turns the layer continuously, faster with louder music and on beats.",
+                     ref(&LayerParams::spin)},
+                    {"opacity", "Opacity", 0, 100, 100, 0.01f, false, nullptr,
+                     "How much of the layer shows.", ref(&LayerParams::opacity)},
+                    {"react", "React", 0, 100, 0, 0.01f, false, nullptr,
+                     "How much the bass and beats pulse the layer's opacity and size.",
+                     ref(&LayerParams::react)},
+                });
+                FxExtra& sp = find_extra(kLayerGroups[i], "spin");
+                layer_spin_[i].speed_slider = sp.slider;
+                layer_spin_[i].speed_auto   = sp.auto_cb;
+                layer_spin_[i].speed_lane   = sp.lane;
+            }
+
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            parameter_layout->addWidget(panel);
+        }
+
+        // ── HUD: monospace text, readouts, "+" marks and frame lines over everything ──
+        {
+            auto* cb = new QCheckBox("HUD");
+            cb->setChecked(false);
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            cb->setToolTip("A heads-up display over the finished picture (and in exports): text "
+                           "that types itself out, time and level readouts, \"+\" marks and "
+                           "frame corners, flickering with the beat.");
+            hud_cb_ = cb;
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+            const auto push = [this]() {
+                ++hud_setup_.revision;
+                preview_widget_->set_hud(hud_setup_);
+                update_time_label(static_cast<int>(media_player_->position()));
+            };
+            connect(cb, &QCheckBox::toggled, this, [this, push](bool on) {
+                hud_setup_.enabled = on;
+                push();
+            });
+
+            hud_text_edit_ = new QPlainTextEdit();
+            hud_text_edit_->setPlainText(DefaultHudText());
+            hud_setup_.text = DefaultHudText();
+            hud_text_edit_->setFixedHeight(96);
+            hud_text_edit_->setStyleSheet(
+                "QPlainTextEdit { color:#ccc; background:#151515; font-family: monospace; "
+                "font-size:10px; }");
+            hud_text_edit_->setToolTip("The text block, typed out line by line.");
+            rows_l->addWidget(hud_text_edit_);
+            connect(hud_text_edit_, &QPlainTextEdit::textChanged, this, [this, push]() {
+                hud_setup_.text = hud_text_edit_->toPlainText();
+                push();
+            });
+
+            auto* toggles = new QHBoxLayout();
+            const auto toggle = [&](const char* name, bool HudSetup::* field, const char* tip) {
+                auto* t = new QCheckBox(name);
+                t->setChecked(hud_setup_.*field);
+                t->setStyleSheet("QCheckBox { color: #aaa; font-size: 10px; }");
+                t->setToolTip(tip);
+                toggles->addWidget(t);
+                connect(t, &QCheckBox::toggled, this, [this, field, push](bool v) {
+                    hud_setup_.*field = v;
+                    push();
+                });
+                return t;
+            };
+            hud_marks_cb_    = toggle("Marks", &HudSetup::marks, "\"+\" marks, in the corners or a grid.");
+            hud_frame_cb_    = toggle("Frame", &HudSetup::frame, "Corner brackets.");
+            hud_lines_cb_    = toggle("Lines", &HudSetup::lines, "Rules beside and under the text.");
+            hud_readouts_cb_ = toggle("Readouts", &HudSetup::readouts,
+                                      "Time code, level bars and the beat count under the text.");
+            rows_l->addLayout(toggles);
+
+            add_fx_extras(rows_l, cb, "hud", "HUD", {
+                {"opacity", "Opacity", 0, 100, 85, 0.01f, false, &EffectParams::hud_opacity,
+                 "How strongly the HUD shows."},
+                {"size", "Text Size", 0, 100, 30, 0.01f, false, &EffectParams::hud_size,
+                 "Size of the text."},
+                {"x", "Text X", 0, 100, 6, 0.01f, false, &EffectParams::hud_x,
+                 "Where the text block starts, from the left."},
+                {"y", "Text Y", 0, 100, 14, 0.01f, false, &EffectParams::hud_y,
+                 "Where the text block starts, from the top."},
+                {"typing", "Typing", 0, 100, 40, 0.01f, false, &EffectParams::hud_typing,
+                 "How fast the text types itself out (then it waits and starts again)."},
+                {"flicker", "Flicker", 0, 100, 30, 0.01f, false, &EffectParams::hud_flicker,
+                 "How often the HUD dims or drops out for a frame; more on the beat."},
+                {"react", "Music", 0, 100, 50, 0.01f, false, &EffectParams::hud_react,
+                 "How much beats flash the HUD and shove lines of text sideways."},
+                {"grid", "Grid", 0, 100, 0, 0.01f, false, &EffectParams::hud_grid,
+                 "0: \"+\" marks in the corners only; higher: a grid of them."},
+            });
+
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            parameter_layout->addWidget(panel);
+        }
+
+        // A colour effect with Intensity and Feedback rows; returns its rows layout
+        // for more controls.
+        auto make_color_effect = [&](int fx, const char* name, float EffectParams::* int_fld,
+                                     float EffectParams::* fb_fld, const char* tip) -> QVBoxLayout* {
+            auto* cb = new QCheckBox(name);
+            cb->setChecked(false);
+            cb->setToolTip(tip);
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            auto slider_row = [&](const char* lbl, int def, QCheckBox** out_auto) {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel(lbl);
+                label->setFixedWidth(72);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* slider = new QSlider(Qt::Horizontal);
+                slider->setRange(0, 100);
+                slider->setValue(def);
+                slider->setStyleSheet(slider_style);
+                auto* auto_cb = new QCheckBox("Auto");
+                auto_cb->setStyleSheet(
+                    "QCheckBox { color: #555; font-size: 9px; }"
+                    "QCheckBox::indicator { width: 10px; height: 10px; }");
+                auto_cb->setFixedWidth(46);
+                row->addWidget(label);
+                row->addWidget(slider);
+                row->addWidget(auto_cb);
+                rows_l->addLayout(row);
+                *out_auto = auto_cb;
+                return slider;
+            };
+            QCheckBox *int_au = nullptr, *fb_au = nullptr;
+            QSlider* int_sl = slider_row("Intensity", 100, &int_au);
+            QSlider* fb_sl  = slider_row("Feedback", 0, &fb_au);
+            auto* int_lane = make_lane(name, int_fld, cb);
+            auto* fb_lane  = make_lane(QString("%1 Feedback").arg(name), fb_fld, cb);
+            effect_widgets_[fx] = {cb, int_sl, int_au, int_lane, fb_sl, fb_au, fb_lane,
+                                   nullptr, nullptr, nullptr};
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+            connect(cb, &QCheckBox::toggled, this,
+                [this, int_sl, int_au, int_lane, fb_sl, fb_au, fb_lane, int_fld, fb_fld](bool on) {
+                    int_lane->setVisible(on && int_au->isChecked());
+                    fb_lane->setVisible(on && fb_au->isChecked());
+                    if (!on) {
+                        effect_params_.*int_fld = 0.f;
+                        effect_params_.*fb_fld  = 0.f;
+                    } else {
+                        if (!int_au->isChecked()) effect_params_.*int_fld = int_sl->value() / 100.f;
+                        if (!fb_au->isChecked())  effect_params_.*fb_fld  = fb_sl->value() / 100.f;
+                    }
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+            connect(int_sl, &QSlider::valueChanged, this, [this, cb, int_sl, int_au, int_fld](int) {
+                if (cb->isChecked() && !int_au->isChecked()) {
+                    effect_params_.*int_fld = int_sl->value() / 100.f;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                }
+            });
+            connect(fb_sl, &QSlider::valueChanged, this, [this, cb, fb_sl, fb_au, fb_fld](int) {
+                if (cb->isChecked() && !fb_au->isChecked()) {
+                    effect_params_.*fb_fld = fb_sl->value() / 100.f;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                }
+            });
+            connect(int_au, &QCheckBox::toggled, this, [this, int_lane, int_sl, cb, int_fld](bool on) {
+                int_lane->setVisible(on && cb->isChecked());
+                int_sl->setEnabled(!on);
+                if (!on && cb->isChecked()) effect_params_.*int_fld = int_sl->value() / 100.f;
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            connect(fb_au, &QCheckBox::toggled, this, [this, fb_lane, fb_sl, cb, fb_fld](bool on) {
+                fb_lane->setVisible(on && cb->isChecked());
+                fb_sl->setEnabled(!on);
+                if (!on && cb->isChecked()) effect_params_.*fb_fld = fb_sl->value() / 100.f;
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            effect_panels[fx] = panel;
+            return rows_l;
+        };
+        auto small_combo = [&](QVBoxLayout* l, const char* lbl, QStringList items, int def,
+                               const char* tip) {
+            auto* row = new QHBoxLayout();
+            auto* label = new QLabel(lbl);
+            label->setFixedWidth(72);
+            label->setStyleSheet("color: #aaa; font-size: 11px;");
+            auto* combo = new QComboBox();
+            combo->addItems(items);
+            combo->setCurrentIndex(def);
+            combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+            combo->setToolTip(tip);
+            row->addWidget(label);
+            row->addWidget(combo, 1);
+            l->addLayout(row);
+            return combo;
+        };
+
+        // ── Gradient Map ──────────────────────────────────────────────────────
+        {
+            QVBoxLayout* rows_l = make_color_effect(FX_GRADIENT_MAP, "Gradient Map",
+                &EffectParams::grad_intensity, &EffectParams::grad_feedback,
+                "Recolours the picture through a gradient: by luminance, or by the distance "
+                "from a mask's edge (hot at the edge, a heat map around a portal).");
+            QCheckBox* eff_cb = effect_widgets_[FX_GRADIENT_MAP].enabled_cb;
+            grad_preset_combo_ = small_combo(rows_l, "Gradient", GradientPresetNames(), 0,
+                "A preset gradient; Custom keeps the Stops as typed.");
+            auto* stops_row = new QHBoxLayout();
+            auto* stops_label = new QLabel("Stops");
+            stops_label->setFixedWidth(72);
+            stops_label->setStyleSheet("color: #aaa; font-size: 11px;");
+            grad_stops_edit_ = new QLineEdit();
+            grad_stops_edit_->setStyleSheet("QLineEdit { color:#ccc; font-size:11px; }");
+            grad_stops_edit_->setToolTip(
+                "Up to 8 colours, dark end first, separated by commas: #rrggbb or "
+                "#rrggbb@position (0 to 1). Without positions they are spaced evenly.");
+            stops_row->addWidget(stops_label);
+            stops_row->addWidget(grad_stops_edit_, 1);
+            rows_l->addLayout(stops_row);
+            connect(grad_preset_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                const QString stops = GradientPresetStops(i);
+                if (!stops.isEmpty()) grad_stops_edit_->setText(stops);
+            });
+            grad_stops_edit_->setText(GradientPresetStops(0));   // before connecting: no time label yet
+            ParseGradientStops(grad_stops_edit_->text(), effect_params_);
+            connect(grad_stops_edit_, &QLineEdit::textChanged, this, [this](const QString& text) {
+                ParseGradientStops(text, effect_params_);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            grad_source_combo_ = small_combo(rows_l, "Source",
+                {"Luminance", "Mask 1 Edge", "Mask 2 Edge", "Mask 3 Edge"}, 0,
+                "Luminance: dark to light picks along the gradient.\nMask Edge: the "
+                "distance from that mask's edge, hot at the edge and cooling over Spread.");
+            connect(grad_source_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                effect_params_.grad_source = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            add_fx_extras(rows_l, eff_cb, "gradient_map", "Gradient Map", {
+                {"spread", "Spread", 1, 100, 30, 0.01f, false, &EffectParams::grad_spread,
+                 "Mask Edge source: how far from the edge the gradient reaches."},
+                {"luma", "Luma", 0, 100, 30, 0.01f, false, &EffectParams::grad_luma,
+                 "Mask Edge source: how much the picture's own brightness textures it."},
+                {"cycle", "Cycle", 0, 100, 0, 0.01f, false, &EffectParams::grad_cycle_speed,
+                 "Scrolls the gradient through the picture, faster with the music."},
+                {"react", "React", 0, 100, 50, 0.01f, false, &EffectParams::grad_react,
+                 "Beats push the gradient along; the bass heats it and widens the spread."},
+            });
+            FxExtra& cy = find_extra("gradient_map", "cycle");
+            grad_spin_.speed_slider = cy.slider;
+            grad_spin_.speed_auto   = cy.auto_cb;
+            grad_spin_.speed_lane   = cy.lane;
+        }
+
+        // ── LUT ───────────────────────────────────────────────────────────────
+        {
+            QVBoxLayout* rows_l = make_color_effect(FX_LUT, "LUT",
+                &EffectParams::lut_intensity, &EffectParams::lut_feedback,
+                "A colour grade from a 3D LUT (.cube file).");
+            auto* row = new QHBoxLayout();
+            auto* load = new QPushButton("Load .cube");
+            load->setStyleSheet("QPushButton { color:#ccc; font-size:11px; }");
+            lut_label_ = new QLabel("No LUT");
+            lut_label_->setStyleSheet("color: #888; font-size: 11px;");
+            row->addWidget(load);
+            row->addWidget(lut_label_, 1);
+            rows_l->addLayout(row);
+            connect(load, &QPushButton::clicked, this, [this]() {
+                const QString path = QFileDialog::getOpenFileName(
+                    this, "Load LUT", QFileInfo(lut_path_).absolutePath(), "3D LUT (*.cube)");
+                if (!path.isEmpty()) load_lut(path);
+            });
+        }
+
+        // ── Mask Glow ─────────────────────────────────────────────────────────
+        {
+            QVBoxLayout* rows_l = make_color_effect(FX_MASK_GLOW, "Mask Glow",
+                &EffectParams::mask_glow_intensity, &EffectParams::mask_glow_feedback,
+                "A glowing halo with a chromatic, iridescent fringe around a mask's edge "
+                "(its colour, reach and fringe are set in Masks). Beats flare it.");
+            glow_mask_combo_ = small_combo(rows_l, "Mask", {"Mask 1", "Mask 2", "Mask 3"}, 0,
+                "Which mask's edge glows.");
+            connect(glow_mask_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                effect_params_.mask_glow_mask = float(i + 1);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+        }
+
+        // ── Strip Offset (warp): strips of the frame sliding sideways on the beat ──
+        {
+            QVBoxLayout* rows_l = make_color_effect(FX_SLICES, "Strip Offset",
+                &EffectParams::slice_intensity, &EffectParams::slice_feedback,
+                "Cuts the frame into strips; on each beat some of them jump sideways, "
+                "further with louder bass.");
+            slice_dir_combo_ = small_combo(rows_l, "Strips", {"Horizontal", "Vertical"}, 0,
+                "Horizontal strips slide left and right; vertical ones up and down.");
+            connect(slice_dir_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                effect_params_.slice_direction = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            add_fx_extras(rows_l, effect_widgets_[FX_SLICES].enabled_cb, "strip_offset", "Strip Offset", {
+                {"count", "Strips", 0, 100, 30, 0.01f, false, &EffectParams::slice_count,
+                 "How many strips: 4 to 64."},
+                {"react", "React", 0, 100, 70, 0.01f, false, &EffectParams::slice_react,
+                 "How much the beats and bass throw the strips."},
+            });
+        }
+
+        // ── Per-effect Mask / Blend rows ──────────────────────────────────────
+        for (int fx = 0; fx < FX_COUNT; ++fx) {
+            QWidget* panel = effect_panels[fx];
+            if (!panel || fx == FX_TRAILS) continue;
+            auto* header = panel->findChild<QCheckBox*>(QString(), Qt::FindDirectChildrenOnly);
+            auto* w = new QWidget();
+            w->setVisible(header && header->isChecked());
+            auto* l = new QVBoxLayout(w);
+            l->setContentsMargins(8, 0, 4, 4);
+            l->setSpacing(4);
+            auto* row = new QHBoxLayout();
+            auto* label = new QLabel("Mask");
+            label->setFixedWidth(72);
+            label->setStyleSheet("color: #aaa; font-size: 11px;");
+            auto* mask = new QComboBox();
+            mask->addItems({"None", "Mask 1", "Mask 2", "Mask 3"});
+            mask->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+            mask->setToolTip("Applies the effect only inside this mask (see Masks).");
+            auto* invert = new QCheckBox("Invert");
+            invert->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
+            invert->setToolTip("Applies the effect outside the mask instead.");
+            row->addWidget(label);
+            row->addWidget(mask, 1);
+            row->addWidget(invert);
+            l->addLayout(row);
+            QComboBox* blend = nullptr;
+            auto* row2 = new QHBoxLayout();
+            auto* bl = new QLabel(is_uv_warp(fx) ? "Opacity" : "Blend");
+            bl->setFixedWidth(72);
+            bl->setStyleSheet("color: #aaa; font-size: 11px;");
+            row2->addWidget(bl);
+            if (!is_uv_warp(fx)) {
+                blend = new QComboBox();
+                blend->addItems(BlendModeNames());
+                blend->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+                blend->setToolTip("How the effect's result is blended over the picture before it.");
+                row2->addWidget(blend, 1);
+            }
+            auto* opacity = new QSlider(Qt::Horizontal);
+            opacity->setRange(0, 100);
+            opacity->setValue(100);
+            opacity->setStyleSheet(slider_style);
+            opacity->setToolTip("Opacity of the effect.");
+            row2->addWidget(opacity, 1);
+            l->addLayout(row2);
+            panel->layout()->addWidget(w);
+            if (header) connect(header, &QCheckBox::toggled, w, &QWidget::setVisible);
+            fx_comp_widgets_[fx] = {mask, invert, blend, opacity};
+            connect(mask, &QComboBox::currentIndexChanged, this, [this, fx](int i) {
+                effect_params_.fx_mask[fx] = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            connect(invert, &QCheckBox::toggled, this, [this, fx](bool on) {
+                effect_params_.fx_mask_invert[fx] = on ? 1.f : 0.f;
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            if (blend)
+                connect(blend, &QComboBox::currentIndexChanged, this, [this, fx](int i) {
+                    effect_params_.fx_blend[fx] = float(i);
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+            connect(opacity, &QSlider::valueChanged, this, [this, fx](int v) {
+                effect_params_.fx_opacity[fx] = 1.f - v / 100.f;
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+        }
+
         auto* warp_heading = new QLabel("Warps");
         warp_heading->setStyleSheet(
             "color: #666; font-size: 10px; font-weight: bold; text-transform: uppercase; padding-top: 4px;");
@@ -3705,6 +4439,276 @@ void App::build_layout() {
             connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
             connect(cb, &QCheckBox::toggled, this, [this](bool on) {
                 preview_widget_->set_watercolor(on);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+        }
+
+        // ── Datamosh: the picture decoded without its keyframes ─────────────────
+        {
+            auto* cb = new QCheckBox("Datamosh");
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            cb->setToolTip("Plays the picture as a broken video: beats drop a keyframe so the old "
+                           "picture melts into the new motion, or hold a P-frame so it smears.\n"
+                           "Cuts between media items become moshed transitions.\n"
+                           "Moshes everything above it; drag it anywhere in Color or Warps.");
+            datamosh_enabled_cb_ = cb;
+
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            auto combo_row = [&](const char* lbl, QStringList items, const char* tip,
+                                 float EffectParams::* field) {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel(lbl);
+                label->setFixedWidth(72);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* combo = new QComboBox();
+                combo->addItems(items);
+                combo->setCurrentIndex(int(effect_params_.*field));
+                combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+                combo->setToolTip(tip);
+                row->addWidget(label);
+                row->addWidget(combo, 1);
+                rows_l->addLayout(row);
+                connect(combo, &QComboBox::currentIndexChanged, this, [this, field](int i) {
+                    effect_params_.*field = float(i);
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+                return combo;
+            };
+            mosh_mode_combo_ = combo_row("Mode", {"I-Frame Drop", "P-Frame Hold", "Both"},
+                "I-Frame Drop: the keyframe is lost, so the next frames' motion and changes are "
+                "painted onto the old picture, which melts into the new.\n"
+                "P-Frame Hold: one frame's motion is repeated, smearing the picture further "
+                "every frame (bloom).\nBoth: each trigger does one or the other "
+                "(with Beats + Onsets: beats drop, onsets hold).",
+                &EffectParams::mosh_mode);
+            mosh_trigger_combo_ = combo_row("Trigger",
+                {"Beats", "Onsets", "Beats + Onsets", "Cuts Only", "Hits", "Kicks", "Chugs"},
+                "What starts a mosh. Cuts Only moshes only the cuts between media items.\n"
+                "For dense music (metal), where beats and onsets fire everywhere: Hits are big "
+                "accents such as the band coming back in after a stop, Kicks are low-band "
+                "drum hits, Chugs are palm-muted low-mid riff notes.",
+                &EffectParams::mosh_trigger);
+            mosh_accent_combo_ = combo_row("Accent", {"Beats", "Kicks", "Chugs", "Kicks + Chugs"},
+                "What lurches the smear while a mosh runs (see Kick). Beats suit steady "
+                "electronic music; Kicks and Chugs follow the drums and the riff.",
+                &EffectParams::mosh_accent);
+            mosh_style_combo_ = combo_row("Transition",
+                {"Melt", "Pull Apart", "Bloom Wipe", "Block Reveal", "Glitch Cut", "Random"},
+                "How the clean picture comes back at the end of a mosh, and how a cut moves "
+                "to the next item:\nMelt: blobs of the new picture, colour bleeding in first.\n"
+                "Pull Apart: the old picture is torn outwards from a point that opens first.\n"
+                "Bloom Wipe: a held P-frame smears while the new picture wipes across.\n"
+                "Block Reveal: macroblocks refresh one by one.\n"
+                "Glitch Cut: a short burst of scrambled blocks, then the cut.",
+                &EffectParams::mosh_style);
+            mosh_length_combo_ = combo_row("Length", {"Seconds", "Beats"},
+                "Seconds: a mosh lasts Hold seconds (louder hits longer, loud passages hold it).\n"
+                "Beats: it lasts Beats beats and, with Release on Bar, its clean keyframe lands "
+                "on the next bar line.",
+                &EffectParams::mosh_length_mode);
+            {
+                auto* row = new QHBoxLayout();
+                mosh_bar_cb_ = new QCheckBox("Release on Bar");
+                mosh_bar_cb_->setChecked(effect_params_.mosh_bar > 0.5f);
+                mosh_bar_cb_->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
+                mosh_bar_cb_->setToolTip("With Length on Beats, the mosh runs on until the next "
+                                         "bar (every fourth beat), so the picture comes back on "
+                                         "a downbeat.");
+                row->addWidget(mosh_bar_cb_);
+                row->addStretch(1);
+                rows_l->addLayout(row);
+                connect(mosh_bar_cb_, &QCheckBox::toggled, this, [this](bool on) {
+                    effect_params_.mosh_bar = on ? 1.f : 0.f;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+            }
+            {
+                auto* row = new QHBoxLayout();
+                mosh_cuts_cb_ = new QCheckBox("Mosh Cuts");
+                mosh_cuts_cb_->setChecked(effect_params_.mosh_cuts > 0.5f);
+                mosh_cuts_cb_->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
+                mosh_cuts_cb_->setToolTip("Cuts between media items on the timeline (or shuffle "
+                                          "jumps) are moshed transitions instead of hard cuts.");
+                auto* refresh = new QPushButton("Refresh");
+                refresh->setStyleSheet("QPushButton { color:#ccc; font-size:11px; padding:2px 8px; }");
+                refresh->setToolTip("A clean keyframe now (preview only).");
+                row->addWidget(mosh_cuts_cb_);
+                row->addStretch(1);
+                row->addWidget(refresh);
+                rows_l->addLayout(row);
+                connect(mosh_cuts_cb_, &QCheckBox::toggled, this, [this](bool on) {
+                    effect_params_.mosh_cuts = on ? 1.f : 0.f;
+                    update_time_label(static_cast<int>(media_player_->position()));
+                });
+                connect(refresh, &QPushButton::clicked, this,
+                        [this]() { preview_widget_->refresh_datamosh(); });
+            }
+            add_fx_extras(rows_l, cb, "datamosh", "Datamosh", {
+                {"chance", "Chance", 0, 100, 70, 0.01f, false, &EffectParams::mosh_chance,
+                 "Share of beats or onsets that start a mosh. A mosh runs to its clean keyframe "
+                 "before the next one can start."},
+                {"hold", "Hold", 1, 100, 15, 0.1f, false, &EffectParams::mosh_hold,
+                 "Seconds until the clean keyframe, with Length on Seconds (louder hits last "
+                 "longer, see Music)."},
+                {"beats", "Beats", 1, 16, 4, 1.f, true, &EffectParams::mosh_beats,
+                 "Beats until the clean keyframe, with Length on Beats."},
+                {"kick", "Kick", 0, 100, 70, 0.01f, false, &EffectParams::mosh_kick,
+                 "How hard each beat lurches the smear: the vectors spike on the hit and "
+                 "settle before the next one. A held bloom pulses with the beat."},
+                {"snare", "Snare", 0, 100, 50, 0.01f, false, &EffectParams::mosh_snare,
+                 "Onsets (snares, hats) jitter the blocks apart and flash the residual."},
+                {"block", "Block", 4, 64, 16, 1.f, true, &EffectParams::mosh_block,
+                 "Macroblock size in pixels of a 1080-line picture (16 is H.264's)."},
+                {"vectors", "Vectors", 0, 300, 100, 0.01f, false, &EffectParams::mosh_vectors,
+                 "Gain on the motion vectors: above 100 the picture is dragged further than it "
+                 "moved."},
+                {"residual", "Residual", 0, 100, 15, 0.01f, false, &EffectParams::mosh_residual,
+                 "How much of the new picture's changes are painted onto the old one. 0 is pure "
+                 "motion smear; high values bring the new picture through in luma first."},
+                {"intra", "Intra", 0, 100, 20, 0.01f, false, &EffectParams::mosh_intra,
+                 "How readily blocks the motion can't predict are coded fresh, so pieces of the "
+                 "new picture pop in."},
+                {"push", "Push", 0, 200, 30, 0.01f, false, &EffectParams::mosh_push,
+                 "A vector field driven by the bass that moves the picture by itself, so still "
+                 "images mosh too."},
+                {"compression", "Compression", 0, 100, 40, 0.01f, false,
+                 &EffectParams::mosh_compression,
+                 "Quantisation: blockier luma steps and colour smeared over bigger blocks."},
+                {"reveal", "Reveal", 0, 100, 50, 0.01f, false, &EffectParams::mosh_reveal,
+                 "Share of the mosh spent bringing the clean picture back in the Transition "
+                 "style. 0 = a hard keyframe at the end."},
+                {"sustain", "Sustain", 0, 100, 30, 0.01f, false, &EffectParams::mosh_sustain,
+                 "How much loud passages (builds, drops) hold the mosh before it resolves."},
+                {"react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::mosh_react,
+                 "How much the loudness of the hit sets the mosh's length, strength and block "
+                 "size, and the bass the push."},
+            });
+
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            color_list_->add_panel(panel, FX_DATAMOSH);
+            color_list_->share_panel(FX_DATAMOSH, warp_list_);
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+            connect(cb, &QCheckBox::toggled, this, [this](bool on) {
+                preview_widget_->set_datamosh(on);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+        }
+
+        // ── Pixel Sort and Slit-Scan (stage effects, like Datamosh) ──────────────
+        const auto stage_panel = [&](const char* name, const char* tip, int fx,
+                                     QCheckBox** out_cb) {
+            auto* cb = new QCheckBox(name);
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            cb->setToolTip(tip);
+            *out_cb = cb;
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            color_list_->add_panel(panel, fx);
+            color_list_->share_panel(fx, warp_list_);
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+            return rows_l;
+        };
+        const auto stage_combo = [&](QVBoxLayout* rows_l, const char* lbl, QStringList items,
+                                     const char* tip, float EffectParams::* field) {
+            auto* row = new QHBoxLayout();
+            auto* label = new QLabel(lbl);
+            label->setFixedWidth(72);
+            label->setStyleSheet("color: #aaa; font-size: 11px;");
+            auto* combo = new QComboBox();
+            combo->addItems(items);
+            combo->setCurrentIndex(int(effect_params_.*field));
+            combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+            combo->setToolTip(tip);
+            row->addWidget(label);
+            row->addWidget(combo, 1);
+            rows_l->addLayout(row);
+            connect(combo, &QComboBox::currentIndexChanged, this, [this, field](int i) {
+                effect_params_.*field = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            return combo;
+        };
+        {
+            QVBoxLayout* rows_l = stage_panel("Pixel Sort",
+                "Sorts runs of pixels along every row or column by brightness, hue or "
+                "saturation, so they streak into smooth ramps. The bass and beats widen the "
+                "range that sorts and lengthen the runs; each beat breaks them up anew.\n"
+                "Sorts everything above it; drag it anywhere in Color or Warps.",
+                FX_PIXEL_SORT, &pixel_sort_enabled_cb_);
+            sort_dir_combo_ = stage_combo(rows_l, "Along", {"Rows", "Columns"},
+                "Rows streak sideways, columns up and down.", &EffectParams::sort_direction);
+            sort_key_combo_ = stage_combo(rows_l, "Sort By", {"Brightness", "Hue", "Saturation"},
+                "What the pixels are sorted by, and what the range below selects.",
+                &EffectParams::sort_key);
+            sort_order_combo_ = stage_combo(rows_l, "Order", {"Ascending", "Descending"},
+                "Ascending: dark to bright along the run (low to high hue or saturation).",
+                &EffectParams::sort_reverse);
+            add_fx_extras(rows_l, pixel_sort_enabled_cb_, "pixel_sort", "Pixel Sort", {
+                {"amount", "Amount", 0, 100, 100, 0.01f, false, &EffectParams::sort_amount,
+                 "How much of the sorted picture shows."},
+                {"low", "Low", 0, 100, 35, 0.01f, false, &EffectParams::sort_low,
+                 "Pixels below this (brightness, hue or saturation) stay where they are."},
+                {"high", "High", 0, 100, 100, 0.01f, false, &EffectParams::sort_high,
+                 "Pixels above this stay where they are."},
+                {"length", "Length", 0, 100, 50, 0.01f, false, &EffectParams::sort_length,
+                 "Longest run, as a share of the row or column; runs are broken at random."},
+                {"react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::sort_react,
+                 "How much the bass and beats widen the range and lengthen the runs, and "
+                 "whether each beat breaks them up anew."},
+            });
+            connect(pixel_sort_enabled_cb_, &QCheckBox::toggled, this, [this](bool on) {
+                preview_widget_->set_pixel_sort(on);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+        }
+        {
+            QVBoxLayout* rows_l = stage_panel("Slit-Scan",
+                "Time displacement: each part of the picture shows it a different time ago, so "
+                "anything that moves bends and drags across the frame. The bass and beats "
+                "deepen the delay.\nWorks on everything above it; drag it anywhere in Color "
+                "or Warps.",
+                FX_SLIT_SCAN, &slit_scan_enabled_cb_);
+            scan_mode_combo_ = stage_combo(rows_l, "Delay By",
+                {"Rows", "Columns", "Radial", "Brightness", "Waves"},
+                "Rows: the top is now and the bottom the furthest past.\nColumns: left to "
+                "right.\nRadial: the centre is now.\nBrightness: bright parts lag behind.\n"
+                "Waves: moving bands of delay.", &EffectParams::scan_mode);
+            scan_order_combo_ = stage_combo(rows_l, "Direction", {"Normal", "Reversed"},
+                "Reversed swaps which end is now.", &EffectParams::scan_reverse);
+            add_fx_extras(rows_l, slit_scan_enabled_cb_, "slit_scan", "Slit-Scan", {
+                {"amount", "Amount", 0, 100, 100, 0.01f, false, &EffectParams::scan_amount,
+                 "How much of the delayed picture shows."},
+                {"delay", "Delay", 0, 100, 50, 0.01f, false, &EffectParams::scan_delay,
+                 "How far back the far end reaches: up to a second."},
+                {"waves", "Waves", 0, 100, 30, 0.01f, false, &EffectParams::scan_waves,
+                 "Waves: how many bands."},
+                {"react", "Music", 0, 100, 50, 0.01f, false, &EffectParams::scan_react,
+                 "How much the bass and beats deepen the delay."},
+            });
+            connect(slit_scan_enabled_cb_, &QCheckBox::toggled, this, [this](bool on) {
+                preview_widget_->set_slit_scan(on);
                 update_time_label(static_cast<int>(media_player_->position()));
             });
         }
@@ -4269,6 +5273,38 @@ void App::build_layout() {
 
         connect(media_timeline_, &MediaTimelineWidget::clips_changed,
                 this, &App::on_media_clips_changed);
+
+        // Overlay layer lanes, under the media lane; shown while their layer is on.
+        for (int i = 0; i < kOverlayLayers; ++i) {
+            auto* lane = new MediaTimelineWidget();
+            lane->setFixedHeight(40);
+            lane->set_label(QString("Layer %1").arg(i + 1));
+            lane->setVisible(false);
+            layer_lane_[i] = lane;
+            auto* row = new QHBoxLayout();
+            row->setContentsMargins(0, 0, 0, 0);
+            row->setSpacing(0);
+            row->addWidget(lane);
+            auto* spacer = new QWidget();
+            spacer->setFixedWidth(sb_w);
+            row->addWidget(spacer);
+            timeline_layout->addLayout(row);
+            connect(lane, &MediaTimelineWidget::clips_changed, this, [this]() {
+                update_media_display(media_current_t() * std::max(0.f, analysis_.duration), false);
+            });
+            connect(lane, &MediaTimelineWidget::clip_dropped, this,
+                    [this, lane](const QString& path, bool is_video, float start_t) {
+                        MediaClip c = make_clip(path, is_video);
+                        c.start_t = start_t;
+                        const double timeline_ms = std::max(0.f, analysis_.duration) * 1000.0;
+                        const double len = is_video && c.native_ms > 0.f ? footage_ms(c) : 4000.0;
+                        c.duration_t = timeline_ms > 0.0
+                            ? float(std::clamp(len / timeline_ms, 0.01, std::max(0.01, 1.0 - start_t)))
+                            : std::min(0.15f, 1.f - start_t);
+                        if (timeline_ms > 0.0) lane->set_timeline_ms(timeline_ms);
+                        lane->add_clip(c);
+                    });
+        }
         connect(media_timeline_, &MediaTimelineWidget::clip_dropped, this,
                 [this](const QString& path, bool is_video, float start_t) {
                     MediaClip c = make_clip(path, is_video);
@@ -4356,6 +5392,8 @@ void App::load_audio(const QString& path) {
         if (!settings.use_audio) continue;
         settings.use_audio = false;
         if (media_timeline_) media_timeline_->apply_settings(asset, settings);
+        for (MediaTimelineWidget* l : layer_lane_)
+            if (l) l->apply_settings(asset, settings);
     }
     update_clip_settings();
     audio_path_      = path;
@@ -4385,6 +5423,8 @@ void App::on_analysis_done() {
 
 void App::show_analysis() {
     if (media_timeline_) media_timeline_->set_timeline_ms(analysis_.duration * 1000.0);
+    for (MediaTimelineWidget* l : layer_lane_)
+        if (l) l->set_timeline_ms(analysis_.duration * 1000.0);
     waveform_widget_->set_analysis(analysis_);
     preview_widget_->set_shake_track(analysis_.shake);
 
@@ -4467,6 +5507,8 @@ void App::set_clip_audio(const QString& path, bool on) {
                                  [](const auto& e) { return e.second.use_audio; });
     if (!any && soundtrack_mode_ && !audio_path_.isEmpty()) {
         media_timeline_->apply_settings(path, s);
+        for (MediaTimelineWidget* l : layer_lane_)
+            if (l) l->apply_settings(path, s);
         load_audio(audio_path_);  // back to the song the clip audio replaced
         refresh_soundtrack();     // (silence, if it could not be loaded just now)
         return;
@@ -4476,6 +5518,8 @@ void App::set_clip_audio(const QString& path, bool on) {
     const bool placed = std::any_of(clips.begin(), clips.end(),
                                     [&](const MediaClip& c) { return c.path == path; });
     media_timeline_->apply_settings(path, s);
+    for (MediaTimelineWidget* l : layer_lane_)
+        if (l) l->apply_settings(path, s);
     if (on && !soundtrack_mode_) {
         if (!placed && analysis_.duration > 0.f) {
             // Clips stretched over the whole song go back to a natural length, so
@@ -4665,6 +5709,15 @@ void App::rescale_automation(double factor) {
     for (auto& e : automation_entries_) e.widget->set_points(scaled(e.widget->points()));
     for (auto& e : auto_3d_entries_)    e.widget->set_points(scaled(e.widget->points()));
     for (auto& e : color_auto_entries_) e.lane->set_keyframes(scaled(e.lane->keyframes()));
+    for (MediaTimelineWidget* lane : layer_lane_) {
+        if (!lane || lane->clips().empty()) continue;
+        std::vector<MediaClip> clips = lane->clips();
+        for (MediaClip& c : clips) {
+            c.start_t    = float(c.start_t * factor);
+            c.duration_t = float(c.duration_t * factor);
+        }
+        lane->set_clips(std::move(clips));
+    }
     for (auto& p : particle_automation_) {
         for (auto& [label, lane] : p.scalar) lane.second = scaled(lane.second);
         for (auto& [label, lane] : p.color)  lane.second = scaled(lane.second);
@@ -4720,6 +5773,7 @@ void App::update_time_label(int ms) {
         faded.perlin_intensity       *= fade;
 
         faded.beat_env       = beat_envelope(ms / 1000.f);
+        faded.splat_scatter_env = beat_envelope(ms / 1000.f, 0.45f);
         faded.hypno_beat_env = beat_envelope(ms / 1000.f, effect_params_.hypno_decay);
         faded.tv_beat_env    = beat_envelope(ms / 1000.f, effect_params_.tv_decay);
         faded.rings_beat_env = beat_envelope(ms / 1000.f, effect_params_.rings_decay);
@@ -4729,6 +5783,9 @@ void App::update_time_label(int ms) {
         faded.melt_phase       = spin_at(ms / 1000.f, melt_spin_);
         faded.bleed_phase      = spin_at(ms / 1000.f, bleed_spin_);
         faded.hypno_phase = std::fmod(std::fmod(spin_at(ms / 1000.f, hypno_spin_), 4.f) + 4.f, 4.f);
+        set_mosh_timing(faded, ms / 1000.f);
+        set_effect_phases(faded, ms / 1000.f);
+        set_layer_state(faded, ms / 1000.f);
         preview_widget_->set_frame_data(
             analysis_.frames[analysis_.frame_for_time(ms / 1000.f)], faded);
         waveform_widget_->set_position(pos_t);
@@ -4921,6 +5978,243 @@ float App::beat_envelope(float t_seconds, float decay_s) const {
     return 0.f;
 }
 
+// The beat (or onset) most recently passed, as a frame of the analysis, so a mosh
+// fires on the same events in realtime and in export even if frames are skipped.
+int App::last_event_frame(float t_seconds, MusicEvent kind) const {
+    if (analysis_.empty() || analysis_.fps <= 0.f) return -1;
+    const int cur  = analysis_.frame_for_time(t_seconds);
+    const int stop = std::max(0, cur - int(10.f * analysis_.fps));
+    for (int i = cur; i >= stop; --i) {
+        const FrameData& f = analysis_.frames[size_t(i)];
+        const bool hit = kind == MusicEvent::kBeat  ? f.beat
+                       : kind == MusicEvent::kOnset ? f.onset
+                       : kind == MusicEvent::kKick  ? f.kick
+                       : kind == MusicEvent::kChug  ? f.chug
+                                                    : f.hit;
+        if (hit) return i;
+    }
+    return -1;
+}
+
+// Where the song is relative to its beats and onsets, for Datamosh's accents and
+// tempo-synced length. All from the analysis, so realtime and export agree.
+int App::layer_clip_at(int layer, float t_seconds, double* local_ms) const {
+    const float dur = analysis_.duration;
+    if (dur <= 0.f || !layer_lane_[layer]) return -1;
+    const ActiveMedia m = layer_lane_[layer]->media_at(std::clamp(t_seconds / dur, 0.f, 1.f));
+    // Overlapping clips on a layer cut over half way through the overlap.
+    const int idx = m.b >= 0 && m.alpha >= 0.5f ? m.b : m.a;
+    if (idx < 0) return -1;
+    const MediaClip& c = layer_lane_[layer]->clips()[size_t(idx)];
+    if (local_ms)
+        *local_ms = std::max(0.0, double(t_seconds) * 1000.0 - double(c.start_t) * dur * 1000.0);
+    return idx;
+}
+
+void App::update_layers(float t_seconds) {
+    if (!preview_widget_) return;
+    for (int i = 0; i < kOverlayLayers; ++i) {
+        double local_ms = 0.0;
+        const int idx = layer_lane_[i] && effect_params_.layers[i].enabled > 0.5f
+            ? layer_clip_at(i, t_seconds, &local_ms) : -1;
+        if (idx < 0) {
+            if (!layer_shown_key_[i].isEmpty()) {
+                preview_widget_->set_layer_image(i, QImage());
+                layer_shown_key_[i].clear();
+            }
+            continue;
+        }
+        const MediaClip& c = layer_lane_[i]->clips()[size_t(idx)];
+        if (!c.is_video) {  // a still: upload only when it changes
+            const QString key = "img:" + c.path;
+            if (layer_shown_key_[i] != key) {
+                preview_widget_->set_layer_image(i, media_full_image(c.path));
+                layer_shown_key_[i] = key;
+            }
+            continue;
+        }
+        // A video, decoded here frame by frame, so exports get exactly the frame
+        // for their time.
+        std::unique_ptr<LayerDecoder>& dec = layer_decoder_[i];
+        if (!dec) dec = std::make_unique<LayerDecoder>();
+        if (dec->path() != c.path && !dec->open(c.path)) {
+            preview_widget_->set_layer_image(i, QImage());
+            layer_shown_key_[i].clear();
+            continue;
+        }
+        const double native = dec->duration_ms();
+        const double end_ms = native > 0.0 ? std::max(1.0, native - c.trim_end_ms) : 0.0;
+        bool changed = false;
+        const QImage frame = dec->frame_at(clip_source_ms(local_ms, c.trim_ms, end_ms), &changed);
+        if (frame.isNull()) continue;
+        const QString key = "vid:" + c.path;
+        if (changed || layer_shown_key_[i] != key) {
+            preview_widget_->set_layer_image(i, frame);
+            layer_shown_key_[i] = key;
+        }
+    }
+}
+
+void App::set_layer_state(EffectParams& p, float t_seconds) const {
+    const double timeline_ms = std::max(0.f, analysis_.duration) * 1000.0;
+    for (int i = 0; i < kOverlayLayers; ++i) {
+        LayerParams& l = p.layers[i];
+        l.angle = l.rotate * float(M_PI / 180.0) + 2.5f * spin_at(t_seconds, layer_spin_[i]);
+        l.fade  = 1.f;
+        double local_ms = 0.0;
+        const int idx = layer_clip_at(i, t_seconds, &local_ms);
+        if (idx < 0) continue;
+        const MediaClip& c = layer_lane_[i]->clips()[size_t(idx)];
+        l.fade = float(fade_gain(local_ms, double(c.duration_t) * timeline_ms,
+                                 c.fade_in_ms, c.fade_out_ms));
+    }
+}
+
+void App::set_effect_phases(EffectParams& p, float t_seconds) const {
+    for (int m = 0; m < kMaskCount; ++m) p.masks[m].phase = 2.f * spin_at(t_seconds, mask_spin_[m]);
+    p.grad_cycle = 0.5f * spin_at(t_seconds, grad_spin_);
+    p.slice_seed = p.mosh_beat_count;   // the strips move anew on each beat
+}
+
+QString App::DefaultHudText() {
+    return "SOURCE   CAM_01 / LUMA\n"
+           "ROUTE    PORTAL > FIELD\n"
+           "STATE    OPEN\n"
+           "\n"
+           "SIGNAL   NOMINAL";
+}
+
+QStringList App::BlendModeNames() {
+    return {"Normal", "Screen", "Add", "Multiply", "Difference", "Overlay", "Soft Light"};
+}
+
+QStringList App::GradientPresetNames() {
+    return {"Heat Map", "Infrared", "Ember", "Ice", "Toxic", "Dusk", "Custom"};
+}
+
+QString App::GradientPresetStops(int preset) {
+    switch (preset) {
+        case 0: return "#000000@0, #2a0045@0.2, #b0101a@0.45, #ff7a00@0.65, #ffe14a@0.85, #ffffff@1";
+        case 1: return "#000033@0, #0090ff@0.3, #30ff50@0.5, #ffff00@0.7, #ff3000@0.9, #ffffff@1";
+        case 2: return "#000000@0, #3a0600@0.35, #c43a00@0.65, #ffb347@0.9, #fff2d0@1";
+        case 3: return "#00000d@0, #0d3380@0.4, #66ccff@0.75, #ffffff@1";
+        case 4: return "#000000@0, #1a6600@0.4, #99ff1a@0.75, #ffffcc@1";
+        case 5: return "#1a0033@0, #991a66@0.4, #ff6633@0.75, #ffd980@1";
+        default: return {};
+    }
+}
+
+void App::ParseGradientStops(const QString& text, EffectParams& p) {
+    struct Stop { QColor c; float pos; bool has_pos; };
+    std::vector<Stop> stops;
+    for (const QString& item : text.split(',', Qt::SkipEmptyParts)) {
+        const QStringList parts = item.trimmed().split('@');
+        const QColor c = QColor::fromString(parts[0].trimmed());
+        if (!c.isValid()) continue;
+        bool ok = false;
+        const float pos = parts.size() > 1 ? parts[1].trimmed().toFloat(&ok) : 0.f;
+        stops.push_back({c, std::clamp(pos, 0.f, 1.f), ok});
+        if (int(stops.size()) == kGradientStops) break;
+    }
+    if (stops.empty()) return;
+    const int n = int(stops.size());
+    for (int i = 0; i < n; ++i) {
+        const Stop& s = stops[size_t(i)];
+        p.grad_stops[i][0] = float(s.c.redF());
+        p.grad_stops[i][1] = float(s.c.greenF());
+        p.grad_stops[i][2] = float(s.c.blueF());
+        p.grad_stops[i][3] = s.has_pos ? s.pos : (n == 1 ? 0.f : float(i) / float(n - 1));
+        if (i > 0) p.grad_stops[i][3] = std::max(p.grad_stops[i][3], p.grad_stops[i - 1][3]);
+    }
+    p.grad_stop_count = float(n);
+}
+
+bool App::ReadCubeLut(const QString& path, std::vector<float>& rgba, int& size, QString& error) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        error = "Could not open " + path;
+        return false;
+    }
+    size = 0;
+    float lo[3] = {0.f, 0.f, 0.f}, hi[3] = {1.f, 1.f, 1.f};
+    std::vector<float> rgb;
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        if (line.isEmpty() || line.startsWith('#')) continue;
+        const QStringList f = line.split(' ', Qt::SkipEmptyParts);
+        if (f[0] == "LUT_3D_SIZE" && f.size() > 1) {
+            size = f[1].toInt();
+        } else if (f[0] == "LUT_1D_SIZE") {
+            error = "1D LUTs are not supported, only 3D (.cube with LUT_3D_SIZE).";
+            return false;
+        } else if (f[0] == "DOMAIN_MIN" && f.size() > 3) {
+            for (int i = 0; i < 3; ++i) lo[i] = f[i + 1].toFloat();
+        } else if (f[0] == "DOMAIN_MAX" && f.size() > 3) {
+            for (int i = 0; i < 3; ++i) hi[i] = f[i + 1].toFloat();
+        } else if (f.size() == 3) {
+            bool ok0 = false, ok1 = false, ok2 = false;
+            const float r = f[0].toFloat(&ok0), g = f[1].toFloat(&ok1), b = f[2].toFloat(&ok2);
+            if (ok0 && ok1 && ok2) rgb.insert(rgb.end(), {r, g, b});
+        }
+    }
+    if (size < 2 || size > 128) {
+        error = "Missing or unsupported LUT_3D_SIZE.";
+        return false;
+    }
+    const size_t count = size_t(size) * size_t(size) * size_t(size);
+    if (rgb.size() != count * 3) {
+        error = QString("Expected %1 entries, found %2.").arg(count).arg(rgb.size() / 3);
+        return false;
+    }
+    // The shader looks the table up with colours in 0..1; outputs are mapped from the
+    // file's domain to 0..1 as well.
+    rgba.resize(count * 4);
+    for (size_t i = 0; i < count; ++i) {
+        for (int c = 0; c < 3; ++c)
+            rgba[i * 4 + size_t(c)] = (rgb[i * 3 + size_t(c)] - lo[c]) / std::max(1e-6f, hi[c] - lo[c]);
+        rgba[i * 4 + 3] = 1.f;
+    }
+    return true;
+}
+
+void App::load_lut(const QString& path) {
+    std::vector<float> rgba;
+    int     size = 0;
+    QString error;
+    if (!ReadCubeLut(path, rgba, size, error)) {
+        statusBar()->showMessage("LUT: " + error);
+        return;
+    }
+    lut_path_ = path;
+    lut_label_->setText(QString("%1 (%2³)").arg(QFileInfo(path).fileName()).arg(size));
+    preview_widget_->set_lut(std::move(rgba), size);
+}
+
+void App::set_mosh_timing(EffectParams& p, float t_seconds) const {
+    p.mosh_beat_id  = float(last_event_frame(t_seconds, MusicEvent::kBeat));
+    p.mosh_onset_id = float(last_event_frame(t_seconds, MusicEvent::kOnset));
+    p.mosh_kick_id  = float(last_event_frame(t_seconds, MusicEvent::kKick));
+    p.mosh_chug_id  = float(last_event_frame(t_seconds, MusicEvent::kChug));
+    p.mosh_hit_id   = float(last_event_frame(t_seconds, MusicEvent::kHit));
+    if (analysis_.empty()) return;
+    p.mosh_kick_strength = p.mosh_kick_id >= 0.f ? analysis_.frames[size_t(p.mosh_kick_id)].kick_strength : 0.f;
+    p.mosh_chug_strength = p.mosh_chug_id >= 0.f ? analysis_.frames[size_t(p.mosh_chug_id)].chug_strength : 0.f;
+    const int cur = analysis_.frame_for_time(t_seconds);
+    int count = 0, last = -1, before = -1;
+    for (int i = 0; i <= cur; ++i) {
+        if (!analysis_.frames[size_t(i)].beat) continue;
+        ++count;
+        before = last;
+        last   = i;
+    }
+    p.mosh_frame       = float(cur);
+    p.mosh_fps         = analysis_.fps;
+    p.mosh_beat_count  = float(count);
+    p.mosh_beat_period = before >= 0 ? float(last - before) / analysis_.fps : 0.5f;
+    p.mosh_onset_strength = p.mosh_onset_id >= 0.f
+        ? analysis_.frames[size_t(p.mosh_onset_id)].spectral_flux : 0.f;
+}
+
 float App::spin_at(float t_seconds, SpinCache& c) const {
     const bool auto_on = c.speed_auto && c.speed_auto->isChecked() && c.speed_lane;
     const int  slider_v = c.speed_slider ? c.speed_slider->value() : 0;
@@ -4937,6 +6231,9 @@ float App::spin_at(float t_seconds, SpinCache& c) const {
                           + 1.2f * beat_envelope(float(i) * dt);
         spin_base_dur_ = analysis_.duration;
         hypno_spin_.n = rings_spin_.n = checker_spin_.n = melt_spin_.n = bleed_spin_.n = 0;
+        grad_spin_.n = 0;
+        for (SpinCache& m : mask_spin_) m.n = 0;
+        for (SpinCache& m : layer_spin_) m.n = 0;
     }
 
     bool stale = c.n != n || c.dur != analysis_.duration || c.auto_on != auto_on ||
@@ -5072,6 +6369,8 @@ void App::edit_settings(const std::function<void(ClipSettings&)>& edit) {
     update_clip_settings();
     edit_settle_timer_->start();
     media_timeline_->apply_settings(path, s);
+    for (MediaTimelineWidget* l : layer_lane_)
+        if (l) l->apply_settings(path, s);
 }
 
 void App::park_at(double ms) {
@@ -5189,6 +6488,7 @@ unsigned App::shuffle_rand() {
 }
 
 void App::shuffle_pick(int n) {
+    ++shuffle_cut_count_;
     int next = 0;
     if (n > 1) {
         if (shuffle_random_) {  // random, avoiding an immediate repeat
@@ -5413,11 +6713,14 @@ void App::update_media_display(float t_seconds, bool exporting) {
     if (!media_timeline_ || !preview_widget_) return;
 
     media_display_s_ = t_seconds;
+    update_layers(t_seconds);
 
     if (shuffle_enabled_) {  // shuffle bypasses the timeline entirely
+        update_model_depth(QString(), false, 0.0);
         preview_widget_->set_source_dim(0.f);
         video_seek_pending_ = true;  // re-sync when the timeline takes over again
         update_shuffle_display(t_seconds, exporting);
+        preview_widget_->set_media_cut(1000000 + shuffle_cut_count_);
         return;
     }
     if (video_player_->playbackRate() != 1.0) video_player_->setPlaybackRate(1.0);
@@ -5427,8 +6730,11 @@ void App::update_media_display(float t_seconds, bool exporting) {
     const float t   = (dur > 0.f) ? std::clamp(t_seconds / dur, 0.f, 1.f) : 0.f;
     const ActiveMedia m   = media_timeline_->media_at(t);
     const auto&       cl  = media_timeline_->clips();
+    // A crossfade counts as the cut to the incoming clip.
+    preview_widget_->set_media_cut(m.a < 0 ? -1 : m.b >= 0 ? m.b : m.a);
 
     if (m.a < 0) {  // gap → black
+        update_model_depth(QString(), false, 0.0);
         media_mode_ = MediaMode::Gap;
         apply_blend(m, 0.0);
         if (media_shown_key_ != "gap") {
@@ -5441,6 +6747,7 @@ void App::update_media_display(float t_seconds, bool exporting) {
     apply_blend(m, double(t_seconds) * 1000.0);
 
     if (m.b >= 0) {  // crossfade between two overlapping clips
+        update_model_depth(QString(), false, 0.0);   // no depth across a crossfade
         media_mode_ = MediaMode::Crossfade;
         const MediaClip& ca = cl[m.a];
         const MediaClip& cb = cl[m.b];
@@ -5464,6 +6771,7 @@ void App::update_media_display(float t_seconds, bool exporting) {
             preview_widget_->set_image(media_full_image(c.path));
             media_shown_key_ = key;
         }
+        update_model_depth(c.path, false, 0.0);
         if (!exporting) video_player_->pause();
         return;
     }
@@ -5618,6 +6926,8 @@ void App::on_video_frame(const QVideoFrame& frame) {
 
     if (media_mode_ == MediaMode::Video) {
         preview_widget_->set_image(img);
+        if (media_shown_key_.startsWith("vid:"))
+            update_model_depth(media_shown_key_.mid(4), true, double(frame.startTime()) / 1000.0);
     } else if (media_mode_ == MediaMode::Crossfade) {
         // Re-push stills so the video side updates. Must not seek from here: a
         // paused player answers every seek with a frame, which would never end.
@@ -5679,9 +6989,11 @@ void App::export_video() {
     const int crf     = export_quality_group_->checkedId();
     const int audio_k = export_audio_group_->checkedId();
 
-    QString output_path = QFileDialog::getSaveFileName(
-        this, "Export Video", QDir::homePath() + "/output.mp4",
-        "Video Files (*.mp4)", nullptr, QFileDialog::DontUseNativeDialog);
+    QString output_path = export_path_override_;
+    if (output_path.isEmpty())
+        output_path = QFileDialog::getSaveFileName(
+            this, "Export Video", QDir::homePath() + "/output.mp4",
+            "Video Files (*.mp4)", nullptr, QFileDialog::DontUseNativeDialog);
     if (output_path.isEmpty()) return;
     if (!output_path.endsWith(".mp4", Qt::CaseInsensitive))
         output_path += ".mp4";
@@ -5709,6 +7021,7 @@ void App::export_video() {
 
     preview_widget_->set_exporting(true, float(fps));
     preview_widget_->setFixedColorBufferSize(res);
+    export_camera_ = preview_widget_->camera_3d();
 
     QString enc_error;
     export_encoder_ = VideoEncoder::create({
@@ -5785,6 +7098,7 @@ void App::export_tick() {
     faded.displacement_intensity *= fade;
     faded.perlin_intensity       *= fade;
     faded.beat_env             = beat_envelope(time_s);
+    faded.splat_scatter_env    = beat_envelope(time_s, 0.45f);
     faded.hypno_beat_env       = beat_envelope(time_s, effect_params_.hypno_decay);
     faded.tv_beat_env          = beat_envelope(time_s, effect_params_.tv_decay);
     faded.rings_beat_env       = beat_envelope(time_s, effect_params_.rings_decay);
@@ -5794,9 +7108,18 @@ void App::export_tick() {
     faded.melt_phase           = spin_at(time_s, melt_spin_);
     faded.bleed_phase          = spin_at(time_s, bleed_spin_);
     faded.hypno_phase          = std::fmod(std::fmod(spin_at(time_s, hypno_spin_), 4.f) + 4.f, 4.f);
+    set_mosh_timing(faded, time_s);
+    set_effect_phases(faded, time_s);
+    set_layer_state(faded, time_s);
 
     preview_widget_->set_song_time(double(export_frame_) / double(export_fps_), false);
     preview_widget_->set_frame_data(frame, faded);
+    if (export_orbit_ != 0.f) {
+        Camera3D cam    = export_camera_;
+        cam.orientation = QQuaternion::fromAxisAndAngle(0.f, 1.f, 0.f, export_orbit_ * time_s)
+                          * cam.orientation;
+        preview_widget_->set_camera_3d(cam);
+    }
 
     if (cinematic_enabled_ && analysis_.duration > 0.f) {
         const float t    = std::clamp(time_s / analysis_.duration, 0.f, 1.f);
@@ -5863,8 +7186,32 @@ void App::export_do_grab() {
     QTimer::singleShot(2, this, &App::export_tick);
 }
 
+void App::export_when_ready(const QString& path, bool quit_after) {
+    // Waits for the song analysis and any splat loads a project started.
+    auto* poll = new QTimer(this);
+    connect(poll, &QTimer::timeout, this, [this, poll, path, quit_after]() {
+        if (analysis_watcher_->isRunning() || analysis_.empty() ||
+            splat_watcher_->isRunning() || !splat_queue_.empty())
+            return;
+        poll->deleteLater();
+        export_path_override_ = path;
+        quit_after_export_    = quit_after;
+        export_video();
+        export_path_override_.clear();
+        if (!export_encoder_ && quit_after_export_) QCoreApplication::exit(1);
+    });
+    poll->start(250);
+}
+
+void App::set_raster_shading() {
+    shading_mode_ = ShadingMode::Raster;
+    apply_shading();
+}
+
 void App::export_cleanup() {
     export_waiting_for_frame_ = false;
+    if (export_orbit_ != 0.f) preview_widget_->set_camera_3d(export_camera_);
+    if (quit_after_export_) QTimer::singleShot(0, qApp, &QCoreApplication::quit);
     preview_widget_->set_exporting(false);
     preview_widget_->setFixedColorBufferSize(QSize());
 
@@ -6036,6 +7383,12 @@ void App::do_save_project(const QString& path) {
             fx["julia_cy"] = julia_cy_slider_->value();
         }
 
+        if (const FxCompWidgets& c = fx_comp_widgets_[i]; c.mask) {
+            fx["mask"]        = c.mask->currentIndex();
+            fx["mask_invert"] = c.invert->isChecked();
+            if (c.blend) fx["blend"] = c.blend->currentIndex();
+            fx["opacity"]     = c.opacity->value();
+        }
         effects.append(fx);
     }
     root["effects"] = effects;
@@ -6088,6 +7441,38 @@ void App::do_save_project(const QString& path) {
     }
     root["particles"] = particles;
 
+    // Gaussian splat scenes, in list order, and the 3D camera that frames them.
+    {
+        QJsonArray splats;
+        for (int i = 0; i < asset_browser_->count(); ++i) {
+            auto* it = asset_browser_->item(i);
+            if (it->data(Qt::UserRole).toInt() != kAssetSplat) continue;
+            auto a = splat_assets_.find(it->data(Qt::UserRole + 3).toInt());
+            if (a == splat_assets_.end()) continue;
+            const Transform3D& t = a->second.transform;
+            const SplatEffectParams& fx = a->second.fx;
+            splats.append(QJsonObject{
+                {"path",      a->second.path},
+                {"visible",   a->second.visible},
+                {"transform", QJsonObject{
+                    {"position", QJsonArray{t.position.x(), t.position.y(), t.position.z()}},
+                    {"pitch", t.pitch}, {"yaw", t.yaw}, {"roll", t.roll}, {"scale", t.scale}}},
+                {"music", QJsonObject{
+                    {"scale_pulse", fx.scale_pulse}, {"opacity", fx.opacity},
+                    {"opacity_react", fx.opacity_react}, {"breathing", fx.breathing},
+                    {"scatter", fx.scatter}, {"color_shift", fx.color_shift}}},
+            });
+        }
+        root["splats"] = splats;
+        const Camera3D& cam = preview_widget_->camera_3d();
+        const QQuaternion& q = cam.orientation;
+        root["camera_3d"] = QJsonObject{
+            {"target", QJsonArray{cam.target.x(), cam.target.y(), cam.target.z()}},
+            {"distance", cam.distance},
+            {"orientation", QJsonArray{q.scalar(), q.x(), q.y(), q.z()}},
+        };
+    }
+
     {   // Voronoi extra controls (intensity/feedback ride the effects array above)
         QJsonObject vor;
         vor["density"] = voronoi_density_slider_ ? voronoi_density_slider_->value() : 40;
@@ -6123,6 +7508,74 @@ void App::do_save_project(const QString& path) {
         };
         root["amp_shake_setup"] = QJsonObject{{"enabled", shake_enabled_cb_->isChecked()}};
         root["watercolor_setup"] = QJsonObject{{"enabled", watercolor_enabled_cb_->isChecked()}};
+        root["datamosh_setup"] = QJsonObject{
+            {"enabled", datamosh_enabled_cb_->isChecked()},
+            {"mode",    mosh_mode_combo_->currentIndex()},
+            {"trigger", mosh_trigger_combo_->currentIndex()},
+            {"style",   mosh_style_combo_->currentIndex()},
+            {"cuts",    mosh_cuts_cb_->isChecked()},
+            {"length",  mosh_length_combo_->currentIndex()},
+            {"accent",  mosh_accent_combo_->currentIndex()},
+            {"bar",     mosh_bar_cb_->isChecked()},
+        };
+        root["pixel_sort_setup"] = QJsonObject{
+            {"enabled", pixel_sort_enabled_cb_->isChecked()},
+            {"along",   sort_dir_combo_->currentIndex()},
+            {"key",     sort_key_combo_->currentIndex()},
+            {"order",   sort_order_combo_->currentIndex()},
+        };
+        root["slit_scan_setup"] = QJsonObject{
+            {"enabled", slit_scan_enabled_cb_->isChecked()},
+            {"mode",    scan_mode_combo_->currentIndex()},
+            {"order",   scan_order_combo_->currentIndex()},
+        };
+        root["strip_offset_setup"] = QJsonObject{{"strips", slice_dir_combo_->currentIndex()}};
+        QJsonArray shapes;
+        for (QComboBox* c : mask_shape_combo_) shapes.append(c->currentIndex());
+        root["masks_setup"] = QJsonObject{
+            {"open",   masks_cb_->isChecked()},
+            {"shapes", shapes},
+            {"view",   mask_view_combo_->currentIndex()},
+        };
+        root["gradient_map_setup"] = QJsonObject{
+            {"preset", grad_preset_combo_->currentIndex()},
+            {"stops",  grad_stops_edit_->text()},
+            {"source", grad_source_combo_->currentIndex()},
+        };
+        root["lut_setup"]       = QJsonObject{{"path", lut_path_}};
+        root["mask_glow_setup"] = QJsonObject{{"mask", glow_mask_combo_->currentIndex()}};
+        QJsonArray layers;
+        for (int i = 0; i < kOverlayLayers; ++i) {
+            QJsonArray clips;
+            for (const MediaClip& c : layer_lane_[i]->clips())
+                clips.append(QJsonObject{{"path", c.path}, {"is_video", c.is_video},
+                                         {"start_t", double(c.start_t)},
+                                         {"duration_t", double(c.duration_t)}});
+            layers.append(QJsonObject{
+                {"enabled", layer_cb_[i]->isChecked()},
+                {"place",   layer_place_combo_[i]->currentIndex()},
+                {"fit",     layer_fit_combo_[i]->currentIndex()},
+                {"blend",   layer_blend_combo_[i]->currentIndex()},
+                {"mask",    layer_mask_combo_[i]->currentIndex()},
+                {"mask_invert", layer_invert_cb_[i]->isChecked()},
+                {"clips",   clips},
+            });
+        }
+        root["layers_setup"] = QJsonObject{{"open", layers_cb_->isChecked()}, {"layers", layers}};
+        root["model_depth_setup"] = QJsonObject{
+            {"rate",       depth_settings_.rate},
+            {"short_side", depth_settings_.short_side},
+            {"smoothing",  double(depth_settings_.smoothing)},
+            {"gpu",        depth_settings_.allow_gpu},
+        };
+        root["hud_setup"] = QJsonObject{
+            {"enabled",  hud_cb_->isChecked()},
+            {"text",     hud_text_edit_->toPlainText()},
+            {"marks",    hud_marks_cb_->isChecked()},
+            {"frame",    hud_frame_cb_->isChecked()},
+            {"lines",    hud_lines_cb_->isChecked()},
+            {"readouts", hud_readouts_cb_->isChecked()},
+        };
     }
 
     QJsonDocument doc(root);
@@ -6168,6 +7621,12 @@ void App::do_load_project(const QString& path) {
         if (ew.intensity_slider) ew.intensity_slider->setValue(50);
         if (ew.feedback_slider) ew.feedback_slider->setValue(0);
         if (ew.scale_slider) ew.scale_slider->setValue(50);
+        if (const FxCompWidgets& c = fx_comp_widgets_[i]; c.mask) {
+            c.mask->setCurrentIndex(0);
+            c.invert->setChecked(false);
+            if (c.blend) c.blend->setCurrentIndex(0);
+            c.opacity->setValue(100);
+        }
     }
 
     // Voronoi extra controls default; overridden below if the project stores them.
@@ -6325,6 +7784,79 @@ void App::do_load_project(const QString& path) {
         glass_sync_colors_();
         shake_enabled_cb_->setChecked(root["amp_shake_setup"].toObject()["enabled"].toBool());
         watercolor_enabled_cb_->setChecked(root["watercolor_setup"].toObject()["enabled"].toBool());
+        const QJsonObject mosh = root["datamosh_setup"].toObject();
+        mosh_mode_combo_->setCurrentIndex(mosh["mode"].toInt(0));
+        mosh_trigger_combo_->setCurrentIndex(mosh["trigger"].toInt(0));
+        mosh_style_combo_->setCurrentIndex(mosh["style"].toInt(0));
+        mosh_cuts_cb_->setChecked(mosh["cuts"].toBool(true));
+        mosh_length_combo_->setCurrentIndex(mosh["length"].toInt(1));
+        mosh_accent_combo_->setCurrentIndex(mosh["accent"].toInt(0));
+        mosh_bar_cb_->setChecked(mosh["bar"].toBool(true));
+        datamosh_enabled_cb_->setChecked(mosh["enabled"].toBool());
+        const QJsonObject sort = root["pixel_sort_setup"].toObject();
+        sort_dir_combo_->setCurrentIndex(sort["along"].toInt(0));
+        sort_key_combo_->setCurrentIndex(sort["key"].toInt(0));
+        sort_order_combo_->setCurrentIndex(sort["order"].toInt(0));
+        pixel_sort_enabled_cb_->setChecked(sort["enabled"].toBool());
+        const QJsonObject scan = root["slit_scan_setup"].toObject();
+        scan_mode_combo_->setCurrentIndex(scan["mode"].toInt(0));
+        scan_order_combo_->setCurrentIndex(scan["order"].toInt(0));
+        slit_scan_enabled_cb_->setChecked(scan["enabled"].toBool());
+        slice_dir_combo_->setCurrentIndex(root["strip_offset_setup"].toObject()["strips"].toInt(0));
+        const QJsonObject masks = root["masks_setup"].toObject();
+        const QJsonArray  shapes = masks["shapes"].toArray();
+        for (int m = 0; m < kMaskCount; ++m)
+            mask_shape_combo_[m]->setCurrentIndex(m < shapes.size() ? shapes[m].toInt() : 0);
+        mask_view_combo_->setCurrentIndex(masks["view"].toInt(0));
+        masks_cb_->setChecked(masks["open"].toBool(false));
+        const QJsonObject grad = root["gradient_map_setup"].toObject();
+        grad_preset_combo_->setCurrentIndex(grad["preset"].toInt(0));
+        grad_stops_edit_->setText(grad["stops"].toString(GradientPresetStops(0)));
+        grad_source_combo_->setCurrentIndex(grad["source"].toInt(0));
+        glow_mask_combo_->setCurrentIndex(root["mask_glow_setup"].toObject()["mask"].toInt(0));
+        const QString lut = root["lut_setup"].toObject()["path"].toString();
+        if (!lut.isEmpty() && QFileInfo::exists(lut)) {
+            load_lut(lut);
+        } else {
+            lut_path_.clear();
+            lut_label_->setText("No LUT");
+            preview_widget_->set_lut({}, 0);
+        }
+        const QJsonObject layers_setup = root["layers_setup"].toObject();
+        const QJsonArray  layers       = layers_setup["layers"].toArray();
+        for (int i = 0; i < kOverlayLayers; ++i) {
+            const QJsonObject l = i < layers.size() ? layers[i].toObject() : QJsonObject{};
+            std::vector<MediaClip> clips;
+            for (const auto& v : l["clips"].toArray()) {
+                const QJsonObject o = v.toObject();
+                MediaClip c  = make_clip(o["path"].toString(), o["is_video"].toBool());
+                c.start_t    = float(o["start_t"].toDouble());
+                c.duration_t = float(o["duration_t"].toDouble(0.1));
+                clips.push_back(std::move(c));
+            }
+            layer_lane_[i]->set_clips(std::move(clips));
+            layer_place_combo_[i]->setCurrentIndex(l["place"].toInt(0));
+            layer_fit_combo_[i]->setCurrentIndex(l["fit"].toInt(0));
+            layer_blend_combo_[i]->setCurrentIndex(l["blend"].toInt(0));
+            layer_mask_combo_[i]->setCurrentIndex(l["mask"].toInt(0));
+            layer_invert_cb_[i]->setChecked(l["mask_invert"].toBool(false));
+            layer_cb_[i]->setChecked(l["enabled"].toBool(false));
+        }
+        layers_cb_->setChecked(layers_setup["open"].toBool(false));
+        const QJsonObject depth = root["model_depth_setup"].toObject();
+        depth_settings_ = DepthSettings{};
+        depth_settings_.rate       = depth["rate"].toInt(depth_settings_.rate);
+        depth_settings_.short_side = depth["short_side"].toInt(depth_settings_.short_side);
+        depth_settings_.smoothing  = float(depth["smoothing"].toDouble(depth_settings_.smoothing));
+        depth_settings_.allow_gpu  = depth["gpu"].toBool(depth_settings_.allow_gpu);
+        depth_shown_.clear();
+        const QJsonObject hud = root["hud_setup"].toObject();
+        hud_text_edit_->setPlainText(hud["text"].toString(DefaultHudText()));
+        hud_marks_cb_->setChecked(hud["marks"].toBool(true));
+        hud_frame_cb_->setChecked(hud["frame"].toBool(true));
+        hud_lines_cb_->setChecked(hud["lines"].toBool(true));
+        hud_readouts_cb_->setChecked(hud["readouts"].toBool(true));
+        hud_cb_->setChecked(hud["enabled"].toBool(false));
     }
 
     if (root.contains("shuffle")) {
@@ -6379,6 +7911,12 @@ void App::do_load_project(const QString& path) {
             ew.feedback_slider->setValue(fx["feedback"].toInt(0));
         if (ew.scale_slider && fx.contains("scale"))
             ew.scale_slider->setValue(fx["scale"].toInt(50));
+        if (const FxCompWidgets& c = fx_comp_widgets_[idx]; c.mask) {
+            c.mask->setCurrentIndex(fx["mask"].toInt(0));
+            c.invert->setChecked(fx["mask_invert"].toBool(false));
+            if (c.blend) c.blend->setCurrentIndex(fx["blend"].toInt(0));
+            c.opacity->setValue(fx["opacity"].toInt(100));
+        }
         if (idx == FX_JULIA) {
             if (julia_cx_slider_ && fx.contains("julia_cx"))
                 julia_cx_slider_->setValue(fx["julia_cx"].toInt(-70));
@@ -6513,6 +8051,51 @@ void App::do_load_project(const QString& path) {
         }
     }
 
+    // Gaussian splat scenes (relative paths are relative to the project file).
+    remove_all_splats();
+    splat_queue_.erase(splat_queue_.begin() + (splat_watcher_->isRunning() ? 1 : 0),
+                       splat_queue_.end());
+    for (const auto& v : root["splats"].toArray()) {
+        const QJsonObject o = v.toObject();
+        QString sp = o["path"].toString();
+        if (QFileInfo(sp).isRelative())
+            sp = QFileInfo(path).absoluteDir().filePath(sp);
+        SplatAsset a = default_splat_asset(sp);
+        a.visible = o["visible"].toBool(true);
+        const QJsonObject t = o["transform"].toObject();
+        if (!t.isEmpty()) {
+            const QJsonArray p = t["position"].toArray();
+            a.transform.position = QVector3D(float(p.at(0).toDouble()), float(p.at(1).toDouble()),
+                                             float(p.at(2).toDouble()));
+            a.transform.pitch = float(t["pitch"].toDouble(a.transform.pitch));
+            a.transform.yaw   = float(t["yaw"].toDouble());
+            a.transform.roll  = float(t["roll"].toDouble());
+            a.transform.scale = float(t["scale"].toDouble(1.0));
+        }
+        const QJsonObject m = o["music"].toObject();
+        a.fx.scale_pulse   = float(m["scale_pulse"].toDouble());
+        a.fx.opacity       = float(m["opacity"].toDouble(1.0));
+        a.fx.opacity_react = float(m["opacity_react"].toDouble());
+        a.fx.breathing     = float(m["breathing"].toDouble());
+        a.fx.scatter       = float(m["scatter"].toDouble());
+        a.fx.color_shift   = float(m["color_shift"].toDouble());
+        load_splat_asset(a);
+    }
+    if (root.contains("camera_3d")) {
+        const QJsonObject c = root["camera_3d"].toObject();
+        Camera3D cam = preview_widget_->camera_3d();
+        const QJsonArray t = c["target"].toArray();
+        const QJsonArray q = c["orientation"].toArray();
+        cam.target   = QVector3D(float(t.at(0).toDouble()), float(t.at(1).toDouble()),
+                                 float(t.at(2).toDouble()));
+        cam.distance = float(c["distance"].toDouble(cam.distance));
+        if (q.size() == 4)
+            cam.orientation = QQuaternion(float(q.at(0).toDouble()), float(q.at(1).toDouble()),
+                                          float(q.at(2).toDouble()), float(q.at(3).toDouble()))
+                                  .normalized();
+        preview_widget_->set_camera_3d(cam);
+    }
+
     project_path_ = path;
     setWindowTitle("kaos::reactor - " + QFileInfo(path).baseName());
     statusBar()->showMessage("Opened: " + path);
@@ -6522,13 +8105,17 @@ void App::do_load_project(const QString& path) {
 
 void App::open_3d_asset() {
     QString path = QFileDialog::getOpenFileName(this, "Open 3D Asset", {},
-        "3D Assets (*.gltf *.glb *.obj)",
+        "3D Assets (*.gltf *.glb *.obj *.ply *.splat *.spz);;Gaussian Splats (*.ply *.splat *.spz)",
         nullptr, QFileDialog::DontUseNativeDialog);
     if (!path.isEmpty())
         load_3d_asset(path);
 }
 
 void App::load_3d_asset(const QString& path) {
+    if (SplatLoader::is_splat_file(path)) {
+        load_splat_asset(default_splat_asset(path));
+        return;
+    }
     if (scene_watcher_->isRunning()) {
         statusBar()->showMessage("Scene load already in progress...");
         return;
@@ -6624,6 +8211,104 @@ void App::on_scene_loaded() {
     preview_widget_->add_scene_object(scene, object_id);
     preview_widget_->set_selected_object(object_id);
     statusBar()->showMessage("Loaded: " + name);
+}
+
+App::SplatAsset App::default_splat_asset(const QString& path) {
+    SplatAsset a;
+    a.path            = path;
+    a.transform.pitch = SplatLoader::is_y_up(path) ? 0.f : 180.f;
+    return a;
+}
+
+void App::load_splat_asset(const SplatAsset& asset) {
+    splat_queue_.push_back(asset);
+    if (!splat_watcher_->isRunning()) start_next_splat_load();
+}
+
+void App::start_next_splat_load() {
+    if (splat_queue_.empty()) return;
+    const QString path = splat_queue_.front().path;
+    statusBar()->showMessage("Loading Gaussian splats: " + QFileInfo(path).fileName() + "...");
+    splat_watcher_->setFuture(QtConcurrent::run([path]() {
+        return std::make_shared<SplatCloud>(SplatLoader::load(path));
+    }));
+}
+
+void App::on_splat_loaded() {
+    std::shared_ptr<SplatCloud> cloud = splat_watcher_->result();
+    SplatAsset asset = splat_queue_.front();
+    splat_queue_.erase(splat_queue_.begin());
+    start_next_splat_load();
+
+    if (!cloud || !cloud->error.isEmpty() || cloud->empty()) {
+        const QString why = cloud ? cloud->error : QString();
+        statusBar()->showMessage("Failed to load splats: " + why);
+        QMessageBox::warning(this, "Gaussian Splats",
+                             "Could not load " + asset.path + "\n" + why);
+        return;
+    }
+    const int object_id = next_object_id_++;
+    splat_assets_[object_id] = asset;
+    preview_widget_->add_splat_object(cloud, object_id);
+    preview_widget_->set_splat_params(object_id, asset.fx);
+    preview_widget_->set_object_transform(asset.transform);   // applies to the new selection
+    preview_widget_->set_object_visible(object_id, asset.visible);
+
+    const QString name = QFileInfo(asset.path).fileName();
+    auto* item = new QListWidgetItem();
+    item->setData(Qt::UserRole,     kAssetSplat);
+    item->setData(Qt::UserRole + 1, asset.path);
+    item->setData(Qt::UserRole + 2, asset.visible);
+    item->setData(Qt::UserRole + 3, object_id);
+    auto* iw = make_asset_eye_item("⁘", "color: #fd8; font-size: 11px;", name, item,
+                                   [this, item](bool vis) {
+        const int id = item->data(Qt::UserRole + 3).toInt();
+        preview_widget_->set_object_visible(id, vis);
+        auto it = splat_assets_.find(id);
+        if (it != splat_assets_.end()) it->second.visible = vis;
+    });
+    asset_browser_->addItem(item);
+    asset_browser_->setItemWidget(item, iw);
+    item->setSizeHint(iw->sizeHint());
+    selected_object_id_ = object_id;
+    asset_browser_->setCurrentItem(item);
+    statusBar()->showMessage(QString("Loaded %1: %2 Gaussians, SH degree %3")
+                                 .arg(name).arg(cloud->count).arg(cloud->sh_degree));
+}
+
+void App::show_splat_settings(int object_id) {
+    auto it = splat_assets_.find(object_id);
+    if (it == splat_assets_.end()) return;
+    // Copy first: setting a slider pushes its value back into the asset.
+    const SplatAsset a = it->second;
+    if (sl_pos_x_) {
+        sl_pos_x_->setValue(int(std::lround(a.transform.position.x())));
+        sl_pos_y_->setValue(int(std::lround(a.transform.position.y())));
+        sl_pos_z_->setValue(int(std::lround(a.transform.position.z())));
+        sl_pitch_->setValue(int(std::lround(a.transform.pitch)));
+        sl_yaw_->setValue(int(std::lround(a.transform.yaw)));
+        sl_roll_->setValue(int(std::lround(a.transform.roll)));
+        sl_obj_scale_->setValue(int(std::lround(a.transform.scale * 100.f)));
+    }
+    const float fx[6] = {a.fx.scale_pulse, a.fx.opacity, a.fx.opacity_react,
+                         a.fx.breathing, a.fx.scatter, a.fx.color_shift};
+    for (int i = 0; i < 6; ++i)
+        if (splat_sliders_[i]) splat_sliders_[i]->setValue(int(std::lround(fx[i] * 100.f)));
+    // Sliders move in whole units; keep the stored values exact.
+    it->second = a;
+    preview_widget_->set_object_transform(a.transform);
+    preview_widget_->set_splat_params(object_id, a.fx);
+}
+
+void App::remove_all_splats() {
+    for (int i = asset_browser_->count() - 1; i >= 0; --i) {
+        auto* it = asset_browser_->item(i);
+        if (it->data(Qt::UserRole).toInt() != kAssetSplat) continue;
+        preview_widget_->remove_scene_object(it->data(Qt::UserRole + 3).toInt());
+        delete asset_browser_->takeItem(i);
+    }
+    splat_assets_.clear();
+    if (splat_detail_) splat_detail_->setVisible(false);
 }
 
 QWidget* App::make_asset_eye_item(const QString& icon_txt, const QString& icon_style,

@@ -1,0 +1,105 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Sorts each row (or column) of the picture: runs of pixels whose key lies in the
+// range are sorted by the key, and everything else stays where it is. One workgroup
+// per line, which is sorted in shared memory with a bitonic sort.
+layout(local_size_x = 1024) in;
+#include "pixel_sort_common.glsl"
+layout(binding = 1) uniform sampler2D u_src;
+layout(rgba8, binding = 2) writeonly uniform highp image2D u_out;
+
+const int  N = 2048;
+shared uint keys[N];   // span (11 bits) | key (10 bits) | position (11 bits)
+shared uint scan[N];
+
+uint hash(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+vec3 hsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + 1e-10)), d / (q.x + 1e-10), q.x);
+}
+
+float key_of(vec3 c) {
+    int k = int(s.range.z + 0.5);
+    if (k == 1) return hsv(c).x;
+    if (k == 2) return hsv(c).y;
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+ivec2 texel(uint line, uint x) {
+    return s.lines.z > 0.5 ? ivec2(line, x) : ivec2(x, line);
+}
+
+void main() {
+    uint line = gl_WorkGroupID.x;
+    uint t    = gl_LocalInvocationID.x;
+    uint n    = uint(s.lines.x);
+    float span_cap = max(s.lines.w, 2.0);
+
+    // Which pixels sort, and where runs start: at the edge of the range, and at
+    // random breaks that keep runs to about the longest span.
+    for (uint i = t; i < uint(N); i += 1024u) {
+        uint flag = 1u;
+        float k = 0.0;
+        if (i < n) {
+            k = key_of(texelFetch(u_src, texel(line, i), 0).rgb);
+            bool in_range = k >= s.range.x && k <= s.range.y;
+            bool prev_in  = false;
+            if (i > 0u) {
+                float kp = key_of(texelFetch(u_src, texel(line, i - 1u), 0).rgb);
+                prev_in = kp >= s.range.x && kp <= s.range.y;
+            }
+            float r = float(hash(i * 7919u + line * 104729u + uint(s.look.y)) & 0xffffu) / 65535.0;
+            flag = (in_range && prev_in && r >= 1.0 / span_cap) ? 0u : 1u;
+            if (!in_range) k = 0.0;   // a pixel out of range is a run of its own
+        }
+        scan[i] = (i < n) ? flag : 0u;
+        uint q = uint(clamp(k, 0.0, 1.0) * 1023.0 + 0.5);
+        if (s.range.w > 0.5) q = 1023u - q;
+        keys[i] = (i < n) ? ((q << 11) | i) : 0xffffffffu;
+    }
+    barrier();
+
+    // Run numbers: inclusive prefix sum of the run starts (Hillis-Steele, in place
+    // with a read-before-barrier per step).
+    for (uint off = 1u; off < uint(N); off <<= 1) {
+        uint a0 = 0u, a1 = 0u;
+        uint i0 = t, i1 = t + 1024u;
+        if (i0 >= off) a0 = scan[i0 - off];
+        if (i1 >= off) a1 = scan[i1 - off];
+        barrier();
+        scan[i0] += a0;
+        scan[i1] += a1;
+        barrier();
+    }
+    for (uint i = t; i < n; i += 1024u)
+        keys[i] |= (scan[i] - 1u) << 21;
+    barrier();
+
+    // Bitonic sort of the whole line by (run, key, position): runs stay in order,
+    // and pixels move only within their run.
+    for (uint k = 2u; k <= uint(N); k <<= 1) {
+        for (uint j = k >> 1; j > 0u; j >>= 1) {
+            uint i = (t / j) * 2u * j + (t % j);
+            uint l = i + j;
+            uint a = keys[i], b = keys[l];
+            bool up = (i & k) == 0u;
+            if ((a > b) == up) { keys[i] = b; keys[l] = a; }
+            barrier();
+        }
+    }
+
+    for (uint i = t; i < n; i += 1024u) {
+        uint from = keys[i] & 0x7ffu;
+        vec3 c = texelFetch(u_src, texel(line, from), 0).rgb;
+        imageStore(u_out, texel(line, i), vec4(c, 1.0));
+    }
+}

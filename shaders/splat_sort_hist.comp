@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "splat_sort_common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly  buffer Keys { uint keys[]; };
+layout(std430, binding = 2) writeonly buffer Hist { uint hist[]; };
+
+shared uint s_hist[8u * kRadix];   // one histogram per 32 threads: fewer collisions
+
+void main() {
+    uint lid   = gl_LocalInvocationID.x;
+    uint block = gl_WorkGroupID.x;
+    if (lid < 8u * kRadix) s_hist[lid] = 0u;
+    barrier();
+    uint base = block * kSortBlock + lid;
+    uint row  = (lid >> 5) * kRadix;
+    for (uint c = 0u; c < kSortChunks; ++c) {
+        uint idx = base + c * kSortThreads;
+        if (idx < s.count) atomicAdd(s_hist[row + ((keys[idx] >> s.shift) & 15u)], 1u);
+    }
+    barrier();
+    if (lid < kRadix) {
+        uint sum = 0u;
+        for (uint r = 0u; r < 8u; ++r) sum += s_hist[r * kRadix + lid];
+        hist[lid * s.blocks + block] = sum;
+    }
+}

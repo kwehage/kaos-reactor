@@ -7,10 +7,15 @@
 #include "kaos/reactor/effect_3d_params.h"
 #include "kaos/reactor/effect_params.h"
 #include "kaos/reactor/environment_params.h"
+#include "kaos/reactor/gaussian_splats.h"
 #include "kaos/reactor/particle_params.h"
 #include "kaos/reactor/scene_3d.h"
 #include "kaos/reactor/stained_glass.h"
 #include "kaos/reactor/watercolor.h"
+#include "kaos/reactor/datamosh.h"
+#include "kaos/reactor/hud.h"
+#include "kaos/reactor/pixel_sort.h"
+#include "kaos/reactor/slit_scan.h"
 
 #include <QElapsedTimer>
 #include <QImage>
@@ -29,6 +34,7 @@ class QRhiGraphicsPipeline;
 class QRhiRenderBuffer;
 class QRhiRenderPassDescriptor;
 class QRhiResourceUpdateBatch;
+class QRhiViewport;
 class QRhiSampler;
 class QRhiShaderResourceBindings;
 class QRhiTexture;
@@ -55,6 +61,12 @@ public:
 
     void set_image(const QImage& image);
     void set_image_b(const QImage& image);   // second crossfade source
+    // 3D colour LUT for the LUT effect: size^3 RGBA texels in .cube order (red
+    // fastest); size 0 clears it.
+    void set_lut(std::vector<float> rgba, int size);
+    // Overlay layer i's current picture; a null image hides the layer.
+    void set_layer_image(int i, const QImage& image);
+    void set_depth_image(const QImage& image);
     void set_crossfade(float alpha);         // 0 = image A only, 1 = image B only
     void set_source_dim(float dim);          // fade to black: 0 = none, 1 = black
     void set_image_b_position(float pan_x, float pan_y, float zoom);  // source B framing
@@ -63,6 +75,12 @@ public:
     void set_stained_glass(const StainedGlassSetup& setup);
     void set_amp_shake(bool enabled);
     void set_watercolor(bool enabled);
+    void set_datamosh(bool enabled);
+    void refresh_datamosh();   // a clean keyframe now
+    void set_pixel_sort(bool enabled);
+    void set_slit_scan(bool enabled);
+    void set_hud(const HudSetup& setup);
+    void set_media_cut(int id);  // which media item is shown; a change is a cut
     void set_shake_track(std::shared_ptr<const ShakeTrack> track);
     // Song time of the current frame. While `running`, frames drawn before the next
     // call advance with the wall clock: the player reports its position too rarely.
@@ -99,6 +117,17 @@ public:
     void update_2d_params(const EffectParams& params);
     void set_environment(const EnvironmentParams& env);
     void clear_environment();
+
+    // Gaussian splat scenes share the object ids, visibility and transform of meshes.
+    void add_splat_object(std::shared_ptr<const SplatCloud> cloud, int object_id);
+    void set_splat_params(int object_id, const SplatEffectParams& params);
+
+    const Camera3D& camera_3d() const { return scene_3d_.camera; }
+    void set_camera_3d(const Camera3D& camera);
+
+    // Prints the GPU time of the 3D frame and of the splat projection + sort every
+    // 120 frames. Waits for the GPU between steps, so only for measuring.
+    void set_profiling(bool on) { profiling_ = on; }
 
     void begin_grab();
     void end_grab();
@@ -140,6 +169,16 @@ private:
     void rebuild_pipeline();
     void rebuild_composite_bindings();
     void rebuild_composite_pipeline();
+    void rebuild_hud_pipeline();
+    QRhiResourceUpdateBatch* prepare_hud(const QRhiViewport& vp);
+    void draw_hud(QRhiCommandBuffer* cb, const QRhiViewport& vp);
+    Hud                         hud_;
+    HudSetup                    hud_setup_;
+    QRhiTexture*                hud_texture_{nullptr};
+    QRhiShaderResourceBindings* hud_srb_{nullptr};
+    QRhiGraphicsPipeline*       hud_pipeline_{nullptr};
+    qint64                      hud_uploaded_key_{0};
+    bool                        hud_visible_{false};
     void init_3d_resources(QRhiCommandBuffer* cb);
     void cleanup_3d();
     void cleanup_gpu_meshes();
@@ -212,6 +251,16 @@ private:
     bool          watercolor_enabled_{false};
     QElapsedTimer watercolor_clock_;
 
+    Datamosh      datamosh_;
+    bool          datamosh_enabled_{false};
+    QElapsedTimer datamosh_clock_;
+    PixelSort     pixel_sort_;
+    bool          pixel_sort_enabled_{false};
+    SlitScan      slit_scan_;
+    bool          slit_scan_enabled_{false};
+    QElapsedTimer slit_scan_clock_;
+    int           media_cut_id_{-1};
+
     CameraShake                       camera_shake_;
     bool                              shake_enabled_{false};
     std::shared_ptr<const ShakeTrack> shake_track_;
@@ -251,6 +300,22 @@ private:
     QRhiShaderResourceBindings* finish_scene(QRhiCommandBuffer* cb, const QRectF& region);
     EffectUBO ubo_data_{};
     float     time_{0.f};
+    void pack_compositing(const EffectParams& params);
+    void upload_lut_if_dirty(QRhiCommandBuffer* cb);
+    void upload_layers_if_dirty(QRhiCommandBuffer* cb);
+    QRhiTexture* layer_texture_[kOverlayLayers]{};
+    QRhiTexture* depth_texture_{nullptr};
+    QImage       pending_depth_;
+    bool         depth_dirty_{false};
+    QImage       pending_layer_[kOverlayLayers]{};
+    bool         layer_dirty_[kOverlayLayers]{};
+    float        layer_present_[kOverlayLayers]{};
+    float        layer_ar_[kOverlayLayers]{1.f, 1.f};
+    QRhiTexture*       lut_texture_{nullptr};
+    std::vector<float> pending_lut_;
+    int                pending_lut_size_{0};
+    int                lut_size_{0};
+    bool               lut_dirty_{false};
 
     RenderMode mode_{RenderMode::k2D};
     ViewMode   view_mode_{ViewMode::kCamera1};
@@ -558,6 +623,21 @@ private:
 
     static constexpr int kRtMaxBounces = 1;
     static constexpr int kRtStride     = 1;
+
+    // ── Gaussian splats ───────────────────────────────────────────────────────
+    GaussianSplats splats_;
+    // Far plane that keeps every visible splat in view.
+    float far_plane(float cam_dist, const QVector3D& cam_pos) const;
+    void  prepare_splats(QRhiCommandBuffer* cb, const QMatrix4x4& view, const QMatrix4x4& proj,
+                         const QSize& size, float near_plane, float far_plane);
+
+    bool          profiling_{false};
+    QElapsedTimer profile_clock_;
+    double        profile_frame_ms_{0.0};
+    double        profile_splat_ms_{0.0};
+    int           profile_frames_{0};
+    void          profile_begin();
+    void          profile_end();
 
     // ── Environment ───────────────────────────────────────────────────────────
     EnvironmentParams env_params_{};

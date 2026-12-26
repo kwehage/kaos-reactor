@@ -11,7 +11,7 @@ rendering run locally and in real time. Switch on feedback for several effects a
 they start reading from each other's output frame to frame, compounding into rich, chaotic, 
 ever-evolving patterns — one of the most distinctive and fun things to explore in kaos::reactor.
 
-kaos::reactor is completely free. Use it without restriction for as long as you like.
+kaos::reactor is free and open source software, licensed under the GPL-3.0-or-later (see [License](#license)).
 If you find it useful and want to support development, you can buy me a coffee at the
 link below, or file bug reports and feature requests on the
 [GitHub issues page](https://github.com/kwehage/kaos-reactor/issues).
@@ -29,6 +29,15 @@ link below, or file bug reports and feature requests on the
   - [UV warp effects](#uv-warp-effects)
   - [Colour effects](#colour-effects)
   - [Glow, texture, and atmosphere](#glow-texture-and-atmosphere)
+  - [Masks, gradient map and blending](#masks-gradient-map-and-blending)
+  - [Layers](#layers)
+  - [Datamosh](#datamosh)
+  - [Pixel Sort](#pixel-sort)
+  - [Slit-Scan](#slit-scan)
+  - [Model Depth](#model-depth)
+  - [GPU depth (optional)](#gpu-depth-optional)
+  - [HUD](#hud)
+  - [Gaussian Splats](#gaussian-splats)
   - [Cinematic Zoom](#cinematic-zoom)
 - [Export](#export)
 - [Prerequisites](#prerequisites)
@@ -41,6 +50,7 @@ link below, or file bug reports and feature requests on the
 - [Build](#build)
 - [Run](#run)
 - [Supported formats](#supported-formats)
+- [License](#license)
 
 ---
 
@@ -78,6 +88,7 @@ These distort the sampling coordinates before the image is read. The **Warp Scal
 | **Kaleidoscope** | Folds the frame into 6 mirrored segments; rotation speed scales with intensity |
 | **Pixelate** | UV quantization — bass pulses the block size |
 | **Zoom Pulse** | Radial zoom driven by RMS and beat events |
+| **Strip Offset** | Cuts the frame into horizontal or vertical strips (**Strips**: 4 to 64); on each beat some jump sideways, further with louder bass (**React**) |
 
 ### Colour effects
 
@@ -145,6 +156,158 @@ Repaints the picture or video in watercolor (in the Color list in **2D EFFECTS**
 - **Coverage** — how much of the paper is painted. Automate it from 0 to 100 to have the picture paint itself in.
 - **Music** — how much the song drives it.
 
+### Masks, gradient map and blending
+
+Up to three masks (**Masks** in **2D EFFECTS**) limit where an effect applies. Each has a **Shape**:
+
+- **Portal** — an organic blob whose rim flows and swells; **Noise** sets how ragged the rim is, **Lobes** how many bulges it has, **Flow** how fast they move.
+- **Circle**, **Ring** — at **Centre X/Y** with **Radius**; a ring is **Width** wide.
+- **Luma Key** — the parts of the picture between **Luma Low** and **Luma High** (the sky, the fog, a light source); beats open the key wider.
+- **Luma Depth** — a pseudo-depth for scenes where haze grows with distance (fog, mist, aerial perspective): the brightness smoothed over a wide area (**Softness** widens it), near at **Luma Low** and far at **Luma High**; **Invert** for dark distances. Keying by it puts an effect only into the distance or only onto the foreground, and as the **Gradient Map** source it colours by depth (**Spread** bends the ramp). It is an estimate from brightness, not measured depth: a bright object up close reads as far.
+- **Model Depth** — depth from the Depth Anything V2 Small model, computed once per clip ([Model Depth](#model-depth)), near at **Luma Low** and far at **Luma High**; **Softness** feathers it. Unlike Luma Depth it tells a near trunk from the fog behind it, and as the **Gradient Map** source it colours by depth. On a clip whose depth has not been computed the mask is empty, and the status bar says so.
+- **Image Edges** — near the edges in the picture, **Width** wide.
+- **Frame Edge** — a band around the border of the frame.
+
+**Softness** feathers the edge, and **React** sets how much the bass swells the shape and beats pulse it. **Show** draws one mask over the dimmed picture while setting it up.
+
+Every colour effect and warp has a **Mask** row: **Mask** picks the mask it applies inside (**Invert** for outside), **Blend** how it combines with the picture under it (**Normal**, **Screen**, **Add**, **Multiply**, **Difference**, **Overlay**, **Soft Light**) and **Opacity** how much of it shows. Invert with a soft mask makes a soft inversion; a masked warp bends only the inside of the mask. Datamosh and the other stage effects do not take a mask yet.
+
+| Effect | What it does |
+|---|---|
+| **Gradient Map** | Recolours the picture through a gradient of up to eight stops: a preset (**Heat Map**, **Infrared**, **Ember**, **Ice**, **Toxic**, **Dusk**) or **Stops** typed as `#rrggbb@position`, comma separated. **Source** picks along it by the brightness or by the distance from a mask edge (**Spread** sets how far it reaches, **Luma** how much the picture textures it). **Cycle** scrolls the colours with the music; **React** sets how far beats push them. Duotone is unchanged. |
+| **LUT** | Grades the picture through a 3D LUT from a `.cube` file (**Load .cube**); **Intensity** mixes it in. The path is saved in the project. |
+| **Mask Glow** | A halo around a mask's edge with a thin chromatic, iridescent rim: **Glow**, **Glow Reach**, **Fringe**, **Glow Hue** and **Glow Sat** in the mask's settings. The bass and beats swell it by the mask's **React**. |
+
+### Layers
+
+Two overlay layers (**Layers** in **2D EFFECTS**) draw images or videos over the main media. Turning a layer on shows its lane under the media lane; drop images or videos on it from the staging box, and move, trim and fade its clips as on the media lane. Each layer has:
+
+- **Place** — **Below Effects**: the layer joins the picture before the warps and colour effects, so they apply to it. **Over Effects**: drawn over them. Datamosh and the other stage effects apply to both.
+- **Fit** — **Fill** covers the frame at zoom 100; **Fit** shows all of the layer.
+- **Blend** and **Opacity** — as for an effect; **Screen** drops a dark background (fire, smoke, light leaks).
+- **Mask** — shows the layer only inside a mask (**Invert** for outside), e.g. another video inside a portal.
+- **Centre X/Y**, **Zoom**, **Rotate**, **Spin** — framing; Spin turns it continuously, faster with louder music.
+- **React** — how much the bass and beats pulse its opacity and size.
+
+Overlapping clips on a layer's lane cut half way through the overlap. Layer videos are decoded frame by frame for their time, so exports match the preview.
+
+### Datamosh
+
+Plays the picture as a video that has lost its keyframes (in the Color list in **2D EFFECTS**). Every frame is coded the way a video encoder codes a P-frame: a motion vector for each macroblock and a quantised residual for what the motion can't explain. The frames are then decoded onto a picture that is no longer refreshed. Works in 2D and both 3D render modes, and is included in exports. Drag it anywhere in Color or Warps: it moshes everything above it, so warps, feedback and video above it supply the motion.
+
+- **Mode** — **I-Frame Drop**: the keyframe is lost, so the new motion and changes are painted onto the old picture, which melts into the new one. **P-Frame Hold**: one frame's motion is repeated, so the picture smears further on every frame (bloom). **Both**: each trigger does one or the other.
+- **Trigger** — beats, onsets, both, only the cuts between media items, or the drum and riff events: **Hits** (the band slamming back in after a stop or a quieter passage), **Kicks** (low-band drum hits) and **Chugs** (palm-muted low-mid riff notes). The last three suit dense music such as metal, where beats are irregular and onsets fire almost every frame. **Chance** is the share of triggers that start a mosh. A new mosh only starts once the last one has resolved.
+- **Length** — **Beats**: a mosh lasts **Beats** beats and resolves on a beat; with **Release on Bar** it runs on to the next bar (four beats). **Seconds**: it lasts **Hold** seconds, louder hits last longer and **Sustain** holds it through loud passages.
+- **Accent** — what lurches the smear while a mosh runs: each beat, kick or chug kicks the vectors up and shoves the picture in a new direction, decaying before the next one; a hit gives the biggest lurch. **Kick** sets how hard, and the loudness scales it. **Snare** sets how much onsets flash the residual and jitter the blocks.
+- **Transition** — how the clean picture comes back, and how a cut on the timeline (or a shuffle jump) moves to the next item when **Mosh Cuts** is on: **Melt** (blobs of the new picture, colour bleeding in first), **Pull Apart** (the old picture torn outwards from a point that opens first), **Bloom Wipe** (a held P-frame smears while the new picture wipes across), **Block Reveal** (macroblocks refresh one by one), **Glitch Cut** (a short burst of scrambled blocks), or **Random**. **Reveal** is the share of the mosh spent on it; 0 is a hard keyframe at the end.
+- **Block** — macroblock size, in pixels of a 1080-line picture.
+- **Vectors**, **Residual**, **Intra** — gain on the motion vectors, how much of the new picture the residual carries, and how readily blocks the motion can't predict are coded fresh.
+- **Push** — a vector field driven by the bass that moves the picture by itself, so still images mosh too.
+- **Compression** — blockier luma steps, and colour smeared over bigger blocks.
+- **Sustain** — with Length in seconds, how far loud passages (a build, a drop) hold the mosh before it resolves.
+- **Music** — how much the loudness of the hit sets the mosh's length, strength and block size, and the bass the push.
+- **Refresh** — a clean keyframe now.
+
+### Pixel Sort
+
+Along every row or column (**Along**), runs of pixels whose brightness, hue or saturation (**Sort By**) lies between **Low** and **High** are sorted by it (**Order**: ascending or descending), so they streak into smooth ramps while the rest of the picture stays where it is. **Length** caps the runs, as a share of the line, by breaking them at random. **Music** sets how far the bass and beats widen the range and lengthen the runs, and each beat breaks the runs up anew. **Amount** mixes the sorted picture in. A stage effect like Datamosh: it sorts everything above it in Color or Warps. It needs compute shaders; without them the picture passes through unsorted.
+
+### Slit-Scan
+
+Time displacement: each part of the picture shows it a different time ago, so anything that moves bends and drags across the frame. **Delay By** sets which parts lag: **Rows** (the top is now and the bottom is **Delay** ago, up to a second), **Columns**, **Radial** (the centre is now), **Brightness** (bright parts lag) or **Waves** (moving bands, **Waves** of them). **Direction** swaps which end is now, and **Music** sets how much the bass and beats deepen the delay. A stage effect: it works on everything above it, and on a still picture only where something above it moves (a warp, a layer, feedback).
+
+### Model Depth
+
+Model Depth estimates how far away each part of the picture is with [Depth Anything V2 Small](https://github.com/DepthAnything/Depth-Anything-V2), run through [ONNX Runtime](https://onnxruntime.ai). It is computed once per clip, before playing or exporting, and then read back with the clip, so exports are reproducible.
+
+1. **Depth → Download Depth Model** shows the model's licence (Apache-2.0) and downloads it (99 MB) into `~/.cache/kaos-reactor/models/depth-anything-v2-small.onnx` (on Windows `%LOCALAPPDATA%\kaos-reactor\cache\models\`). The file is the onnx-community export of the official weights, pinned to [revision 4472b73](https://huggingface.co/onnx-community/depth-anything-v2-small/tree/4472b7362082ad9968fee890ca0f1e5aca36b93d), and is checked against its sha256 (`afb6a5c2…1a0df10c`). On a machine without network access, download [`onnx/model.onnx`](https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model.onnx) elsewhere and pick it with **Depth → Use a Downloaded Depth Model**. Only the Small model is accepted: Depth Anything V2 Base, Large and Giant are licensed CC-BY-NC-4.0 (non-commercial) and are refused.
+2. **Depth → Compute Model Depth** computes the depth of every clip on the media timeline that has none yet, in the background, with a progress window and **Cancel**. **Model runs** sets how often the model runs (every frame, or 15, 10 or 5 times a second; the frames between are blended from the depth either side), **Detail** the size the model sees (364, 518 or 756 pixels on the shorter side; 518 is what it was trained at), and **Smoothing** how much each depth map is blended with the one before, which takes out the frame-to-frame flicker of a single-picture model. The settings are saved in the project.
+3. Pick **Model Depth** as a mask's **Shape**.
+
+The depth of each clip is a lossless grey video (white far) in `~/.cache/kaos-reactor/depth/`, named after the clip, about 3 MB per second of video. Changing the clip file or a setting computes it again.
+
+Times on the 12 s, 854×480 fog forest test clip (360 frames), Normal detail:
+
+| | Per model run | Every frame | 10 per second |
+|---|---|---|---|
+| CPU (Intel Core i9-14900K, bundled ONNX Runtime) | 480 ms | about 3 min | 62 s |
+| GPU (NVIDIA RTX 5060 Ti, CUDA) | 50–60 ms | 22 s | 13 s |
+
+The CPU and GPU results differ by less than 0.1 of 255 grey levels.
+
+### GPU depth (optional)
+
+kaos-reactor comes with the CPU-only ONNX Runtime. When a GPU-enabled ONNX Runtime and NVIDIA's CUDA libraries are installed, it uses the GPU instead, about 8× faster, with no rebuild: install them, then restart kaos-reactor. It looks, in this order, for
+
+1. the location set in **Depth → ONNX Runtime** (a directory holding the library, or an unpacked release);
+2. an ONNX Runtime GPU release unpacked in `~/.local/share/kaos-reactor/onnxruntime-gpu/` (on Windows `%LOCALAPPDATA%\kaos-reactor\onnxruntime-gpu\`);
+3. the system's ONNX Runtime (`/usr/lib/libonnxruntime.so.1` and the like);
+4. the CPU-only ONNX Runtime it comes with.
+
+It then tries CUDA (and on Windows DirectML), and if that fails, it runs on the CPU. The window shown when Compute Model Depth finishes, and the status bar, say which was used; **Depth → ONNX Runtime** shows which library was loaded. Run from a terminal, kaos-reactor also prints a line such as
+
+```
+Model Depth runs on CUDA (ONNX Runtime 1.32.0 from /home/me/.local/share/kaos-reactor/onnxruntime-gpu/onnxruntime-linux-x64-gpu_cuda13-1.32.0/lib/libonnxruntime.so.1, user GPU directory)
+```
+
+or, without a working GPU runtime, `Model Depth runs on the CPU (...): ` and the reason, for example the CUDA library that could not be found.
+
+NVIDIA's CUDA and cuDNN libraries and Microsoft's DirectML are proprietary, so kaos-reactor cannot ship them: they are installed separately, under NVIDIA's and Microsoft's licences.
+
+**What matches what.** The ONNX Runtime 1.32.0 CUDA 13 release (`onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz`, `onnxruntime-win-x64-gpu_cuda13-1.32.0.zip`) needs the CUDA 13 runtime libraries (cudart, cuBLAS, cuFFT, cuRAND, nvJitLink), cuDNN 9 for CUDA 13, an NVIDIA driver of the R580 branch or newer, and a GPU of the Turing generation (GeForce 16/RTX 20) or newer. For older GPUs or drivers, the CUDA 12 release (`…-gpu_cuda12-1.32.0`) needs CUDA 12.8 or a later 12.x and cuDNN 9 for CUDA 12. See Microsoft's [CUDA requirements table](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements) and NVIDIA's [CUDA release notes](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/) for the driver versions. Tested with ONNX Runtime 1.32.0 (CUDA 13), CUDA 13.5 libraries, cuDNN 9.29 and driver 620.85 on an RTX 5060 Ti.
+
+**Arch Linux.** One package brings ONNX Runtime with CUDA, CUDA and cuDNN:
+
+```bash
+sudo pacman -S onnxruntime-cuda
+```
+
+**Ubuntu 24.04.** Add NVIDIA's CUDA repository and install the runtime libraries and cuDNN:
+
+```bash
+wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+sudo dpkg -i cuda-keyring_1.1-1_all.deb
+sudo apt update
+sudo apt install cuda-cudart-13-5 libcublas-13-5 libcufft-13-5 libcurand-13-5 libnvjitlink-13-5 libcudnn9-cuda-13
+```
+
+Ubuntu has no ONNX Runtime package, so unpack Microsoft's GPU release into the user GPU directory:
+
+```bash
+mkdir -p ~/.local/share/kaos-reactor/onnxruntime-gpu
+wget https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz
+tar -xzf onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz -C ~/.local/share/kaos-reactor/onnxruntime-gpu
+```
+
+**Fedora.** Add NVIDIA's CUDA repository and install the runtime libraries:
+
+```bash
+sudo dnf config-manager addrepo --from-repofile=https://developer.download.nvidia.com/compute/cuda/repos/fedora44/x86_64/cuda-fedora44.repo
+sudo dnf install cuda-cudart-13-5 libcublas-13-5 libcufft-13-5 libcurand-13-5 libnvjitlink-13-5
+```
+
+NVIDIA's Fedora repository has no cuDNN, so unpack NVIDIA's cuDNN archive and Microsoft's GPU release into the user GPU directory, where kaos-reactor finds both:
+
+```bash
+mkdir -p ~/.local/share/kaos-reactor/onnxruntime-gpu
+wget https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz
+tar -xJf cudnn-linux-x86_64-9.29.0.40_cuda13-archive.tar.xz -C ~/.local/share/kaos-reactor/onnxruntime-gpu
+wget https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz
+tar -xzf onnxruntime-linux-x64-gpu_cuda13-1.32.0.tgz -C ~/.local/share/kaos-reactor/onnxruntime-gpu
+```
+
+The same works on any distribution, without root: NVIDIA's redistributable archives of the CUDA runtime libraries (`cuda_cudart`, `libcublas`, `libcufft`, `libcurand`, `libnvjitlink` from [developer.download.nvidia.com/compute/cuda/redist](https://developer.download.nvidia.com/compute/cuda/redist/)) can be unpacked there too. kaos-reactor also finds CUDA in `/usr/local/cuda` and `/opt/cuda`.
+
+**Windows, CUDA.** Install the NVIDIA driver and the [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) 13.x. Then unpack [`cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip`](https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.29.0.40_cuda13-archive.zip) and Microsoft's [`onnxruntime-win-x64-gpu_cuda13-1.32.0.zip`](https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-gpu_cuda13-1.32.0.zip) into `%LOCALAPPDATA%\kaos-reactor\onnxruntime-gpu\`.
+
+**Windows, DirectML** (any DirectX 12 GPU, including AMD and Intel). Microsoft publishes the DirectML build of ONNX Runtime as NuGet packages, which are zip files: from [Microsoft.ML.OnnxRuntime.DirectML 1.24.4](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML/1.24.4) take `runtimes\win-x64\native\onnxruntime.dll`, and from [Microsoft.AI.DirectML 1.15.4](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4) take `bin\x64-win\DirectML.dll`, and put both in `%LOCALAPPDATA%\kaos-reactor\onnxruntime-gpu\`. The Windows paths have not been tested yet.
+
+**Building from source.** `meson setup builddir` uses the system's ONNX Runtime headers if there are any, else downloads Microsoft's CPU-only release (pinned, with its sha256) and installs its library with kaos-reactor. For development, `-Ddepth_gpu=cuda` also downloads Microsoft's CUDA 13 release as a meson subproject and looks there first; it is never installed or packaged, and it still needs the CUDA and cuDNN libraries above. Release packages are built with `-Ddepth_gpu=none`, and their packaging step fails if any CUDA, cuDNN, TensorRT, DirectML or ONNX Runtime GPU provider library is in the package.
+
+### HUD
+
+A heads-up display drawn over the finished picture, after every effect, and included in exports (**HUD** in **2D EFFECTS**). The text block, edited in the panel, types itself out line by line (**Typing**), waits, and starts again; **Readouts** adds a time code, bars for the loudness and the low, mid and high bands, and the beat count. **Marks** draws "+" marks in the corners, or a grid of them (**Grid**); **Frame** draws corner brackets; **Lines** draws rules beside and under the text. **Flicker** sets how often the HUD dims or drops out for a frame, and **Music** how much beats flash it and shove lines of text sideways. **Text Size**, **Text X/Y** and **Opacity** place it. The text is set in Liberation Mono, bundled under the SIL Open Font License (`third_party/fonts`).
+
 ### Branches (particle effect)
 
 **3D ASSETS → Load Particle Effect → Branches** grows a tree out of points of light (shown in the 3D render modes). Tips feel their way forward, avoid space that is already taken, split and die; nothing follows a preset path. The music sets how fast they grow and how often they split, and beats throw the branches out into veils.
@@ -155,6 +318,29 @@ Repaints the picture or video in watercolor (in the Color list in **2D EFFECTS**
 - **Displace**, **Detail** — how far, and how finely, the music pulls branches apart.
 - **Spread** — 0 grows in one direction (set by Rotation), 3.14 in all directions.
 - **Music** — 0 grows steadily, 1 grows only with the music.
+
+### Gaussian Splats
+
+**3D ASSETS → Load Asset...** (or drag and drop) also opens Gaussian splat scenes: captured places and objects made of millions of soft, coloured ellipsoids, as trained with [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) (Kerbl et al., SIGGRAPH 2023). They show in both 3D render modes and in exports, depth-sorted on the GPU every frame and drawn together with the meshes, floor and particles. In the ray-traced mode they are drawn over the traced picture: they cast no shadows and show in no reflections.
+
+| Format | What it holds |
+|---|---|
+| `.ply` | The output of 3DGS training: positions, scales, rotations, opacities and view-dependent colour (spherical harmonics up to degree 3) |
+| `.ply` (compressed) | The SuperSplat / PlayCanvas layout: the same data quantised in chunks of 256 splats, about four times smaller |
+| `.splat` | The compact web format (antimatter15): colour without view dependence |
+| `.spz` | Niantic's compressed format, about ten times smaller than `.ply`: versions 1–3 (gzip) and version 4 (zstd); degree 4 spherical harmonics are dropped to degree 3 |
+
+`.spz` files are stored y-up, so they load without the upside-down turn that `.ply` and `.splat` files get. Reading `.spz` uses the system [zlib](https://zlib.net/) (zlib licence) for versions 1–3 and [Zstandard](https://facebook.github.io/zstd/) (`libzstd`, used under its BSD licence option) for version 4, both found by meson.
+
+Each scene is centred on its middle and scaled to a few units across when it loads, and turned upright (most captures are stored upside down); the Position, Rotation and Scale sliders then place it. Below them, **SPLAT MUSIC** sets how the song moves it. All start at rest, so the scene looks as captured:
+
+- **Scale Pulse** — the splats swell with the bass and on beats.
+- **Opacity** — overall opacity. **Opacity React** fades quiet passages and fills in loud ones.
+- **Breathing** — the spectrum pushes the scene outward in shells: low notes move the middle, high notes the edges.
+- **Scatter** — beats throw the splats apart; they drift back between beats.
+- **Color Shift** — the hue follows the brightness of the sound, and beats flash it brighter.
+
+Scenes, their settings and the 3D camera are saved with the project. A scene of 2 million splats adds about 6 ms per 1080p frame on an RTX 5060 Ti.
 
 ### Cinematic Zoom
 
@@ -190,7 +376,7 @@ Effects fade in and out over the first and last 0.5 seconds of the export to mas
 
 ```bash
 sudo pacman -S meson ninja qt6-base vulkan-headers vulkan-icd-loader \
-               shaderc libsndfile fftw ffmpeg
+               shaderc libsndfile fftw ffmpeg zlib zstd
 ```
 
 For NVIDIA GPUs, also install `nvidia-utils`. If the driver was updated recently, reboot before running — a kernel/userspace version mismatch causes Vulkan to silently find no physical device (`nvidia-smi` will report the mismatch).
@@ -205,14 +391,14 @@ aqt install-qt linux desktop 6.8.0 -m qtmultimedia qtshadertools
 export PATH="$HOME/Qt/6.8.0/gcc_64/bin:$PATH"
 export CMAKE_PREFIX_PATH="$HOME/Qt/6.8.0/gcc_64"
 
-sudo apt install meson ninja-build libvulkan-dev libsndfile1-dev libfftw3-dev ffmpeg
+sudo apt install meson ninja-build libvulkan-dev libsndfile1-dev libfftw3-dev ffmpeg zlib1g-dev libzstd-dev
 ```
 
 ### Fedora
 
 ```bash
 sudo dnf install meson ninja-build qt6-qtbase-devel vulkan-headers \
-                 vulkan-loader-devel libsndfile-devel fftw-devel ffmpeg
+                 vulkan-loader-devel libsndfile-devel fftw-devel ffmpeg zlib-devel libzstd-devel
 ```
 
 ---
@@ -261,6 +447,16 @@ The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them in
 
 Load audio and an image via **File → Open Audio / Open Image**, or drag and drop files directly onto the preview. Use the timeline scrubber to preview the sync, then export when ready.
 
+| Option | Effect |
+|---|---|
+| `--audio`, `--image`, `--video` *path* | Load a song, picture or video at startup |
+| `--project` *path* | Open a project |
+| `--asset` *path* | Load a 3D asset or Gaussian splat scene |
+| `--export` *path.mp4* | Export once everything has loaded, then quit |
+| `--orbit` *degrees* | While exporting, turn the 3D camera about its target this many degrees per second |
+| `--raster` | Rasterized instead of ray-traced shading |
+| `--profile` | Print the GPU time of the 3D frame (and of the splat sort) every 120 frames |
+
 ### Trimming, fades and clip audio
 
 Select an image or video under **IMAGES / VIDEO** in the right panel. Its settings apply to every clip of it on the timeline, and are saved with the project.
@@ -280,4 +476,15 @@ Drag clips on the media timeline to move them, or drag their edges to change how
 |---|---|
 | Audio | WAV · FLAC · MP3 · OGG · AIFF |
 | Image | PNG · JPEG · BMP · TIFF |
+| 3D | glTF · GLB · OBJ · Gaussian splats: PLY (plain or compressed) · SPLAT · SPZ |
 | Export | MP4 (H.264 + AAC, via ffmpeg) |
+
+---
+
+## License
+
+Copyright (c) 2026 Kristopher Wehage
+
+kaos::reactor is free software: you can redistribute it and/or modify it under the terms of the [GNU General Public License](LICENSE) as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+Third-party components keep their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

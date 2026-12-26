@@ -1,0 +1,2 @@
+option('install_lib', type : 'boolean', value : false,
+       description : 'Install the shared library with kaos-reactor (the CPU-only packages only)')

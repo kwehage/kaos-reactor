@@ -88,6 +88,8 @@ public:
     // Elastic: the timeline takes its length from the clips, so they may be placed
     // or stretched past its current end (the app then re-lays them out).
     void set_elastic(bool on);
+    // A name drawn faintly in the lane, e.g. for an overlay layer's lane.
+    void set_label(const QString& label) { label_ = label; update(); }
     ActiveMedia media_at(float t) const;
 
 signals:
@@ -123,6 +125,7 @@ private:
     float position_{0.f};
     double timeline_ms_{0.0};
     bool   elastic_{false};
+    QString label_;
 
     int   drag_idx_{-1};
     Drag  drag_mode_{Drag::None};
