@@ -28,6 +28,7 @@
 #include <QCheckBox>
 #include <QFileDialog>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QImage>
@@ -3830,6 +3831,95 @@ void App::build_layout() {
             parameter_layout->addWidget(panel);
         }
 
+        // ── HUD: monospace text, readouts, "+" marks and frame lines over everything ──
+        {
+            auto* cb = new QCheckBox("HUD");
+            cb->setChecked(false);
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            cb->setToolTip("A heads-up display over the finished picture (and in exports): text "
+                           "that types itself out, time and level readouts, \"+\" marks and "
+                           "frame corners, flickering with the beat.");
+            hud_cb_ = cb;
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+            const auto push = [this]() {
+                ++hud_setup_.revision;
+                preview_widget_->set_hud(hud_setup_);
+                update_time_label(static_cast<int>(media_player_->position()));
+            };
+            connect(cb, &QCheckBox::toggled, this, [this, push](bool on) {
+                hud_setup_.enabled = on;
+                push();
+            });
+
+            hud_text_edit_ = new QPlainTextEdit();
+            hud_text_edit_->setPlainText(DefaultHudText());
+            hud_setup_.text = DefaultHudText();
+            hud_text_edit_->setFixedHeight(96);
+            hud_text_edit_->setStyleSheet(
+                "QPlainTextEdit { color:#ccc; background:#151515; font-family: monospace; "
+                "font-size:10px; }");
+            hud_text_edit_->setToolTip("The text block, typed out line by line.");
+            rows_l->addWidget(hud_text_edit_);
+            connect(hud_text_edit_, &QPlainTextEdit::textChanged, this, [this, push]() {
+                hud_setup_.text = hud_text_edit_->toPlainText();
+                push();
+            });
+
+            auto* toggles = new QHBoxLayout();
+            const auto toggle = [&](const char* name, bool HudSetup::* field, const char* tip) {
+                auto* t = new QCheckBox(name);
+                t->setChecked(hud_setup_.*field);
+                t->setStyleSheet("QCheckBox { color: #aaa; font-size: 10px; }");
+                t->setToolTip(tip);
+                toggles->addWidget(t);
+                connect(t, &QCheckBox::toggled, this, [this, field, push](bool v) {
+                    hud_setup_.*field = v;
+                    push();
+                });
+                return t;
+            };
+            hud_marks_cb_    = toggle("Marks", &HudSetup::marks, "\"+\" marks, in the corners or a grid.");
+            hud_frame_cb_    = toggle("Frame", &HudSetup::frame, "Corner brackets.");
+            hud_lines_cb_    = toggle("Lines", &HudSetup::lines, "Rules beside and under the text.");
+            hud_readouts_cb_ = toggle("Readouts", &HudSetup::readouts,
+                                      "Time code, level bars and the beat count under the text.");
+            rows_l->addLayout(toggles);
+
+            add_fx_extras(rows_l, cb, "hud", "HUD", {
+                {"opacity", "Opacity", 0, 100, 85, 0.01f, false, &EffectParams::hud_opacity,
+                 "How strongly the HUD shows."},
+                {"size", "Text Size", 0, 100, 30, 0.01f, false, &EffectParams::hud_size,
+                 "Size of the text."},
+                {"x", "Text X", 0, 100, 6, 0.01f, false, &EffectParams::hud_x,
+                 "Where the text block starts, from the left."},
+                {"y", "Text Y", 0, 100, 14, 0.01f, false, &EffectParams::hud_y,
+                 "Where the text block starts, from the top."},
+                {"typing", "Typing", 0, 100, 40, 0.01f, false, &EffectParams::hud_typing,
+                 "How fast the text types itself out (then it waits and starts again)."},
+                {"flicker", "Flicker", 0, 100, 30, 0.01f, false, &EffectParams::hud_flicker,
+                 "How often the HUD dims or drops out for a frame; more on the beat."},
+                {"react", "Music", 0, 100, 50, 0.01f, false, &EffectParams::hud_react,
+                 "How much beats flash the HUD and shove lines of text sideways."},
+                {"grid", "Grid", 0, 100, 0, 0.01f, false, &EffectParams::hud_grid,
+                 "0: \"+\" marks in the corners only; higher: a grid of them."},
+            });
+
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            parameter_layout->addWidget(panel);
+        }
+
         // A colour effect with Intensity and Feedback rows; returns its rows layout
         // for more controls.
         auto make_color_effect = [&](int fx, const char* name, float EffectParams::* int_fld,
@@ -5896,6 +5986,14 @@ void App::set_effect_phases(EffectParams& p, float t_seconds) const {
     p.slice_seed = p.mosh_beat_count;   // the strips move anew on each beat
 }
 
+QString App::DefaultHudText() {
+    return "SOURCE   CAM_01 / LUMA\n"
+           "ROUTE    PORTAL > FIELD\n"
+           "STATE    OPEN\n"
+           "\n"
+           "SIGNAL   NOMINAL";
+}
+
 QStringList App::BlendModeNames() {
     return {"Normal", "Screen", "Add", "Multiply", "Difference", "Overlay", "Soft Light"};
 }
@@ -7302,6 +7400,14 @@ void App::do_save_project(const QString& path) {
             });
         }
         root["layers_setup"] = QJsonObject{{"open", layers_cb_->isChecked()}, {"layers", layers}};
+        root["hud_setup"] = QJsonObject{
+            {"enabled",  hud_cb_->isChecked()},
+            {"text",     hud_text_edit_->toPlainText()},
+            {"marks",    hud_marks_cb_->isChecked()},
+            {"frame",    hud_frame_cb_->isChecked()},
+            {"lines",    hud_lines_cb_->isChecked()},
+            {"readouts", hud_readouts_cb_->isChecked()},
+        };
     }
 
     QJsonDocument doc(root);
@@ -7569,6 +7675,13 @@ void App::do_load_project(const QString& path) {
             layer_cb_[i]->setChecked(l["enabled"].toBool(false));
         }
         layers_cb_->setChecked(layers_setup["open"].toBool(false));
+        const QJsonObject hud = root["hud_setup"].toObject();
+        hud_text_edit_->setPlainText(hud["text"].toString(DefaultHudText()));
+        hud_marks_cb_->setChecked(hud["marks"].toBool(true));
+        hud_frame_cb_->setChecked(hud["frame"].toBool(true));
+        hud_lines_cb_->setChecked(hud["lines"].toBool(true));
+        hud_readouts_cb_->setChecked(hud["readouts"].toBool(true));
+        hud_cb_->setChecked(hud["enabled"].toBool(false));
     }
 
     if (root.contains("shuffle")) {

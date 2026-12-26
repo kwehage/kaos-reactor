@@ -660,6 +660,7 @@ void PreviewWidget::initialize(QRhiCommandBuffer* cb) {
     rebuild_pipeline();
     rebuild_composite_bindings();
     rebuild_composite_pipeline();
+    rebuild_hud_pipeline();
 
     // Black-fill feedback so first frame has no garbage contribution.
     QImage black(fb_size, QImage::Format_RGBA8888);
@@ -853,11 +854,17 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
         {ubo_data_.fb_uv_offset_x, ubo_data_.fb_uv_offset_y,
          ubo_data_.fb_uv_scale_x,  ubo_data_.fb_uv_scale_y});
     const QSize rt_size = renderTarget()->pixelSize();
-    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
+    const QRhiViewport picture_vp(ubo_data_.fb_uv_offset_x * float(rt_size.width()),
+                                  ubo_data_.fb_uv_offset_y * float(rt_size.height()),
+                                  ubo_data_.fb_uv_scale_x * float(rt_size.width()),
+                                  ubo_data_.fb_uv_scale_y * float(rt_size.height()));
+    QRhiResourceUpdateBatch* hud_batch = prepare_hud(picture_vp);
+    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, hud_batch);
     cb->setGraphicsPipeline(composite_pipeline_);
     cb->setViewport({0, 0, float(rt_size.width()), float(rt_size.height())});
     cb->setShaderResources(final_bindings);
     cb->draw(6);
+    draw_hud(cb, picture_vp);
     cb->endPass();
 
     if (!exporting_)
@@ -2869,11 +2876,14 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
 
     // Pass 3: composite scene_texture_ onto the widget render target.
     auto* final_bindings = is_world_view ? composite_bindings_ : finish_scene(cb, {0, 0, 1, 1});
-    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
+    const QRhiViewport picture_vp(0.f, 0.f, float(rt_size.width()), float(rt_size.height()));
+    QRhiResourceUpdateBatch* hud_batch = prepare_hud(picture_vp);
+    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, hud_batch);
     cb->setGraphicsPipeline(composite_pipeline_);
     cb->setViewport({0.f, 0.f, float(rt_size.width()), float(rt_size.height())});
     cb->setShaderResources(final_bindings);
     cb->draw(6);
+    draw_hud(cb, picture_vp);
     cb->endPass();
 }
 
@@ -4037,11 +4047,14 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
     // Blit scene_texture_ (effected composite, alpha=1 everywhere) to the widget.
     // The composite shader is used: mix(bg, scene, scene.a) == scene when scene.a==1.
     auto* final_bindings = is_world_view ? composite_bindings_ : finish_scene(cb, {0, 0, 1, 1});
-    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, nullptr);
+    const QRhiViewport picture_vp(0.f, 0.f, float(rt_size.width()), float(rt_size.height()));
+    QRhiResourceUpdateBatch* hud_batch = prepare_hud(picture_vp);
+    cb->beginPass(renderTarget(), QColor(0, 0, 0), {1.0f, 0}, hud_batch);
     cb->setGraphicsPipeline(composite_pipeline_);
     cb->setViewport({0.f, 0.f, float(rt_size.width()), float(rt_size.height())});
     cb->setShaderResources(final_bindings);
     cb->draw(6);
+    draw_hud(cb, picture_vp);
     cb->endPass();
 }
 
@@ -4059,6 +4072,9 @@ void PreviewWidget::cleanup() {
     delete bindings_3d_fx_;      bindings_3d_fx_      = nullptr;
     delete scene_3d_cap_;        scene_3d_cap_        = nullptr;
     delete composite_pipeline_;    composite_pipeline_    = nullptr;
+    delete hud_pipeline_;          hud_pipeline_          = nullptr;
+    delete hud_srb_;               hud_srb_               = nullptr;
+    delete hud_texture_;           hud_texture_           = nullptr;
     delete composite_bindings_;    composite_bindings_    = nullptr;
     delete scene_rp_desc_;         scene_rp_desc_         = nullptr;
     delete scene_rt_;              scene_rt_               = nullptr;
@@ -4318,6 +4334,84 @@ void PreviewWidget::rebuild_composite_bindings() {
             1, QRhiShaderResourceBinding::FragmentStage, bg_texture_, sampler_),
     });
     composite_bindings_->create();
+}
+
+void PreviewWidget::set_hud(const HudSetup& setup) {
+    hud_setup_ = setup;
+    request_frame();
+}
+
+// The HUD pipeline draws a premultiplied picture over the final composite.
+void PreviewWidget::rebuild_hud_pipeline() {
+    if (!hud_texture_) {
+        hud_texture_ = rhi_->newTexture(QRhiTexture::RGBA8, QSize(1, 1), 1);
+        hud_texture_->create();
+    }
+    delete hud_srb_;
+    hud_srb_ = rhi_->newShaderResourceBindings();
+    hud_srb_->setBindings({QRhiShaderResourceBinding::sampledTexture(
+        0, QRhiShaderResourceBinding::FragmentStage, hud_texture_, sampler_)});
+    hud_srb_->create();
+    delete hud_pipeline_;
+    hud_pipeline_ = rhi_->newGraphicsPipeline();
+    hud_pipeline_->setShaderStages({
+        { QRhiShaderStage::Vertex,   load_shader("image.vert.qsb") },
+        { QRhiShaderStage::Fragment, load_shader("hud.frag.qsb") },
+    });
+    QRhiGraphicsPipeline::TargetBlend blend;
+    blend.enable   = true;
+    blend.srcColor = QRhiGraphicsPipeline::One;
+    blend.dstColor = QRhiGraphicsPipeline::OneMinusSrcAlpha;
+    blend.srcAlpha = QRhiGraphicsPipeline::One;
+    blend.dstAlpha = QRhiGraphicsPipeline::OneMinusSrcAlpha;
+    hud_pipeline_->setTargetBlends({blend});
+    hud_pipeline_->setVertexInputLayout({});
+    hud_pipeline_->setShaderResourceBindings(hud_srb_);
+    hud_pipeline_->setRenderPassDescriptor(renderTarget()->renderPassDescriptor());
+    hud_pipeline_->setTopology(QRhiGraphicsPipeline::Triangles);
+    hud_pipeline_->setCullMode(QRhiGraphicsPipeline::None);
+    hud_pipeline_->create();
+}
+
+// Draws the HUD for this frame (if it changed) and returns the upload for the
+// final pass; null when there is nothing to upload.
+QRhiResourceUpdateBatch* PreviewWidget::prepare_hud(const QRhiViewport& vp) {
+    hud_visible_ = false;
+    if (!hud_setup_.enabled || !hud_pipeline_) return nullptr;
+    const QSize size(std::max(1, int(std::lround(vp.viewport()[2]))),
+                     std::max(1, int(std::lround(vp.viewport()[3]))));
+    double t = song_time_;
+    if (song_running_ && !exporting_)
+        t += std::min(double(song_clock_.nsecsElapsed()) * 1e-9, 0.2);
+    const bool live = music_is_live();
+    const HudMusic music{live ? ubo_data_.rms : 0.f, live ? ubo_data_.bass : 0.f,
+                         live ? ubo_data_.mid : 0.f, live ? ubo_data_.treble : 0.f,
+                         live ? ubo_data_.beat_env : 0.f, int(stage_params_.mosh_beat_count)};
+    // The picture's cache key changes whenever the HUD redraws it.
+    const QImage& img = hud_.render(size, hud_setup_, stage_params_, music, t);
+    hud_visible_ = true;
+    if (img.cacheKey() == hud_uploaded_key_ && hud_texture_->pixelSize() == img.size())
+        return nullptr;
+    if (hud_texture_->pixelSize() != img.size()) {
+        delete hud_texture_;
+        hud_texture_ = rhi_->newTexture(QRhiTexture::RGBA8, img.size(), 1);
+        hud_texture_->create();
+        hud_srb_->setBindings({QRhiShaderResourceBinding::sampledTexture(
+            0, QRhiShaderResourceBinding::FragmentStage, hud_texture_, sampler_)});
+        hud_srb_->create();
+    }
+    auto* batch = rhi_->nextResourceUpdateBatch();
+    batch->uploadTexture(hud_texture_, y_up_in_ndc_ ? img.flipped(Qt::Vertical) : img);
+    hud_uploaded_key_ = img.cacheKey();
+    return batch;
+}
+
+void PreviewWidget::draw_hud(QRhiCommandBuffer* cb, const QRhiViewport& vp) {
+    if (!hud_visible_) return;
+    cb->setGraphicsPipeline(hud_pipeline_);
+    cb->setViewport(vp);
+    cb->setShaderResources(hud_srb_);
+    cb->draw(6);
 }
 
 void PreviewWidget::rebuild_composite_pipeline() {

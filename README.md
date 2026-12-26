@@ -34,6 +34,7 @@ link below, or file bug reports and feature requests on the
   - [Datamosh](#datamosh)
   - [Pixel Sort](#pixel-sort)
   - [Slit-Scan](#slit-scan)
+  - [HUD](#hud)
   - [Cinematic Zoom](#cinematic-zoom)
 - [Export](#export)
 - [Prerequisites](#prerequisites)
@@ -208,6 +209,10 @@ Along every row or column (**Along**), runs of pixels whose brightness, hue or s
 ### Slit-Scan
 
 Time displacement: each part of the picture shows it a different time ago, so anything that moves bends and drags across the frame. **Delay By** sets which parts lag: **Rows** (the top is now and the bottom is **Delay** ago, up to a second), **Columns**, **Radial** (the centre is now), **Brightness** (bright parts lag) or **Waves** (moving bands, **Waves** of them). **Direction** swaps which end is now, and **Music** sets how much the bass and beats deepen the delay. A stage effect: it works on everything above it, and on a still picture only where something above it moves (a warp, a layer, feedback).
+
+### HUD
+
+A heads-up display drawn over the finished picture, after every effect, and included in exports (**HUD** in **2D EFFECTS**). The text block, edited in the panel, types itself out line by line (**Typing**), waits, and starts again; **Readouts** adds a time code, bars for the loudness and the low, mid and high bands, and the beat count. **Marks** draws "+" marks in the corners, or a grid of them (**Grid**); **Frame** draws corner brackets; **Lines** draws rules beside and under the text. **Flicker** sets how often the HUD dims or drops out for a frame, and **Music** how much beats flash it and shove lines of text sideways. **Text Size**, **Text X/Y** and **Opacity** place it. The text is set in Liberation Mono, bundled under the SIL Open Font License (`third_party/fonts`).
 
 ### Branches (particle effect)
 

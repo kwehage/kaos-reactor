@@ -457,6 +457,16 @@ struct EffectParams {
     float scan_reverse{0.f};
     float scan_react{0.5f};
     float scan_waves{0.3f};
+
+    // HUD overlay (drawn over everything; see Hud).
+    float hud_opacity{0.85f};
+    float hud_size{0.3f};          // text size
+    float hud_x{0.06f};            // text block, as a fraction of the frame
+    float hud_y{0.14f};
+    float hud_typing{0.4f};        // typing speed
+    float hud_flicker{0.3f};
+    float hud_react{0.5f};         // how much beats flash it and hits glitch it
+    float hud_grid{0.f};           // 0 = "+" marks in the corners only, up to a dense grid
 };
 
 // Mirror of the GLSL std140 UBO in image.frag — layout must match exactly.

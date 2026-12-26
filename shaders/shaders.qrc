@@ -4,6 +4,7 @@
         <file>image.vert.qsb</file>
         <file>image.frag.qsb</file>
         <file>composite.frag.qsb</file>
+        <file>hud.frag.qsb</file>
         <file>pbr.vert.qsb</file>
         <file>pbr.frag.qsb</file>
         <file>particle_update.comp.qsb</file>

@@ -12,6 +12,7 @@
 #include "kaos/reactor/stained_glass.h"
 #include "kaos/reactor/watercolor.h"
 #include "kaos/reactor/datamosh.h"
+#include "kaos/reactor/hud.h"
 #include "kaos/reactor/pixel_sort.h"
 #include "kaos/reactor/slit_scan.h"
 
@@ -32,6 +33,7 @@ class QRhiGraphicsPipeline;
 class QRhiRenderBuffer;
 class QRhiRenderPassDescriptor;
 class QRhiResourceUpdateBatch;
+class QRhiViewport;
 class QRhiSampler;
 class QRhiShaderResourceBindings;
 class QRhiTexture;
@@ -75,6 +77,7 @@ public:
     void refresh_datamosh();   // a clean keyframe now
     void set_pixel_sort(bool enabled);
     void set_slit_scan(bool enabled);
+    void set_hud(const HudSetup& setup);
     void set_media_cut(int id);  // which media item is shown; a change is a cut
     void set_shake_track(std::shared_ptr<const ShakeTrack> track);
     // Song time of the current frame. While `running`, frames drawn before the next
@@ -153,6 +156,16 @@ private:
     void rebuild_pipeline();
     void rebuild_composite_bindings();
     void rebuild_composite_pipeline();
+    void rebuild_hud_pipeline();
+    QRhiResourceUpdateBatch* prepare_hud(const QRhiViewport& vp);
+    void draw_hud(QRhiCommandBuffer* cb, const QRhiViewport& vp);
+    Hud                         hud_;
+    HudSetup                    hud_setup_;
+    QRhiTexture*                hud_texture_{nullptr};
+    QRhiShaderResourceBindings* hud_srb_{nullptr};
+    QRhiGraphicsPipeline*       hud_pipeline_{nullptr};
+    qint64                      hud_uploaded_key_{0};
+    bool                        hud_visible_{false};
     void init_3d_resources(QRhiCommandBuffer* cb);
     void cleanup_3d();
     void cleanup_gpu_meshes();

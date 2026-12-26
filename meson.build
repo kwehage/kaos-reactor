@@ -67,6 +67,12 @@ frag_qsb = custom_target('image_frag_qsb',
   command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
 )
 
+hud_qsb = custom_target('hud_frag_qsb',
+  input   : 'shaders/hud.frag',
+  output  : 'hud.frag.qsb',
+  command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
 composite_qsb = custom_target('composite_frag_qsb',
   input   : 'shaders/composite.frag',
   output  : 'composite.frag.qsb',
@@ -269,11 +275,18 @@ shader_res = custom_target('shader_resources',
   command : [rcc, '@INPUT@', '--name', 'shaders', '-o', '@OUTPUT@'],
   depends : [vert_qsb, frag_qsb, composite_qsb, pbr_vert_qsb, pbr_frag_qsb,
              particle_comp_qsb, particle_vert_qsb, particle_frag_qsb,
-             raytrace_comp_qsb, rt_blit_frag_qsb, camera_shake_qsb]
+             raytrace_comp_qsb, rt_blit_frag_qsb, camera_shake_qsb, hud_qsb]
             + fluid_comp_targets + fluid_srf_targets + frustum_targets
             + voronoi_comp_targets + glass_targets + watercolor_targets + datamosh_targets
             + pixel_sort_targets
             + branches_targets,
+)
+
+font_res = custom_target('font_resources',
+  input   : 'third_party/fonts/fonts.qrc',
+  output  : 'qrc_fonts.cpp',
+  depend_files : files('third_party/fonts/LiberationMono-Regular.ttf'),
+  command : [rcc, '@INPUT@', '--name', 'fonts', '-o', '@OUTPUT@'],
 )
 
 # ── C++ sources ───────────────────────────────────────────────────────────────
@@ -294,6 +307,7 @@ sources = files(
   'kaos/reactor/layer_decoder.cc',
   'kaos/reactor/pixel_sort.cc',
   'kaos/reactor/slit_scan.cc',
+  'kaos/reactor/hud.cc',
   'kaos/reactor/branch_grower.cc',
   'kaos/reactor/reorderable_effect_list.cc',
   'kaos/reactor/video_encoder.cc',
@@ -324,6 +338,7 @@ executable('kaos-reactor',
   sources,
   moc_files,
   shader_res,
+  font_res,
   dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep,
                      avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep],
   include_directories : [inc, rhi_inc, third_party_inc],

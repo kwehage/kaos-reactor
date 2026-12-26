@@ -7,6 +7,7 @@
 #include "kaos/reactor/effect_3d_params.h"
 #include "kaos/reactor/effect_params.h"
 #include "kaos/reactor/environment_params.h"
+#include "kaos/reactor/hud.h"
 #include "kaos/reactor/layer_decoder.h"
 #include "kaos/reactor/particle_params.h"
 #include "kaos/reactor/reorderable_effect_list.h"
@@ -32,6 +33,7 @@ QT_FORWARD_DECLARE_CLASS(QDoubleSpinBox)
 QT_FORWARD_DECLARE_CLASS(QFrame)
 QT_FORWARD_DECLARE_CLASS(QLabel)
 QT_FORWARD_DECLARE_CLASS(QLineEdit)
+QT_FORWARD_DECLARE_CLASS(QPlainTextEdit)
 QT_FORWARD_DECLARE_CLASS(QListWidget)
 QT_FORWARD_DECLARE_CLASS(QListWidgetItem)
 QT_FORWARD_DECLARE_CLASS(QMediaPlayer)
@@ -483,6 +485,13 @@ private:
     std::unique_ptr<LayerDecoder> layer_decoder_[kOverlayLayers];
     QString                       layer_shown_key_[kOverlayLayers];
     QCheckBox* layers_cb_{nullptr};
+    QCheckBox*      hud_cb_{nullptr};
+    QPlainTextEdit* hud_text_edit_{nullptr};
+    QCheckBox*      hud_marks_cb_{nullptr};
+    QCheckBox*      hud_frame_cb_{nullptr};
+    QCheckBox*      hud_lines_cb_{nullptr};
+    QCheckBox*      hud_readouts_cb_{nullptr};
+    HudSetup        hud_setup_;
     QCheckBox* layer_cb_[kOverlayLayers]{};
     QComboBox* layer_blend_combo_[kOverlayLayers]{};
     QComboBox* layer_mask_combo_[kOverlayLayers]{};
@@ -512,6 +521,7 @@ private:
     // into it that is.
     int  layer_clip_at(int layer, float t_seconds, double* local_ms) const;
     void set_effect_phases(EffectParams& p, float t_seconds) const;
+    static QString     DefaultHudText();
     static QStringList BlendModeNames();
     static QStringList GradientPresetNames();
     static QString     GradientPresetStops(int preset);   // empty for Custom
