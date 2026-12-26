@@ -576,6 +576,8 @@ private:
     // Overlay layers: their lanes, what each shows at a time, and the per-frame
     // state (fade, spin) that goes with the effect parameters.
     void update_layers(float t_seconds);
+    // A layer draws, and its lane shows, when both Layers and its own checkbox are on.
+    void sync_layer_enables();
     void set_layer_state(EffectParams& p, float t_seconds) const;
     // The clip of overlay `layer` showing at `t_seconds` (-1 for none), and how far
     // into it that is.

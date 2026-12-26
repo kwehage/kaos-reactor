@@ -3786,7 +3786,7 @@ void App::build_layout() {
             layers_cb_ = cb;
             cb->setToolTip("Overlay layers: drop images or videos on a layer's lane below the "
                            "media lane. Each layer has its own framing, mask, blend mode and "
-                           "opacity.");
+                           "opacity.\nUnchecked, no layer is drawn.");
             auto* rows_w = new QWidget();
             rows_w->setVisible(false);
             auto* rows_l = new QVBoxLayout(rows_w);
@@ -3813,6 +3813,11 @@ void App::build_layout() {
             const auto refresh = [this]() {
                 update_time_label(static_cast<int>(media_player_->position()));
             };
+            // Layers switches both layers off and on, like any effect's checkbox.
+            connect(cb, &QCheckBox::toggled, this, [this, refresh](bool) {
+                sync_layer_enables();
+                refresh();
+            });
 
             static const char* const kLayerGroups[kOverlayLayers] = {"layer1", "layer2"};
             for (int i = 0; i < kOverlayLayers; ++i) {
@@ -3822,9 +3827,8 @@ void App::build_layout() {
                 on->setToolTip("Shows this layer's lane. Drop images or videos on it.");
                 layer_cb_[i] = on;
                 rows_l->addWidget(on);
-                connect(on, &QCheckBox::toggled, this, [this, i, refresh](bool v) {
-                    effect_params_.layers[i].enabled = v ? 1.f : 0.f;
-                    if (layer_lane_[i]) layer_lane_[i]->setVisible(v);
+                connect(on, &QCheckBox::toggled, this, [this, refresh](bool) {
+                    sync_layer_enables();
                     refresh();
                 });
 
@@ -6009,6 +6013,15 @@ int App::layer_clip_at(int layer, float t_seconds, double* local_ms) const {
     if (local_ms)
         *local_ms = std::max(0.0, double(t_seconds) * 1000.0 - double(c.start_t) * dur * 1000.0);
     return idx;
+}
+
+void App::sync_layer_enables() {
+    const bool group = layers_cb_ && layers_cb_->isChecked();
+    for (int i = 0; i < kOverlayLayers; ++i) {
+        const bool on = group && layer_cb_[i] && layer_cb_[i]->isChecked();
+        effect_params_.layers[i].enabled = on ? 1.f : 0.f;
+        if (layer_lane_[i]) layer_lane_[i]->setVisible(on);
+    }
 }
 
 void App::update_layers(float t_seconds) {

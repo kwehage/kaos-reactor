@@ -180,7 +180,7 @@ Every colour effect and warp has a **Mask** row: **Mask** picks the mask it appl
 
 ### Layers
 
-Two overlay layers (**Layers** in **2D EFFECTS**) draw images or videos over the main media. Turning a layer on shows its lane under the media lane; drop images or videos on it from the staging box, and move, trim and fade its clips as on the media lane. Each layer has:
+Two overlay layers (**Layers** in **2D EFFECTS**) draw images or videos over the main media. **Layers** switches both on and off, like any effect's checkbox, and each layer has its own checkbox as well; a layer draws only while both are on. Turning a layer on shows its lane under the media lane; drop images or videos on it from the staging box, and move, trim and fade its clips as on the media lane. Each layer has:
 
 - **Place** — **Below Effects**: the layer joins the picture before the warps and colour effects, so they apply to it. **Over Effects**: drawn over them. Datamosh and the other stage effects apply to both.
 - **Fit** — **Fill** covers the frame at zoom 100; **Fit** shows all of the layer.
