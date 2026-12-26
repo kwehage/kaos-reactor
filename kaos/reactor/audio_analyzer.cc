@@ -53,6 +53,8 @@ AudioAnalysis AudioAnalyzer::analyze(const AudioFile& file, Config cfg) {
     if (n_frames <= 0)
         return out;
 
+    out.shake = ShakeTrack::build(samples, sr);
+
     out.frames.resize(n_frames);
 
     float*         fft_in  = fftwf_alloc_real(cfg.fft_size);

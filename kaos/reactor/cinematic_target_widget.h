@@ -11,6 +11,7 @@ public:
     explicit CinematicTargetWidget(QWidget* parent = nullptr);
 
     void    set_aspect_ratio(float ar);
+    void    set_target(QPointF pos);
     QPointF target() const { return target_; }
 
 signals:

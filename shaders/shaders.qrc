@@ -4,5 +4,50 @@
         <file>image.vert.qsb</file>
         <file>image.frag.qsb</file>
         <file>composite.frag.qsb</file>
+        <file>pbr.vert.qsb</file>
+        <file>pbr.frag.qsb</file>
+        <file>particle_update.comp.qsb</file>
+        <file>particle.vert.qsb</file>
+        <file>particle.frag.qsb</file>
+        <file>fluid_predict.comp.qsb</file>
+        <file>fluid_grid_clear.comp.qsb</file>
+        <file>fluid_grid_insert.comp.qsb</file>
+        <file>fluid_density.comp.qsb</file>
+        <file>fluid_correct.comp.qsb</file>
+        <file>fluid_apply.comp.qsb</file>
+        <file>fluid_finalize.comp.qsb</file>
+        <file>fluid_depth.vert.qsb</file>
+        <file>fluid_depth.frag.qsb</file>
+        <file>fluid_blur.frag.qsb</file>
+        <file>fluid_surface.frag.qsb</file>
+        <file>fluid_billboard.frag.qsb</file>
+        <file>frustum_line.vert.qsb</file>
+        <file>frustum_line.frag.qsb</file>
+        <file>frustum_image.vert.qsb</file>
+        <file>frustum_image.frag.qsb</file>
+        <file>raytrace.comp.qsb</file>
+        <file>rt_blit.frag.qsb</file>
+        <file>voronoi_clear.comp.qsb</file>
+        <file>voronoi_seed.comp.qsb</file>
+        <file>voronoi_jfa.comp.qsb</file>
+        <file>smoke_curl.comp.qsb</file>
+        <file>smoke_force.comp.qsb</file>
+        <file>smoke_divergence.comp.qsb</file>
+        <file>smoke_jacobi.comp.qsb</file>
+        <file>smoke_project.comp.qsb</file>
+        <file>smoke_advect.comp.qsb</file>
+        <file>smoke_correct.comp.qsb</file>
+        <file>smoke_emit.comp.qsb</file>
+        <file>smoke_shadow.comp.qsb</file>
+        <file>glass_transmit.frag.qsb</file>
+        <file>glass_rays.frag.qsb</file>
+        <file>glass_composite.frag.qsb</file>
+        <file>camera_shake.frag.qsb</file>
+        <file>watercolor_seed.frag.qsb</file>
+        <file>watercolor_flow.frag.qsb</file>
+        <file>watercolor_paper.frag.qsb</file>
+        <file>branches.comp.qsb</file>
+        <file>branches.vert.qsb</file>
+        <file>branches.frag.qsb</file>
     </qresource>
 </RCC>

@@ -1,0 +1,92 @@
+#version 450
+// Per-frame Voronoi seed update + splat.
+//   Random mode (0)      → Brownian random-walk drift across the whole field.
+//   Image raw (1) / composite (2) → gradient-ascent tracking of image features.
+// Each active seed (index < active_n) is splatted into vor_map as the JFA seed.
+#define SEED_TOTAL 8192
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 1) buffer Seeds { vec4 seeds[]; };  // xy = pos, zw = velocity
+layout(rgba32f, binding = 2) uniform image2D vor_map;
+layout(binding = 3) uniform sampler2D src_raw;    // base image
+layout(binding = 4) uniform sampler2D src_comp;   // previous composite (feedback)
+
+layout(std140, binding = 0) uniform U {
+    vec4 p0;   // x=mode, y=motion, z=time, w=reseed
+    vec4 p1;   // x=active_n, y=ar, z=rms, w=bass
+    vec4 p2;   // x=beat, y=dim, z=onset, w=treble
+} u;
+
+uint uhash(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+float frand(uint s) { return float(uhash(s)) * (1.0 / 4294967296.0); }
+vec2  rand2(uint s) { return vec2(frand(s), frand(s + 1u)); }
+
+float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+vec3  src_at(vec2 p, int mode) {
+    return mode >= 2 ? texture(src_comp, p).rgb : texture(src_raw, p).rgb;
+}
+vec2 grad(vec2 p, int mode) {
+    float e  = 1.0 / 256.0;
+    float lx = lum(src_at(p + vec2(e, 0.0), mode)) - lum(src_at(p - vec2(e, 0.0), mode));
+    float ly = lum(src_at(p + vec2(0.0, e), mode)) - lum(src_at(p - vec2(0.0, e), mode));
+    return vec2(lx, ly);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(SEED_TOTAL)) return;
+
+    int   mode   = int(u.p0.x + 0.5);
+    float motion = u.p0.y;
+    float t      = u.p0.z;
+    bool  reseed = u.p0.w > 0.5;
+    int   N      = int(u.p1.x + 0.5);
+    float ar     = u.p1.y;
+    float rms    = u.p1.z;
+    float bass   = u.p1.w;
+    float beat   = u.p2.x;
+    float dim    = u.p2.y;
+
+    vec4  s   = seeds[i];
+    vec2  pos = s.xy;
+    vec2  vel = s.zw;
+
+    if (reseed) {
+        pos = rand2(i * 3u + 1u);
+        vel = rand2(i * 7u + 5u) * 2.0 - 1.0;
+    } else if (mode == 0) {
+        // Brownian random walk: velocity is nudged by fresh noise every frame,
+        // damped, then integrated. motion == 0 freezes the field.
+        float dt   = 1.0 / 60.0;
+        float spd  = motion * (0.40 + 1.20 * rms + 0.80 * bass);
+        uint  fs   = i * 2654435761u + uint(t * 60.0);
+        vec2  acc  = rand2(fs) * 2.0 - 1.0;
+        vel        = clamp(vel * 0.92 + acc * 0.5, vec2(-1.5), vec2(1.5));
+        float kick = beat * motion * 2.0;
+        pos += (vel * spd + (rand2(fs + 7u) * 2.0 - 1.0) * kick) * dt;
+        pos  = fract(pos + 1.0);
+    } else {
+        // Image tracking: climb the local luminance gradient toward features,
+        // plus a small jitter so seeds don't all collapse onto one edge.
+        float step = motion * 0.02 + 0.004;
+        for (int k = 0; k < 2; k++) pos += grad(pos, mode) * step;
+        uint fs = i * 40503u + uint(t * 60.0);
+        pos += (rand2(fs) * 2.0 - 1.0) * 0.002 * motion;
+        pos  = fract(pos + 1.0);
+        vel  = vec2(0.0);
+    }
+
+    seeds[i] = vec4(pos, vel);
+
+    if (int(i) < N) {
+        ivec2 px = ivec2(pos * dim);
+        px = clamp(px, ivec2(0), ivec2(int(dim) - 1));
+        imageStore(vor_map, px, vec4(pos, float(i), 0.0));
+    }
+}

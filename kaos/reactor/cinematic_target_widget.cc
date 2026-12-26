@@ -77,6 +77,12 @@ void CinematicTargetWidget::mouseMoveEvent(QMouseEvent* event) {
         update_from_pos(event->pos());
 }
 
+void CinematicTargetWidget::set_target(QPointF pos) {
+    target_ = pos;
+    update();
+    emit target_changed(target_);
+}
+
 void CinematicTargetWidget::update_from_pos(QPoint pos) {
     const QRect fr = frame_rect();
     if (fr.isEmpty()) return;

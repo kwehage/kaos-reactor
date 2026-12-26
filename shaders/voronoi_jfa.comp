@@ -1,0 +1,41 @@
+#version 450
+// One Jump-Flood pass. For each pixel, examine the 8 neighbours at ±step and
+// keep whichever carries the nearest seed. Distance is aspect-corrected so cells
+// look square on screen. Cost is independent of the seed count, so seed density
+// can be large. Run log2(dim) passes with step = dim/2, dim/4, ... 1.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(rgba32f, binding = 0) uniform readonly  image2D src_map;
+layout(rgba32f, binding = 1) uniform writeonly image2D dst_map;
+
+layout(std140, binding = 2) uniform U {
+    vec4 p;   // x=step, y=dim, z=ar
+} u;
+
+void main() {
+    int  dim = int(u.p.y);
+    ivec2 p  = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= dim || p.y >= dim) return;
+
+    int   step = int(u.p.x);
+    float ar   = u.p.z;
+    vec2  uv   = (vec2(p) + 0.5) / float(dim);
+
+    vec4  best  = imageLoad(src_map, p);
+    float bestD = 1e9;
+    if (best.z >= 0.0) { vec2 d = best.xy - uv; d.x *= ar; bestD = dot(d, d); }
+
+    for (int dy = -1; dy <= 1; dy++)
+    for (int dx = -1; dx <= 1; dx++) {
+        if (dx == 0 && dy == 0) continue;
+        ivec2 q = p + ivec2(dx, dy) * step;
+        if (q.x < 0 || q.y < 0 || q.x >= dim || q.y >= dim) continue;
+        vec4 s = imageLoad(src_map, q);
+        if (s.z < 0.0) continue;
+        vec2 d = s.xy - uv; d.x *= ar;
+        float dd = dot(d, d);
+        if (dd < bestD) { bestD = dd; best = s; }
+    }
+
+    imageStore(dst_map, p, best);
+}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kaos/reactor/audio_frame_data.h"
+#include "kaos/reactor/shake_track.h"
 
 #include <vector>
 
@@ -12,6 +13,7 @@ struct AudioAnalysis {
     float duration{0.f};
     int   sample_rate{0};
     int   fft_size{2048};
+    std::shared_ptr<const ShakeTrack> shake;
 
     bool empty() const { return frames.empty(); }
 

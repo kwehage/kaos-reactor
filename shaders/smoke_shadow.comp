@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "glass_common.glsl"
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(binding = 1) uniform sampler3D u_den;
+layout(rgba16f, binding = 2) uniform writeonly image3D o_shadow;
+
+// Transmittance through the smoke between the glass and each cell, so smoke casts
+// shadows down the beams.
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID), n = imageSize(o_shadow);
+    if (any(greaterThanEqual(c, n))) return;
+    vec3 p = g.dom_min.xyz + (vec3(c) + 0.5) / vec3(n) * g.dom_size.xyz;
+    vec2 hit; vec3 dir;
+    lamp(p, hit, dir);
+    vec3  seg = vec3(hit, 0.0) - p;
+    const int N = 24;
+    float sum = 0.0;
+    for (int i = 0; i < N; i++) {
+        vec3 uvw = (p + seg * ((float(i) + 0.5) / float(N)) - g.dom_min.xyz) / g.dom_size.xyz;
+        if (all(greaterThanEqual(uvw, vec3(0.0))) && all(lessThanEqual(uvw, vec3(1.0))))
+            sum += textureLod(u_den, uvw, 0.0).r;
+    }
+    float tau = (sum / float(N) * g.smoke_col.w + g.view.w) * length(seg);
+    imageStore(o_shadow, c, vec4(exp(-tau), 0.0, 0.0, 0.0));
+}

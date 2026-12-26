@@ -1,0 +1,65 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "glass_common.glsl"
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(binding = 1) uniform sampler3D u_vel;
+layout(binding = 2) uniform sampler3D u_curl;
+layout(binding = 3) uniform sampler3D u_den;    // r = smoke, g = temperature
+layout(rgba16f, binding = 4) uniform writeonly image3D o_vel;
+
+float cmag(ivec3 c) { return texelFetch(u_curl, clamp(c, ivec3(0), textureSize(u_curl, 0) - 1), 0).w; }
+
+// Divergence-free stirring (ABC flow) at three scales.
+vec3 stir(vec3 p, float t) {
+    vec3 f = vec3(0.0);
+    float k = 7.0, a = 1.0;
+    for (int i = 0; i < 3; i++) {
+        vec3 q = p * k + vec3(1.7, 0.6, 1.1) * t * (1.0 + float(i) * 0.7) + float(i) * 4.1;
+        f += a * vec3(sin(q.z) + cos(q.y), sin(q.x) + cos(q.z), sin(q.y) + cos(q.x));
+        p = p.yzx * vec3(1.0, -1.0, 1.0);
+        k *= 2.1; a *= 0.6;
+    }
+    return f;
+}
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID), n = textureSize(u_vel, 0);
+    if (any(greaterThanEqual(c, n))) return;
+    if (g.step_.z > 0.5) { imageStore(o_vel, c, vec4(0.0)); return; }
+
+    float h = g.dom_min.w, dt = g.step_.x;
+    vec3 uvw = (vec3(c) + 0.5) / vec3(n);
+    vec3 pos = g.dom_min.xyz + uvw * g.dom_size.xyz;
+
+    // Self-advection, midpoint backtrace.
+    vec3 u0  = texelFetch(u_vel, c, 0).xyz;
+    vec3 mid = texture(u_vel, uvw - 0.5 * dt * u0 / g.dom_size.xyz).xyz;
+    vec3 u   = texture(u_vel, uvw - dt * mid / g.dom_size.xyz).xyz;
+
+    vec2 den = texture(u_den, uvw).rg;
+
+    // Hot gas rises; the smoke's own mass holds it back.
+    u.y += dt * (g.phys.x * den.g - 0.12 * den.r);
+
+    // Vorticity confinement restores the small eddies the grid smears out.
+    vec4 w   = texelFetch(u_curl, c, 0);
+    vec3 eta = vec3(cmag(c + ivec3(1,0,0)) - cmag(c - ivec3(1,0,0)),
+                    cmag(c + ivec3(0,1,0)) - cmag(c - ivec3(0,1,0)),
+                    cmag(c + ivec3(0,0,1)) - cmag(c - ivec3(0,0,1)));
+    float el = length(eta);
+    if (el > 1e-4) u += dt * g.phys.y * h * cross(eta / el, w.xyz);
+
+    u   += dt * g.phys.z * stir(pos, g.step_.y) * smoothstep(0.0, 0.25, den.r);
+    u.x += (g.phys.w - u.x) * (1.0 - exp(-0.8 * dt)) * step(1e-4, abs(g.phys.w));
+
+    // A beat shoves the gas near the floor upward.
+    float fy = (pos.y + 0.5) / 0.14;
+    u.y += dt * g.emit.w * exp(-fy * fy) * smoothstep(0.0, 0.3, den.r);
+
+    // Air drag, growing with speed so strong heat or beats can't blow the smoke away.
+    u /= 1.0 + dt * (0.25 + 1.6 * length(u));
+    if (any(isnan(u)) || any(isinf(u))) u = vec3(0.0);   // a bad cell must not spread
+    if (c.y == 0) u.y = max(u.y, 0.0);
+    if (c.z == 0) u.z = max(u.z, 0.0);
+    imageStore(o_vel, c, vec4(clamp(u, vec3(-4.0), vec3(4.0)), 0.0));
+}

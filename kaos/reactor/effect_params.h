@@ -4,6 +4,85 @@
 
 namespace kaos::reactor {
 
+enum EffectIndex : int {
+    FX_WAVE = 0,
+    FX_DISPLACEMENT,
+    FX_PERLIN,
+    FX_BARREL,
+    FX_RIPPLE,
+    FX_POLAR,
+    FX_KALEIDOSCOPE,
+    FX_PIXELATE,
+    FX_ZOOM,
+    FX_HUE_SHIFT,
+    FX_SATURATION,
+    FX_BRIGHTNESS,
+    FX_POSTERIZE,
+    FX_SOLARIZE,
+    FX_DUOTONE,
+    FX_CHANNEL_SWAP,
+    FX_GLOW,
+    FX_EDGE_GLOW,
+    FX_EMBOSS,
+    FX_MORPH,
+    FX_SCANLINES,
+    FX_VIGNETTE,
+    FX_CHROMATIC,
+    FX_FILM_GRAIN,
+    FX_GLITCH,
+    FX_TRAILS,
+    FX_TWIST,
+    FX_SHATTER,
+    FX_MIRROR,
+    FX_TUNNEL,
+    FX_JULIA,
+    FX_BURNING_SHIP,
+    FX_NEWTON,
+    FX_VORONOI,
+    FX_INVERT,
+    FX_GREYSCALE,
+    FX_TV,
+    FX_HYPNO,
+    FX_RINGS,
+    FX_CHECKER,
+    FX_MELT,
+    FX_BLEED,
+    FX_COUNT
+};
+
+// These occupy a slot in the effect order but are separate stages, not part of
+// image.frag: the order is split around them (see PreviewWidget::finish_scene).
+// In their default order, after every other effect.
+inline constexpr int FX_STAINED_GLASS = 1000;
+inline constexpr int FX_AMP_SHAKE     = 1001;
+inline constexpr int FX_WATERCOLOR    = 1002;
+inline constexpr int kStageEffects[]  = {FX_WATERCOLOR, FX_STAINED_GLASS, FX_AMP_SHAKE};
+
+inline constexpr bool is_uv_warp(int fx) {
+    return fx == FX_WAVE || fx == FX_DISPLACEMENT || fx == FX_PERLIN ||
+           fx == FX_BARREL || fx == FX_RIPPLE || fx == FX_POLAR ||
+           fx == FX_KALEIDOSCOPE || fx == FX_PIXELATE || fx == FX_ZOOM ||
+           fx == FX_TWIST || fx == FX_SHATTER || fx == FX_MIRROR ||
+           fx == FX_TUNNEL || fx == FX_JULIA || fx == FX_BURNING_SHIP ||
+           fx == FX_NEWTON;
+}
+
+inline constexpr int kDefaultWarpOrder[] = {
+    FX_JULIA, FX_BURNING_SHIP, FX_NEWTON,
+    FX_BARREL, FX_ZOOM, FX_WAVE, FX_DISPLACEMENT, FX_PERLIN, FX_RIPPLE, FX_POLAR,
+    FX_TWIST, FX_SHATTER, FX_MIRROR, FX_TUNNEL,
+    FX_PIXELATE, FX_KALEIDOSCOPE,
+};
+
+inline constexpr int kDefaultColorOrder[] = {
+    FX_GLITCH, FX_CHROMATIC, FX_TV, FX_HYPNO, FX_RINGS, FX_CHECKER, FX_MELT, FX_BLEED,
+    FX_HUE_SHIFT, FX_SATURATION, FX_BRIGHTNESS, FX_POSTERIZE, FX_SOLARIZE,
+    FX_INVERT, FX_GREYSCALE,
+    FX_DUOTONE, FX_CHANNEL_SWAP, FX_GLOW, FX_EDGE_GLOW, FX_EMBOSS,
+    FX_MORPH, FX_VORONOI, FX_SCANLINES, FX_VIGNETTE, FX_FILM_GRAIN,
+    FX_TRAILS,
+};
+
 struct EffectParams {
     float zoom_intensity{0.0f};
     float wave_intensity{0.0f};
@@ -58,6 +137,145 @@ struct EffectParams {
     float duotone_feedback{0.0f};
     float emboss_feedback{0.0f};
     float scanline_feedback{0.0f};
+
+    float julia_intensity{0.0f};
+    float julia_feedback{0.0f};
+    float julia_cx{-0.7f};
+    float julia_cy{0.27f};
+    float julia_scale{0.5f};
+    float burning_ship_intensity{0.0f};
+    float burning_ship_feedback{0.0f};
+    float burning_ship_scale{0.5f};
+    float newton_intensity{0.0f};
+    float newton_feedback{0.0f};
+    float newton_scale{0.5f};
+
+    float twist_intensity{0.0f};
+    float twist_feedback{0.0f};
+    float shatter_intensity{0.0f};
+    float shatter_feedback{0.0f};
+    float mirror_intensity{0.0f};
+    float mirror_feedback{0.0f};
+    float tunnel_intensity{0.0f};
+    float tunnel_feedback{0.0f};
+
+    float voronoi_intensity{0.0f};
+    float voronoi_feedback{0.0f};
+    float voronoi_density{0.4f};   // 0–1 → cell count
+    float voronoi_mode{0.0f};      // 0 random, 1 image (raw), 2 image (composite)
+    float voronoi_edge{0.0f};      // 0 filled cells → 1 strong dark borders
+    float voronoi_motion{0.5f};    // 0 static → 1 fast drift + strong audio reactivity
+
+    float invert_intensity{0.0f};
+    float invert_feedback{0.0f};
+    float greyscale_intensity{0.0f};
+    float greyscale_feedback{0.0f};
+    float greyscale_contrast{1.0f};  // 0 flat grey → 1 neutral → 2 high contrast
+
+    float tv_intensity{0.0f};
+    float tv_feedback{0.0f};
+    float tv_reactivity{0.75f};  // 0 = constant interference → 1 = clean when silent, worst when loud
+    float tv_beat{0.7f};         // 0 = beats ignored → 1 = heavy reception loss on every beat
+    float beat_env{0.f};      // runtime: 1 on a beat, decays; set per frame by App
+
+    float hypno_intensity{0.0f};
+    float hypno_feedback{0.0f};
+    float hypno_overlay{0.6f};   // 0 = swirl only → 1 = strong black spiral bands
+    float hypno_arms{4.0f};      // integer spiral arm count
+    float hypno_twist{0.5f};     // 0 loose → 1 tightly wound
+    float hypno_speed{0.4f};     // CPU-only: [-1,1] spin rate (sign = direction)
+    float hypno_phase{0.f};      // runtime: integrated spin in turns, mod 4
+    float hypno_pulse{0.7f};     // 0 = no beat pulse → 1 = big expanding throb per beat
+    float hypno_decay{0.12f};    // CPU-only: beat pulse decay time constant, seconds
+    float hypno_beat_env{0.f};   // runtime: beat envelope using hypno_decay
+
+    float tv_decay{0.12f};       // CPU-only: Bad TV beat-hit decay time constant, seconds
+    float tv_beat_env{0.f};      // runtime: beat envelope using tv_decay
+
+    float rings_intensity{0.0f};
+    float rings_feedback{0.0f};
+    float rings_overlay{0.7f};   // band strength
+    float rings_count{10.f};     // integer ring count, 3–32
+    float rings_offset{0.4f};    // how far each ring's rotation axis sits off-centre
+    float rings_drift{0.3f};     // slow wander of the pivot and the offsets
+    float rings_speed{0.3f};     // CPU-only: [-1,1] orbit rate
+    float rings_phase{0.f};      // runtime: integrated orbit in turns (unwrapped)
+    float rings_pulse{0.6f};
+    float rings_decay{0.15f};    // CPU-only: pulse decay time constant, seconds
+    float rings_beat_env{0.f};   // runtime: beat envelope using rings_decay
+    float rings_seed{0.f};       // re-rolls the per-ring random axes
+
+    float checker_intensity{0.0f};
+    float checker_feedback{0.0f};
+    float checker_overlay{0.75f};  // check contrast
+    float checker_segments{12.f};  // checks around the tunnel (rounded to even in shader)
+    float checker_depth{0.4f};     // check density along the tunnel
+    float checker_twist{0.f};      // [-1,1] spiral twist with depth
+    float checker_curve{0.3f};     // tunnel bend / centre sway
+    float checker_fog{0.5f};       // darkness toward the vanishing point
+    float checker_speed{0.4f};     // CPU-only: [-1,1] fly-through rate
+    float checker_phase{0.f};      // runtime: integrated travel (unwrapped)
+    float checker_pulse{0.7f};
+    float checker_decay{0.12f};    // CPU-only: pulse decay time constant, seconds
+    float checker_beat_env{0.f};   // runtime: beat envelope using checker_decay
+
+    float melt_intensity{0.0f};
+    float melt_feedback{0.0f};
+    float melt_size{0.4f};      // 0 fine -> 1 huge pixel blocks
+    float melt_smear{0.5f};     // how far streaks run down the screen
+    float melt_density{0.5f};   // streaks per column
+    float melt_speed{0.5f};     // CPU-only: [0,1] drip rate
+    float melt_phase{0.f};      // runtime: integrated drip progress (unwrapped)
+
+    float bleed_intensity{0.0f};
+    float bleed_feedback{0.0f};
+    float bleed_sens{0.5f};     // how faint an edge still bleeds
+    float bleed_length{0.7f};   // how far runs reach down the screen
+    float bleed_width{0.3f};    // width of each run
+    float bleed_ink{0.4f};      // 0 picture colour -> 1 dark saturated ink
+    float bleed_speed{0.4f};    // CPU-only: [0,1] flow rate
+    float bleed_phase{0.f};     // runtime: integrated flow (unwrapped)
+
+    // Stained glass stage (see stained_glass.h; not part of EffectUBO). Lengths are
+    // in viewport heights, angles in degrees.
+    float glass_light{0.6f};         // lamp brightness
+    float glass_light_react{0.7f};   // 0 steady -> 1 fully driven by the music
+    float glass_x{0.f};
+    float glass_y{0.6f};
+    float glass_distance{1.2f};      // behind the glass
+    float glass_pan{0.f};
+    float glass_tilt{-25.f};
+    float glass_cone{40.f};
+    float glass_softness{0.15f};      // lamp size: blurs the beams as they travel
+    float glass_threshold{0.25f};    // darkest tone that still lets light through
+    float glass_saturation{1.4f};
+    float glass_backlight{0.7f};     // 0 plain picture -> 1 lit only from behind
+    float glass_density{0.5f};
+    float glass_haze{0.35f};
+    float glass_rise{0.5f};
+    float glass_turbulence{0.4f};
+    float glass_fade{0.35f};
+    float glass_wind{0.f};
+    float glass_ambient{0.1f};
+    float glass_smoke_react{0.6f};
+
+    // Amp shake stage (see camera_shake.h; not part of EffectUBO).
+    float shake_intensity{0.5f};
+    float shake_ripple{0.35f};      // 0 whole picture moves as one -> 1 many bends
+    float shake_blur{0.25f};
+    float shake_angle{30.f};        // degrees, 0 = sideways, 90 = up and down
+    float shake_resonance{0.5f};    // 0 follows all bass -> 1 rings on certain notes
+
+    // Watercolor stage (see watercolor.h; not part of EffectUBO).
+    float paint_brush{0.35f};
+    float paint_wetness{0.7f};
+    float paint_follow{0.35f};      // how fast the paint catches up with the picture
+    float paint_blooms{0.5f};       // colour carried by the drops on the beat
+    float paint_edges{0.4f};
+    float paint_paper{0.15f};
+    float paint_pigment{1.f};
+    float paint_coverage{1.f};      // 0 = blank paper
+    float paint_react{0.6f};
 };
 
 // Mirror of the GLSL std140 UBO in image.frag — layout must match exactly.
@@ -137,11 +355,110 @@ struct EffectUBO {
     float duotone_feedback{0.f};
     float emboss_feedback{0.f};
     float scanline_feedback{0.f};
-    // Padding to reach 304 bytes (19 × 16, required by std140).
-    float reserved0{0.f};
-    float reserved1{0.f};
-    float reserved2{0.f};
+    float julia_intensity{0.f};
+    float julia_feedback{0.f};
+    float julia_cx{-0.7f};
+    float julia_cy{0.27f};
+    float burning_ship_intensity{0.f};
+    float burning_ship_feedback{0.f};
+    float newton_intensity{0.f};
+    float newton_feedback{0.f};
+    float twist_intensity{0.f};
+    float twist_feedback{0.f};
+    float shatter_intensity{0.f};
+    float shatter_feedback{0.f};
+    float mirror_intensity{0.f};
+    float mirror_feedback{0.f};
+    float tunnel_intensity{0.f};
+    float tunnel_feedback{0.f};
+    float julia_scale{0.5f};
+    float burning_ship_scale{0.5f};
+    float newton_scale{0.5f};
+    // Crossfade between the two source images (u_image / u_image_b): 0 = A only,
+    // 1 = B only. Each source is framed independently (aspect + pan/zoom) so a
+    // transition never changes size/aspect. Padded to whole vec4s so effect_order
+    // stays 16-byte aligned.
+    float crossfade{0.f};
+    float image_ar_b{1.f};   // source B aspect ratio
+    float pan_x_b{0.f};
+    float pan_y_b{0.f};
+    float zoom_scale_b{1.f};
+    float hypno_intensity{0.f};
+    float hypno_feedback{0.f};
+    float hypno_overlay{0.6f};
+    // Voronoi (stained-glass mosaic). Seeds are hash-per-cell (stable) + smooth
+    // audio-driven drift, so cells move continuously frame-to-frame.
+    float voronoi_intensity{0.f};
+    float voronoi_feedback{0.f};
+    float voronoi_density{0.4f};
+    float voronoi_mode{0.f};
+    float voronoi_edge{0.f};
+    float voronoi_motion{0.5f};
+    float tv_beat{0.7f};      // Bad TV: extra interference burst per beat
+    float beat_env{0.f};   // decaying envelope since the last beat (CPU-computed)
+    // Invert + greyscale colour effects (8 floats = 2 vec4s, keeps effect_order aligned).
+    float invert_intensity{0.f};
+    float invert_feedback{0.f};
+    float greyscale_intensity{0.f};
+    float greyscale_feedback{0.f};
+    float greyscale_contrast{1.f};
+    float tv_intensity{0.f};
+    float tv_feedback{0.f};
+    float tv_reactivity{0.75f};
+    float hypno_arms{4.f};
+    float hypno_twist{0.5f};
+    float hypno_phase{0.f};
+    float hypno_pulse{0.7f};
+    float hypno_beat_env{0.f};   // like beat_env but with the Hypnosis panel's own decay
+    float tv_beat_env{0.f};
+    float rings_intensity{0.f};
+    float rings_feedback{0.f};
+    // Hypno rings (8 floats = 2 vec4s).
+    float rings_overlay{0.7f};
+    float rings_count{10.f};
+    float rings_offset{0.4f};
+    float rings_drift{0.3f};
+    float rings_phase{0.f};
+    float rings_pulse{0.6f};
+    float rings_beat_env{0.f};
+    float rings_seed{0.f};
+    // Checker tunnel (12 floats = 3 vec4s).
+    float checker_intensity{0.f};
+    float checker_feedback{0.f};
+    float checker_overlay{0.75f};
+    float checker_segments{12.f};
+    float checker_depth{0.4f};
+    float checker_twist{0.f};
+    float checker_curve{0.3f};
+    float checker_fog{0.5f};
+    float checker_phase{0.f};
+    float checker_pulse{0.7f};
+    float checker_beat_env{0.f};
+    float source_dim{0.f};  // fade of the source images toward black (0 = none, 1 = black)
+    // Pixel melt (8 floats = 2 vec4s).
+    float melt_intensity{0.f};
+    float melt_feedback{0.f};
+    float melt_size{0.4f};
+    float melt_smear{0.5f};
+    float melt_density{0.5f};
+    float melt_phase{0.f};
+    float y_up{0.f};        // 1 when uv.y = 0 is the bottom of the picture (OpenGL)
+    float _melt_pad{0.f};
+    // Edge bleed (8 floats = 2 vec4s).
+    float bleed_intensity{0.f};
+    float bleed_feedback{0.f};
+    float bleed_sens{0.5f};
+    float bleed_length{0.7f};
+    float bleed_width{0.3f};
+    float bleed_ink{0.4f};
+    float bleed_phase{0.f};
+    float _bleed_pad{0.f};
+    // 11 vec4s packed: [0] = effect count, [1..count] = effect indices as floats.
+    // Sized for FX_COUNT (up to 43) indices + the count slot.
+    // Access in GLSL: effect_order[slot/4][slot%4]
+    float effect_order[44]{};
 };
-static_assert(sizeof(EffectUBO) == 304, "EffectUBO size must match GLSL std140 layout");
+static_assert(sizeof(EffectUBO) == 816, "EffectUBO size must match GLSL std140 layout");
+static_assert(1 + FX_COUNT <= 44, "effect_order too small for FX_COUNT");
 
 } // namespace kaos::reactor

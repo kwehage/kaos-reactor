@@ -104,8 +104,57 @@ These distort the sampling coordinates before the image is read. The **Warp Scal
 | **Chroma Split** | Radial R/B channel separation driven by treble and onsets |
 | **Film Grain** | Temporal noise scaled by spectral flux |
 | **Glitch** | Row-shift chromatic aberration on beats and onsets |
+| **Pixel Melt** | Pixelates the image, then smears random blocks down the screen; smears run faster with loudness and beats |
+| **Edge Bleed** | Edges in the image run down the screen like wet paint; runs flow faster with loudness and beats |
 
 > **Note:** Glitch and Chroma Split share the texture sampling stage. When both are enabled, Glitch takes priority since it already includes its own channel split.
+
+### Stained Glass
+
+Turns the finished picture into a window lit from behind (at the end of the Color list in **2D EFFECTS**). A lamp behind the picture shines through its light areas, dark areas block it like leading, and the coloured beams carry on into smoke in front of the picture. It works in 2D and both 3D render modes, and is included in exports.
+
+Drag it to choose where it sits in the effect order: effects above it change the window the light shines through, effects below it change the lit picture, beams and smoke. It can also be dragged into the Warps list, so warps below it bend the beams. It starts out last.
+
+- **Light** — directional (parallel, like the sun) or spot. Set its position, pan, tilt, cone, softness, colour and brightness. **Music** sets how far loudness and beats drive the brightness.
+- **Glass** — **Threshold** is how light an area must be to let light through, **Tint** how strongly the picture colours the beams, **Backlight** how much the picture is lit only from behind.
+- **Smoke** — a simulated gas: hot smoke pours in below the frame, rises, curls, cools and thins out, and casts shadows down the beams. Set its colour, density, rise, turbulence, fade and wind, plus an even **Haze**. **Music** sets how far bass, loudness, highs and beats push it around.
+
+It works best with pictures that have strong light and dark areas; the Voronoi effect with **Edge** turned up makes any picture look leaded.
+
+### Amp Shake
+
+Films the picture with a camera that the music rattles, like a phone next to a very loud amp (at the end of the Color list in **2D EFFECTS**). It follows the song's actual low-frequency waveform rather than a beat or loudness level. The picture is exposed row by row from the top, so a low note bends it into waves instead of just moving it, and each row blurs along the path it took. It needs a song loaded, works in 2D and both 3D render modes, and is included in exports.
+
+Like Stained Glass, it can be dragged anywhere in Color or Warps: effects above it are shaken, effects below it are applied to the shaken picture.
+
+- **Intensity** — how far the loudest notes throw the picture.
+- **Ripple** — 0 shakes the picture as one solid piece; higher bends it into more, tighter waves.
+- **Blur** — motion blur along the shake.
+- **Angle** — direction of the shake: 0 is sideways, 90 up and down.
+- **Resonance** — 0 follows all of the low end; higher makes the camera ring on certain notes and hold still on others.
+
+### Watercolor
+
+Repaints the picture or video in watercolor (in the Color list in **2D EFFECTS**). Each frame is simplified into washes that seed wet paint, which then keeps flowing and bleeding; bass stirs it, and beats drop water and color into it. Works in 2D and both 3D render modes, and is included in exports. Drag it anywhere in Color or Warps: it paints everything above it.
+
+- **Brush** — size of the washes.
+- **Wetness** — how far paint flows and bleeds.
+- **Follow** — how quickly the paint catches up with the picture. Raise it for fast video.
+- **Blooms** — spots of the picture's own colors that burst open on beats.
+- **Edges**, **Paper**, **Pigment** — dried rims, paper texture, strength of the paint.
+- **Coverage** — how much of the paper is painted. Automate it from 0 to 100 to have the picture paint itself in.
+- **Music** — how much the song drives it.
+
+### Branches (particle effect)
+
+**3D ASSETS → Load Particle Effect → Branches** grows a tree out of points of light (shown in the 3D render modes). Tips feel their way forward, avoid space that is already taken, split and die; nothing follows a preset path. The music sets how fast they grow and how often they split, and beats throw the branches out into veils.
+
+- **Growth**, **Branching** — speed of the tips, and how readily they split.
+- **History** — seconds a branch stays before it fades.
+- **Density**, **Tree Size**, **Size Min/Max** — points per branch, size of the tree and of the points. For a denser tree also raise the particle budget.
+- **Displace**, **Detail** — how far, and how finely, the music pulls branches apart.
+- **Spread** — 0 grows in one direction (set by Rotation), 3.14 in all directions.
+- **Music** — 0 grows steadily, 1 grows only with the music.
 
 ### Cinematic Zoom
 
@@ -196,8 +245,8 @@ Windows may show a SmartScreen warning ("Windows protected your PC") the first t
 ```bash
 git clone https://github.com/kwehage/kaos-reactor.git
 cd kaos-reactor
-meson setup build
-meson compile -C build
+meson setup builddir
+meson compile -C builddir
 ```
 
 The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them into the binary as Qt resources. The resulting binary is self-contained and can be copied or installed anywhere without needing any shader files alongside it.
@@ -207,10 +256,21 @@ The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them in
 ## Run
 
 ```bash
-./build/kaos_reactor
+./builddir/kaos_reactor
 ```
 
 Load audio and an image via **File → Open Audio / Open Image**, or drag and drop files directly onto the preview. Use the timeline scrubber to preview the sync, then export when ready.
+
+### Trimming, fades and clip audio
+
+Select an image or video under **IMAGES / VIDEO** in the right panel. Its settings apply to every clip of it on the timeline, and are saved with the project.
+
+- **Trim Start** and **Trim End** cut footage off the beginning and end of a video (also in shuffle mode). Clips placed after it move along when the timeline is built from clip audio.
+- **Fade In / Out** fade the picture from and to black, and the clip's own audio with it.
+- **Use Clip Audio** plays the video's own audio wherever it sits on the timeline. Turn it on for several videos to play them in sequence. It replaces a loaded song, and the timeline becomes as long as its clips; loading a song switches back.
+- **Add to End of Timeline** places the image or video after the last clip.
+
+Drag clips on the media timeline to move them, or drag their edges to change how long they show. Right-click a clip to set an exact length.
 
 ---
 

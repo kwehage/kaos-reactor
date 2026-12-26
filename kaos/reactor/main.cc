@@ -38,19 +38,21 @@ int main(int argc, char* argv[]) {
     QCommandLineParser parser;
     parser.addOption({"image", "Image file to load at startup.", "path"});
     parser.addOption({"audio", "Audio file to load at startup.", "path"});
+    parser.addOption({"video", "Video file to load at startup.", "path"});
     parser.process(app);
 
     kaos::reactor::App window;
     window.show();
 
-    if (parser.isSet("image") || parser.isSet("audio")) {
+    if (parser.isSet("image") || parser.isSet("audio") || parser.isSet("video")) {
         QTimer::singleShot(200, &window, [&window, &parser]() {
             if (parser.isSet("image"))
                 window.load_image(parser.value("image"));
+            if (parser.isSet("video"))
+                window.load_video(parser.value("video"));
             if (parser.isSet("audio"))
                 window.load_audio(parser.value("audio"));
         });
     }
-
     return app.exec();
 }

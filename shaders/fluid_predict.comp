@@ -1,0 +1,49 @@
+#version 450
+layout(local_size_x = 256) in;
+
+// ── shared (see fluid_common.glsl) ──────────────────────────────────────────
+struct Particle { vec4 pos_lt; vec4 vel_mlt; vec4 color; vec4 size_aux; };
+layout(std430, binding = 1) buffer Particles  { Particle particles[]; };
+layout(std430, binding = 2) buffer Pred       { vec4 pred[];  };
+layout(std430, binding = 3) buffer GridCount  { uint cell_count[]; };
+layout(std430, binding = 4) buffer GridItems  { uint cell_items[]; };
+layout(std430, binding = 5) buffer Delta      { vec4 delta[]; };
+layout(std140, binding = 0) uniform ParticleComputeUBO {
+    vec4 emitter_pos; vec4 emitter_dir; vec4 color_a; vec4 color_b; vec4 timing;
+    vec4 speed; vec4 audio; vec4 field; vec4 camera_pos; uvec4 ctrl;
+    vec4 fluid0; vec4 fluid1;
+} cu;
+const uint GRID = 32u; const uint NCELLS = GRID*GRID*GRID; const uint MAXPER = 96u;
+// ────────────────────────────────────────────────────────────────────────────
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= cu.ctrl.w || cu.ctrl.z != 27u) return;
+    if (particles[i].pos_lt.w <= 0.0) { pred[i] = vec4(particles[i].pos_lt.xyz, 0.0); return; }
+
+    float dt = cu.speed.z;
+    float t  = cu.speed.w;
+    vec3  pos = particles[i].pos_lt.xyz;
+    vec3  vel = particles[i].vel_mlt.xyz;
+
+    float H  = cu.fluid0.x;
+    vec3  c0 = cu.emitter_pos.xyz;
+
+    // Near-zero gravity with a Y spring back to centre so blobs float mid-tank.
+    vel.y -= 0.04 * dt;
+    float dy = pos.y - c0.y;
+    vel.y -= dy * 0.08 * dt;
+
+    // Sinusoidal shear: different lateral velocities at different heights
+    // elongate the blobs into slow helical tendrils.
+    float ky    = (pos.y - c0.y) * 2.2 / H;
+    float tp    = t * 0.045;
+    float shear = 0.038;
+    vel.x += shear * sin(ky + tp)          * dt;
+    vel.z += shear * sin(ky + tp + 1.5708) * dt;
+
+    // Beat splash: brief upward kick.
+    vel.y += cu.audio.z * cu.fluid1.y;
+
+    pred[i] = vec4(pos + vel * dt, 0.0);
+}

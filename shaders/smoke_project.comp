@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "glass_common.glsl"
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(binding = 1) uniform sampler3D u_vel;
+layout(binding = 2) uniform sampler3D u_prs;
+layout(rgba16f, binding = 3) uniform writeonly image3D o_vel;
+
+void main() {
+    ivec3 c = ivec3(gl_GlobalInvocationID), n = textureSize(u_vel, 0);
+    if (any(greaterThanEqual(c, n))) return;
+    float p = texelFetch(u_prs, c, 0).r;
+    vec3 hi = vec3(c.x < n.x - 1 ? texelFetch(u_prs, c + ivec3(1,0,0), 0).r : 0.0,
+                   c.y < n.y - 1 ? texelFetch(u_prs, c + ivec3(0,1,0), 0).r : 0.0,
+                   c.z < n.z - 1 ? texelFetch(u_prs, c + ivec3(0,0,1), 0).r : 0.0);
+    vec3 lo = vec3(c.x > 0 ? texelFetch(u_prs, c - ivec3(1,0,0), 0).r : 0.0,
+                   c.y > 0 ? texelFetch(u_prs, c - ivec3(0,1,0), 0).r : p,
+                   c.z > 0 ? texelFetch(u_prs, c - ivec3(0,0,1), 0).r : p);
+    vec3 u = texelFetch(u_vel, c, 0).xyz - 0.5 * (hi - lo);
+    if (c.y == 0) u.y = max(u.y, 0.0);
+    if (c.z == 0) u.z = max(u.z, 0.0);
+    imageStore(o_vel, c, vec4(u, 0.0));
+}
