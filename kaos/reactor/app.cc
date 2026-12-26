@@ -1044,7 +1044,7 @@ void App::build_layout() {
         {
             auto* asset_drop = new MediaDropFilter(asset_browser_,
                 [this](const QString& path) {
-                    static const QSet<QString> asset_exts{"gltf", "glb", "obj", "ply", "splat"};
+                    static const QSet<QString> asset_exts{"gltf", "glb", "obj", "ply", "splat", "spz"};
                     if (asset_exts.contains(QFileInfo(path).suffix().toLower()))
                         load_3d_asset(path);
                 });
@@ -6674,7 +6674,7 @@ void App::do_load_project(const QString& path) {
             const QJsonArray p = t["position"].toArray();
             a.transform.position = QVector3D(float(p.at(0).toDouble()), float(p.at(1).toDouble()),
                                              float(p.at(2).toDouble()));
-            a.transform.pitch = float(t["pitch"].toDouble(180.0));
+            a.transform.pitch = float(t["pitch"].toDouble(a.transform.pitch));
             a.transform.yaw   = float(t["yaw"].toDouble());
             a.transform.roll  = float(t["roll"].toDouble());
             a.transform.scale = float(t["scale"].toDouble(1.0));
@@ -6712,7 +6712,7 @@ void App::do_load_project(const QString& path) {
 
 void App::open_3d_asset() {
     QString path = QFileDialog::getOpenFileName(this, "Open 3D Asset", {},
-        "3D Assets (*.gltf *.glb *.obj *.ply *.splat);;Gaussian Splats (*.ply *.splat)",
+        "3D Assets (*.gltf *.glb *.obj *.ply *.splat *.spz);;Gaussian Splats (*.ply *.splat *.spz)",
         nullptr, QFileDialog::DontUseNativeDialog);
     if (!path.isEmpty())
         load_3d_asset(path);
@@ -6823,7 +6823,7 @@ void App::on_scene_loaded() {
 App::SplatAsset App::default_splat_asset(const QString& path) {
     SplatAsset a;
     a.path            = path;
-    a.transform.pitch = 180.f;
+    a.transform.pitch = SplatLoader::is_y_up(path) ? 0.f : 180.f;
     return a;
 }
 

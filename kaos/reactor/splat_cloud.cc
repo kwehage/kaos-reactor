@@ -3,12 +3,14 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFloat16>
+#include <zlib.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <numbers>
 #include <string>
 
 namespace kaos::reactor {
@@ -41,7 +43,11 @@ static float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
 
 bool SplatLoader::is_splat_file(const QString& path) {
     const QString ext = QFileInfo(path).suffix().toLower();
-    return ext == "ply" || ext == "splat";
+    return ext == "ply" || ext == "splat" || ext == "spz";
+}
+
+bool SplatLoader::is_y_up(const QString& path) {
+    return QFileInfo(path).suffix().toLower() == "spz";
 }
 
 // One Gaussian as read from a file, in source coordinates.
@@ -184,6 +190,144 @@ static float read_ply_value(const uchar* p, int size, int kind) {
     }
 }
 
+struct PlyElement {
+    std::string name;
+    qint64      count{0};
+    int         stride{0};
+    std::vector<PlyProperty> props;
+    bool        has_list{false};
+
+    const PlyProperty* find(const std::string& prop) const {
+        for (const PlyProperty& p : props)
+            if (p.name == prop) return &p;
+        return nullptr;
+    }
+};
+
+// ── Compressed .ply (PlayCanvas / SuperSplat) ────────────────────────────────
+// Gaussians come in chunks of 256 that share bounds ("chunk" element). Each vertex is four
+// uints: position and log scale as 11-10-11 bit fractions of the chunk's bounds, rotation as
+// the smallest three components (2-bit index of the largest, 3 × 10 bits), and colour as
+// 8-bit RGBA (colour from the DC term, alpha = opacity), optionally within the chunk's colour
+// bounds. An optional "sh" element holds f_rest_* as bytes.
+
+static float unorm(uint32_t v, int bits) {
+    return float(v & ((1u << bits) - 1u)) / float((1u << bits) - 1u);
+}
+
+static void load_compressed_ply(SplatCloud& cloud, const uchar* data, qint64 file_size,
+                                qint64 header_end, const std::vector<PlyElement>& elements) {
+    static constexpr float kShC0 = 0.28209479177387814f;
+    const PlyElement* chunk = nullptr;
+    const PlyElement* vertex = nullptr;
+    const PlyElement* shel = nullptr;
+    qint64 chunk_off = 0, vertex_off = 0, sh_off = 0;
+    qint64 offset = header_end;
+    for (const PlyElement& e : elements) {
+        if (e.has_list) {
+            cloud.error = "Unsupported compressed PLY layout (list property)";
+            return;
+        }
+        if (e.name == "chunk")  { chunk = &e;  chunk_off = offset; }
+        if (e.name == "vertex") { vertex = &e; vertex_off = offset; }
+        if (e.name == "sh")     { shel = &e;   sh_off = offset; }
+        offset += e.count * e.stride;
+    }
+    if (offset > file_size) {
+        cloud.error = "Compressed PLY file is truncated";
+        return;
+    }
+    if (!chunk || !vertex || vertex->count <= 0 ||
+        vertex->count > std::numeric_limits<int>::max() / SplatCloud::kGeomWords ||
+        chunk->count * 256 < vertex->count) {
+        cloud.error = "Compressed PLY is missing its chunk or vertex data";
+        return;
+    }
+    const char* kChunkNames[18] = {
+        "min_x", "min_y", "min_z", "max_x", "max_y", "max_z",
+        "min_scale_x", "min_scale_y", "min_scale_z", "max_scale_x", "max_scale_y", "max_scale_z",
+        "min_r", "min_g", "min_b", "max_r", "max_g", "max_b"};
+    const PlyProperty* cp[18];
+    for (int i = 0; i < 18; ++i) {
+        cp[i] = chunk->find(kChunkNames[i]);
+        if (i < 12 && !cp[i]) {
+            cloud.error = QString("Compressed PLY chunk lacks %1").arg(kChunkNames[i]);
+            return;
+        }
+    }
+    const bool color_bounds = cp[12] && cp[13] && cp[14] && cp[15] && cp[16] && cp[17];
+    const char* kPacked[4] = {"packed_position", "packed_rotation", "packed_scale", "packed_color"};
+    const PlyProperty* vp[4];
+    for (int i = 0; i < 4; ++i) {
+        vp[i] = vertex->find(kPacked[i]);
+        if (!vp[i] || vp[i]->size != 4 || vp[i]->type == 2) {
+            cloud.error = QString("Compressed PLY vertex lacks uint %1").arg(kPacked[i]);
+            return;
+        }
+    }
+    int rest = 0;
+    std::vector<const PlyProperty*> prest;
+    if (shel && shel->count >= vertex->count) {
+        while (const PlyProperty* p = shel->find("f_rest_" + std::to_string(rest))) {
+            prest.push_back(p);
+            ++rest;
+        }
+    }
+    int degree = 0;
+    if      (rest >= 45) degree = 3;
+    else if (rest >= 24) degree = 2;
+    else if (rest >= 9)  degree = 1;
+    const int rest_per_channel = rest / 3;
+
+    allocate(cloud, int(vertex->count), degree);
+    RawSplat raw{};
+    float bounds[18]{};
+    for (qint64 i = 0; i < vertex->count; ++i) {
+        if (i % 256 == 0) {
+            const uchar* row = data + chunk_off + (i / 256) * chunk->stride;
+            for (int k = 0; k < 18; ++k)
+                bounds[k] = cp[k] ? read_ply_value(row + cp[k]->offset, cp[k]->size, cp[k]->type) : 0.f;
+        }
+        const uchar* row = data + vertex_off + i * vertex->stride;
+        uint32_t w[4];
+        for (int k = 0; k < 4; ++k) std::memcpy(&w[k], row + vp[k]->offset, 4);
+
+        const float f_pos[3] = {unorm(w[0] >> 21, 11), unorm(w[0] >> 11, 10), unorm(w[0], 11)};
+        const float f_scl[3] = {unorm(w[2] >> 21, 11), unorm(w[2] >> 11, 10), unorm(w[2], 11)};
+        for (int a = 0; a < 3; ++a) {
+            raw.pos[a]       = bounds[a] + (bounds[3 + a] - bounds[a]) * f_pos[a];
+            raw.log_scale[a] = bounds[6 + a] + (bounds[9 + a] - bounds[6 + a]) * f_scl[a];
+        }
+
+        // Rotation in PLY order (rot_0..3 = w x y z): the largest component is implied.
+        const float norm = std::sqrt(2.f);
+        const float s3[3] = {(unorm(w[1] >> 20, 10) - 0.5f) * norm,
+                             (unorm(w[1] >> 10, 10) - 0.5f) * norm,
+                             (unorm(w[1], 10) - 0.5f) * norm};
+        const float m = std::sqrt(std::max(0.f, 1.f - (s3[0] * s3[0] + s3[1] * s3[1] + s3[2] * s3[2])));
+        const int largest = int(w[1] >> 30);
+        for (int a = 0, k = 0; a < 4; ++a) raw.rot[a] = a == largest ? m : s3[k++];
+
+        float rgba[4] = {unorm(w[3] >> 24, 8), unorm(w[3] >> 16, 8), unorm(w[3] >> 8, 8),
+                         unorm(w[3], 8)};
+        if (color_bounds)
+            for (int c = 0; c < 3; ++c) rgba[c] = bounds[12 + c] + (bounds[15 + c] - bounds[12 + c]) * rgba[c];
+        for (int c = 0; c < 3; ++c) raw.sh[c] = (rgba[c] - 0.5f) / kShC0;
+        raw.opacity = rgba[3];
+
+        if (degree > 0) {
+            const uchar* srow = data + sh_off + i * shel->stride;
+            for (int k = 1; k < cloud.sh_coeffs; ++k)
+                for (int c = 0; c < 3; ++c) {
+                    const PlyProperty* p = prest[size_t(c * rest_per_channel + (k - 1))];
+                    const float n = read_ply_value(srow + p->offset, p->size, p->type);
+                    raw.sh[k * 3 + c] = ((n + 0.5f) / 256.f - 0.5f) * 8.f;
+                }
+        }
+        pack(cloud, int(i), raw);
+    }
+}
+
 static SplatCloud load_ply(const QString& path) {
     SplatCloud cloud;
     cloud.source_path = path;
@@ -213,14 +357,7 @@ static SplatCloud load_ply(const QString& path) {
         return cloud;
     }
 
-    struct Element {
-        std::string name;
-        qint64      count{0};
-        int         stride{0};
-        std::vector<PlyProperty> props;
-        bool        has_list{false};
-    };
-    std::vector<Element> elements;
+    std::vector<PlyElement> elements;
     bool binary_le = false;
     for (;;) {
         if (pos >= file_size) {
@@ -244,12 +381,12 @@ static SplatCloud load_ply(const QString& path) {
         if (tok[0] == "format" && tok.size() >= 2) {
             binary_le = tok[1] == "binary_little_endian";
         } else if (tok[0] == "element" && tok.size() >= 3) {
-            Element e;
+            PlyElement e;
             e.name  = tok[1];
             e.count = std::stoll(tok[2]);
             elements.push_back(e);
         } else if (tok[0] == "property" && tok.size() >= 3 && !elements.empty()) {
-            Element& e = elements.back();
+            PlyElement& e = elements.back();
             if (tok[1] == "list") { e.has_list = true; continue; }
             PlyProperty p;
             int kind = 0;
@@ -272,8 +409,8 @@ static SplatCloud load_ply(const QString& path) {
 
     // Skip elements before "vertex" (none in practice) and find the vertex block.
     qint64 offset = pos;
-    const Element* vertex = nullptr;
-    for (const Element& e : elements) {
+    const PlyElement* vertex = nullptr;
+    for (const PlyElement& e : elements) {
         if (e.name == "vertex") { vertex = &e; break; }
         if (e.has_list) {
             cloud.error = "Unsupported PLY layout (list before vertex data)";
@@ -285,10 +422,11 @@ static SplatCloud load_ply(const QString& path) {
         cloud.error = "PLY has no vertex element";
         return cloud;
     }
-    for (const Element& e : elements) {
+    for (const PlyElement& e : elements) {
         if (e.name == "chunk") {
-            cloud.error = "Compressed (PlayCanvas) PLY files are not supported; "
-                          "export an uncompressed 3DGS .ply";
+            load_compressed_ply(cloud, data, file_size, pos, elements);
+            file.unmap(const_cast<uchar*>(data));
+            if (cloud.error.isEmpty()) normalize(cloud);
             return cloud;
         }
     }
@@ -410,10 +548,188 @@ static SplatCloud load_splat(const QString& path) {
     return cloud;
 }
 
+// ── .spz (Niantic) ───────────────────────────────────────────────────────────
+// Versions 1–3: a gzip stream holding a 16-byte header (magic "NGSP", version, count,
+// SH degree, fractional bits, flags, reserved) and then, attribute by attribute for all
+// Gaussians: positions (24-bit fixed point; float16 in version 1), alphas (8-bit opacity),
+// colours (8-bit, DC term scaled by 0.15), log scales (8-bit, /16 - 10), rotations (version 2:
+// x y z as 8-bit, w implied; version 3: smallest three, 2 + 3 × 10 bits, x y z w order) and
+// SH (8-bit, coefficient-major, colour inner). Data are in RUB coordinates (y up).
+// Version 4 uses zstd and is not read.
+
+static bool gunzip(const uchar* data, qint64 size, std::vector<uchar>& out, QString& error) {
+    z_stream zs{};
+    if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+        error = "zlib initialisation failed";
+        return false;
+    }
+    out.resize(size_t(std::max<qint64>(size * 3, 1 << 20)));
+    zs.next_in  = const_cast<Bytef*>(data);
+    zs.avail_in = uInt(std::min<qint64>(size, std::numeric_limits<uInt>::max()));
+    qint64 consumed = 0;
+    int rc = Z_OK;
+    while (rc != Z_STREAM_END) {
+        if (zs.total_out >= out.size()) out.resize(out.size() * 2);
+        zs.next_out  = out.data() + zs.total_out;
+        zs.avail_out = uInt(std::min<size_t>(out.size() - zs.total_out,
+                                             std::numeric_limits<uInt>::max()));
+        const uLong before = zs.total_in;
+        rc = inflate(&zs, Z_NO_FLUSH);
+        consumed += qint64(zs.total_in - before);
+        if (zs.avail_in == 0 && consumed < size) {
+            zs.next_in  = const_cast<Bytef*>(data + consumed);
+            zs.avail_in = uInt(std::min<qint64>(size - consumed, std::numeric_limits<uInt>::max()));
+        }
+        if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
+            error = QString("Corrupt gzip data (%1)").arg(zs.msg ? zs.msg : "zlib error");
+            inflateEnd(&zs);
+            return false;
+        }
+        if (rc == Z_BUF_ERROR && zs.avail_in == 0 && consumed >= size) {
+            error = "Truncated gzip data";
+            inflateEnd(&zs);
+            return false;
+        }
+    }
+    out.resize(zs.total_out);
+    inflateEnd(&zs);
+    return true;
+}
+
+static SplatCloud load_spz(const QString& path) {
+    static constexpr float kColorScale = 0.15f;
+    SplatCloud cloud;
+    cloud.source_path = path;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        cloud.error = "Cannot open " + path;
+        return cloud;
+    }
+    const qint64 size = file.size();
+    const uchar* data = file.map(0, size);
+    if (!data || size < 4) {
+        cloud.error = "Cannot read " + path;
+        return cloud;
+    }
+    if (std::memcmp(data, "NGSP", 4) == 0) {
+        cloud.error = "This .spz is version 4 (zstd compressed), which is not supported yet";
+        return cloud;
+    }
+    if (data[0] != 0x1f || data[1] != 0x8b) {
+        cloud.error = "Not an .spz file";
+        return cloud;
+    }
+    std::vector<uchar> buf;
+    const bool ok = gunzip(data, size, buf, cloud.error);
+    file.unmap(const_cast<uchar*>(data));
+    if (!ok) return cloud;
+    if (buf.size() < 16) {
+        cloud.error = ".spz header is truncated";
+        return cloud;
+    }
+    uint32_t magic, version, count;
+    std::memcpy(&magic, buf.data(), 4);
+    std::memcpy(&version, buf.data() + 4, 4);
+    std::memcpy(&count, buf.data() + 8, 4);
+    const int file_degree = buf[12];
+    const int frac_bits   = buf[13];
+    if (magic != 0x5053474eu) {
+        cloud.error = "Not an .spz file (bad magic)";
+        return cloud;
+    }
+    if (version < 1 || version > 3) {
+        cloud.error = QString("Unsupported .spz version %1").arg(version);
+        return cloud;
+    }
+    if (file_degree > 4 || count == 0 ||
+        count > uint32_t(std::numeric_limits<int>::max() / SplatCloud::kGeomWords)) {
+        cloud.error = ".spz header is out of range";
+        return cloud;
+    }
+    const size_t n        = count;
+    const size_t file_dim = size_t((file_degree + 1) * (file_degree + 1) - 1);   // per channel
+    const size_t pos_b    = n * 3 * (version == 1 ? 2 : 3);
+    const size_t rot_b    = n * (version >= 3 ? 4 : 3);
+    const size_t need     = 16 + pos_b + n + n * 3 + n * 3 + rot_b + n * file_dim * 3;
+    if (buf.size() < need) {
+        cloud.error = ".spz data is truncated";
+        return cloud;
+    }
+    const uchar* pos   = buf.data() + 16;
+    const uchar* alpha = pos + pos_b;
+    const uchar* color = alpha + n;
+    const uchar* scale = color + n * 3;
+    const uchar* rot   = scale + n * 3;
+    const uchar* sh    = rot + rot_b;
+
+    const int degree = std::min(file_degree, 3);   // degree 4 terms are dropped
+    allocate(cloud, int(n), degree);
+    const float fixed_scale = 1.f / float(1 << frac_bits);
+    RawSplat raw{};
+    for (size_t i = 0; i < n; ++i) {
+        for (int a = 0; a < 3; ++a) {
+            const size_t k = i * 3 + size_t(a);
+            if (version == 1) {
+                uint16_t h;
+                std::memcpy(&h, pos + k * 2, 2);
+                qfloat16 f;
+                std::memcpy(static_cast<void*>(&f), &h, 2);
+                raw.pos[a] = float(f);
+            } else {
+                int32_t v = int32_t(pos[k * 3]) | (int32_t(pos[k * 3 + 1]) << 8) |
+                            (int32_t(pos[k * 3 + 2]) << 16);
+                if (v & 0x800000) v |= int32_t(0xff000000u);
+                raw.pos[a] = float(v) * fixed_scale;
+            }
+            raw.log_scale[a] = float(scale[k]) / 16.f - 10.f;
+            raw.sh[a]        = (float(color[k]) / 255.f - 0.5f) / kColorScale;
+        }
+        raw.opacity = float(alpha[i]) / 255.f;
+
+        float q[4];   // x y z w
+        if (version >= 3) {
+            const uchar* r = rot + i * 4;
+            uint32_t comp = uint32_t(r[0]) | (uint32_t(r[1]) << 8) | (uint32_t(r[2]) << 16) |
+                            (uint32_t(r[3]) << 24);
+            static constexpr uint32_t kMask = (1u << 9) - 1u;
+            const int largest = int(comp >> 30);
+            float sum = 0.f;
+            for (int c = 3; c >= 0; --c) {
+                if (c == largest) continue;
+                const uint32_t mag = comp & kMask;
+                const bool neg = (comp >> 9) & 1u;
+                comp >>= 10;
+                q[c] = float(std::numbers::sqrt2 * 0.5) * float(mag) / float(kMask);
+                if (neg) q[c] = -q[c];
+                sum += q[c] * q[c];
+            }
+            q[largest] = std::sqrt(std::max(0.f, 1.f - sum));
+        } else {
+            const uchar* r = rot + i * 3;
+            float sum = 0.f;
+            for (int c = 0; c < 3; ++c) {
+                q[c] = float(r[c]) / 127.5f - 1.f;
+                sum += q[c] * q[c];
+            }
+            q[3] = std::sqrt(std::max(0.f, 1.f - sum));
+        }
+        raw.rot[0] = q[3]; raw.rot[1] = q[0]; raw.rot[2] = q[1]; raw.rot[3] = q[2];
+
+        const uchar* s_i = sh + i * file_dim * 3;
+        for (int k = 1; k < cloud.sh_coeffs; ++k)
+            for (int c = 0; c < 3; ++c)
+                raw.sh[k * 3 + c] = (float(s_i[size_t(k - 1) * 3 + size_t(c)]) - 128.f) / 128.f;
+        pack(cloud, int(i), raw);
+    }
+    normalize(cloud);
+    return cloud;
+}
+
 SplatCloud SplatLoader::load(const QString& path) {
     const QString ext = QFileInfo(path).suffix().toLower();
     if (ext == "ply")   return load_ply(path);
     if (ext == "splat") return load_splat(path);
+    if (ext == "spz")   return load_spz(path);
     SplatCloud cloud;
     cloud.source_path = path;
     cloud.error = "Unsupported splat format: " + ext;

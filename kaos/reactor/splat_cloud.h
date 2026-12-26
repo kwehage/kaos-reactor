@@ -46,11 +46,14 @@ struct SplatCloud {
 };
 
 struct SplatLoader {
-    // .ply (the 3DGS training output: x y z, f_dc_*, f_rest_*, opacity, scale_*, rot_*)
-    // and .splat (antimatter15: 32 bytes per Gaussian, colour only).
+    // .ply (the 3DGS training output: x y z, f_dc_*, f_rest_*, opacity, scale_*, rot_*,
+    // or the PlayCanvas / SuperSplat compressed layout), .splat (antimatter15: 32 bytes per
+    // Gaussian, colour only) and .spz (Niantic, versions 1–3, gzip).
     static SplatCloud load(const QString& path);
 
     static bool is_splat_file(const QString& path);
+    // True when the file's data is y-up (.spz is RUB); 3DGS captures are y-down.
+    static bool is_y_up(const QString& path);
 };
 
 } // namespace kaos::reactor

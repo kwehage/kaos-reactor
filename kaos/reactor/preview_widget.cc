@@ -58,7 +58,7 @@ static bool is_video_file(const QString& path) {
 }
 
 static bool is_3d_asset_file(const QString& path) {
-    static const QSet<QString> exts{"gltf", "glb", "obj", "ply", "splat"};
+    static const QSet<QString> exts{"gltf", "glb", "obj", "ply", "splat", "spz"};
     return exts.contains(QFileInfo(path).suffix().toLower());
 }
 
