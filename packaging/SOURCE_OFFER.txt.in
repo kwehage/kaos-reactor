@@ -1,0 +1,50 @@
+kaos::reactor @TAG@ (@PLATFORM@): where to get the source code
+================================================================
+
+This package contains kaos::reactor, licensed under the GNU General Public
+License version 3 or later, and third-party libraries licensed under the
+GPL-2.0, GPL-3.0, LGPL-2.1, LGPL-3.0 and other licenses. The file
+licenses/MANIFEST.tsv lists every bundled file, the package it was taken
+from and that package's version. The license texts are in licenses/.
+
+The Corresponding Source of everything in this package is offered from the
+same place as the package itself, the GitHub release page:
+
+    @RELEASE_URL@
+
+That page holds, next to this package:
+
+  * "Source code (tar.gz)" and "Source code (zip)": the complete source of
+    kaos::reactor at tag @TAG@, including its build scripts (meson.build,
+    .github/workflows/release.yml, packaging/).
+  * kaos-reactor-@TAG@-@PLATFORM@-third-party-sources.tar (split into
+    numbered .partNN files when larger than 2 GB; join them with cat):
+    the source packages of the bundled third-party libraries, at the exact
+    versions in licenses/MANIFEST.tsv, with SOURCES.tsv listing each file
+    and its sha256. For the Windows package these are the MSYS2 source
+    packages; for the AppImage, the Ubuntu source packages, the Qt module
+    sources, the FFmpeg release and Qt provisioning scripts that build the
+    FFmpeg shipped with Qt, and the AppImage runtime source.
+
+Access to the source is provided in the same way, through the same place
+and at no charge, as access to this package, as provided by:
+
+  * GPL-3.0 section 6(d): "Convey the object code by offering access from a
+    designated place (gratis or for a charge), and offer equivalent access
+    to the Corresponding Source in the same way through the same place at
+    no further charge." (also LGPL-3.0 section 4, which refers to it)
+  * GPL-2.0 section 3: "If distribution of executable or object code is
+    made by offering access to copy from a designated place, then offering
+    equivalent access to copy the source code from the same place counts as
+    distribution of the source code."
+  * LGPL-2.1 section 6(d): "If distribution of the work is made by offering
+    access to copy from a designated place, offer equivalent access to copy
+    the above specified materials from the same place."
+
+The source assets stay on the release page for as long as the package does,
+and for at least three years after the last download of this version is
+offered. If any of them cannot be reached, open an issue at
+
+    @REPO_URL@/issues
+
+and a copy will be provided at no charge beyond the cost of the transfer.

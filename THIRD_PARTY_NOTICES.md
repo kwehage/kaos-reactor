@@ -54,16 +54,51 @@ requires the corresponding source for the exact builds shipped, given with the
 binaries or by a written offer, plus the license texts. The same applies to
 kaos-reactor itself.
 
-## Open gaps in the release packages
+## License texts and source in the release packages
 
-- The v0.0.3 packages contain no license texts. They need the GPL-3.0 (kaos-reactor,
-  FFmpeg, x264), GPL-2.0 (FFTW), LGPL-2.1 and LGPL-3.0 (Qt, libsndfile, FFmpeg
-  libraries), the MIT texts below, the zlib notice and the BSD-3-Clause text of
-  zstd.
-- They contain no corresponding source or written offer for the binaries shipped,
-  including the bundled FFmpeg and FFTW builds and their own dependencies.
-- `release.yml` installs neither the FFmpeg development packages nor MaterialX,
-  which the current `meson.build` and `scene_loader.cc` need.
+From the next tagged release on, `.github/workflows/release.yml` runs
+`packaging/compliance.sh` on the AppDir and on the Windows distribution
+folder before packaging them. The script maps every bundled library, plugin
+and executable to the package it was copied from: Ubuntu packages with
+`dpkg -S`, MSYS2 packages with `pacman -Qo`, and the Qt, Qt FFmpeg and Qt ICU
+builds installed by aqtinstall. It stops the build when a file maps to no
+package. Each package then contains:
+
+- `licenses/MANIFEST.tsv`: every bundled file with its package, version and
+  source package;
+- `licenses/kaos-reactor/`: this file, the kaos-reactor LICENSE and the
+  tinyobjloader license;
+- `licenses/common/`: the GPL-2.0, GPL-3.0, LGPL-2.1 and LGPL-3.0 texts and the
+  Qt GPL Exception;
+- `licenses/packages/<package>/`: the license files that each package installs
+  (Debian `copyright` files, MSYS2 `share/licenses`), the `LICENSES/` folders of
+  the Qt module sources, the FFmpeg and ICU license files and FFmpeg's configure
+  line, and the AppImage runtime licenses (type2-runtime MIT, libfuse LGPL-2.1,
+  squashfuse BSD-2-Clause, zstd BSD-3-Clause);
+- `SOURCE_OFFER.txt`: where the corresponding source is, under GPL-3.0
+  section 6(d), GPL-2.0 section 3 and LGPL-2.1 section 6(d).
+
+The same step downloads the source packages for the exact versions bundled
+and attaches them to the GitHub release as
+`kaos-reactor-<tag>-<platform>-third-party-sources.tar`. They are the Ubuntu
+source packages (`apt-get source`), the MSYS2 source packages
+(repo.msys2.org/mingw/sources), the Qt module sources (download.qt.io), the
+FFmpeg release and qt5 provisioning scripts that build the FFmpeg shipped
+with Qt, the ICU release, and the AppImage runtime with the libfuse and
+squashfuse releases it builds. The kaos-reactor source is the release's
+"Source code" archive.
+
+The tinyobjloader header is vendored in
+`third_party/MaterialXRender/External/TinyObjLoader/` (from MaterialX v1.39.6,
+identical to the MaterialX package), because Ubuntu and MSYS2 have no
+MaterialX package.
+
+Remaining gaps:
+
+- The v0.0.3 and earlier packages have no license texts and no source assets.
+- An MSYS2 package that installs no license file gets only its declared
+  license (`PACKAGE-INFO.txt`) and the common texts; the build log warns about
+  each one.
 
 ## Linked by kaos-reactor
 
@@ -76,7 +111,7 @@ kaos-reactor itself.
 | libsndfile | audio file decoding | LGPL-2.1-or-later | shared library | [libsndfile](https://github.com/libsndfile/libsndfile/blob/master/COPYING) |
 | nlohmann/json | JSON parsing (header-only) | MIT | compiled in | [nlohmann/json](https://github.com/nlohmann/json/blob/develop/LICENSE.MIT) |
 | tinygltf (`third_party/tiny_gltf.h`) | glTF loading (header-only; built without its bundled stb_image or json) | MIT | compiled in | [syoyo/tinygltf](https://github.com/syoyo/tinygltf/blob/release/LICENSE) |
-| tinyobjloader (from the MaterialX headers, `MaterialXRender/External/TinyObjLoader`) | OBJ loading (header-only) | MIT; MaterialX itself is Apache-2.0 | compiled in | [tinyobjloader](https://github.com/tinyobjloader/tinyobjloader/blob/release/LICENSE), [MaterialX](https://github.com/AcademySoftwareFoundation/MaterialX/blob/main/LICENSE) |
+| tinyobjloader (`third_party/MaterialXRender/External/TinyObjLoader`, from MaterialX v1.39.6) | OBJ loading (header-only) | MIT; MaterialX itself is Apache-2.0 | compiled in | [tinyobjloader](https://github.com/tinyobjloader/tinyobjloader/blob/release/LICENSE), [MaterialX](https://github.com/AcademySoftwareFoundation/MaterialX/blob/main/LICENSE) |
 | GCC runtime (libstdc++, libgcc) | C++ runtime | GPL-3.0 with the GCC Runtime Library Exception | shared library | [GCC exception](https://www.gnu.org/licenses/gcc-exception-3.1.html) |
 | MinGW-w64 winpthreads (Windows) | threads | MIT and BSD-style | shared library | [mingw-w64](https://www.mingw-w64.org/) |
 
@@ -143,7 +178,7 @@ must, among other things:
   reverse engineering ([ffmpeg.org/legal.html](https://ffmpeg.org/legal.html)).
 
 kaos-reactor links all of these dynamically. The v0.0.3 packages contain no
-license texts and no source offer for the bundled libraries (see Open gaps).
+license texts and no source offer; later releases ship both (see above).
 
 License texts: [LGPL-3.0](https://www.gnu.org/licenses/lgpl-3.0.txt),
 [LGPL-2.1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt),
