@@ -1,8 +1,8 @@
 # Third-party notices
 
-kaos::reactor is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE).
-That license covers only the kaos::reactor source code. The third-party
-components below keep their own licenses.
+kaos::reactor is licensed under the [GNU General Public License, version 3 or
+later](LICENSE) (GPL-3.0-or-later). That license covers the kaos::reactor source
+code. The third-party components below keep their own licenses.
 
 This file lists each component that the source code uses, links or bundles,
 along with its license and the obligations the license sets. It was compiled
@@ -12,16 +12,21 @@ and the contents of the v0.0.3 release packages
 `kaos-reactor-v0.0.3-windows-x86_64.zip`). It states facts with sources and is
 not legal advice.
 
-## Open issues
+## GPL components
 
-These components are licensed under the GPL, which does not allow distributing
-kaos::reactor under the PolyForm Noncommercial License when they are linked
-into it. They are not resolved in this file.
+kaos::reactor is GPL-3.0-or-later, so it can link these components, and the
+combined work is distributed under GPL-3.0. The other licenses in this file are
+LGPL, permissive, or dual licenses with a GPL-compatible option, all listed as
+GPL-3.0-compatible by the FSF
+([license list](https://www.gnu.org/licenses/license-list.html)). The exception is
+`D3Dcompiler_47.dll` in the Windows zip, a proprietary Microsoft runtime file
+copied by `windeployqt6`. This file does not decide whether the System Library
+clause of GPL-3.0 section 1 covers it.
 
 1. **FFTW 3** (`fftw3f`, used for the audio FFT) is licensed under GPL-2.0-or-later
    ([FFTW FAQ, Q1.3](https://www.fftw.org/faq/section1.html)). kaos-reactor links it
    directly, and both v0.0.3 packages bundle it (`libfftw3f.so.3`, `libfftw3f-3.dll`,
-   FFTW 3.3.10). The FFTW FAQ states that non-free licenses are sold by MIT (Q1.3, Q1.4).
+   FFTW 3.3.10).
 2. **FFmpeg built with `--enable-gpl` and libx264.** The video export
    (`kaos/reactor/video_encoder.cc`) links libavcodec, libavformat, libavutil,
    libswscale and libswresample. It asks for `AV_CODEC_ID_H264` with the libx264
@@ -29,12 +34,13 @@ into it. They are not resolved in this file.
    with those options is libx264, which is GPL. FFmpeg states that "if those
    parts get used the GPL applies to all of FFmpeg"
    ([ffmpeg.org/legal.html](https://ffmpeg.org/legal.html)).
-   - The v0.0.3 Windows zip already bundles the MSYS2 FFmpeg (`avcodec-62.dll`,
-     whose license string reads "libavcodec license: GPL version 3 or later", built
+   - The v0.0.3 Windows zip bundles the MSYS2 FFmpeg (`avcodec-62.dll`, whose
+     license string reads "libavcodec license: GPL version 3 or later", built
      with `--enable-gpl` and linked to `libx264-165.dll` and `libx265-216.dll`).
      The MSYS2 package declares `GPL-3.0-or-later`
      ([PKGBUILD](https://github.com/msys2/MINGW-packages/blob/master/mingw-w64-ffmpeg/PKGBUILD)).
-     It reaches the package as a dependency of `qt6-multimedia`.
+     It reaches the package as a dependency of `qt6-multimedia`. The DLLs it
+     depends on (libx264, libx265, libaom, dav1d and others) are not in the zip.
    - Debian and Ubuntu build FFmpeg with `--enable-gpl` and `--enable-libx264`
      ([debian/rules](https://salsa.debian.org/multimedia-team/ffmpeg/-/blob/debian/master/debian/rules)).
      Arch's `ffmpeg` package declares `GPL-3.0-only`.
@@ -43,14 +49,30 @@ into it. They are not resolved in this file.
      contains no libx264. v0.0.3 came before the export was moved into the app,
      when it ran the `ffmpeg` command as a separate process.
 
+Distributing binaries of these components (GPL-3.0 section 6, GPL-2.0 section 3)
+requires the corresponding source for the exact builds shipped, given with the
+binaries or by a written offer, plus the license texts. The same applies to
+kaos-reactor itself.
+
+## Open gaps in the release packages
+
+- The v0.0.3 packages contain no license texts. They need the GPL-3.0 (kaos-reactor,
+  FFmpeg, x264), GPL-2.0 (FFTW), LGPL-2.1 and LGPL-3.0 (Qt, libsndfile, FFmpeg
+  libraries), the MIT texts below, the zlib notice and the BSD-3-Clause text of
+  zstd.
+- They contain no corresponding source or written offer for the binaries shipped,
+  including the bundled FFmpeg and FFTW builds and their own dependencies.
+- `release.yml` installs neither the FFmpeg development packages nor MaterialX,
+  which the current `meson.build` and `scene_loader.cc` need.
+
 ## Linked by kaos-reactor
 
 | Component | Used for | License | Linking | Source |
 |---|---|---|---|---|
 | Qt 6 Core, Gui (incl. QRhi), Widgets, Concurrent | UI, rendering | LGPL-3.0-only, GPL-2.0-only, GPL-3.0-only or commercial | shared libraries | [Qt licensing](https://doc.qt.io/qt-6/licensing.html), SPDX headers in [qtbase](https://github.com/qt/qtbase) |
 | Qt 6 Multimedia (+ `ffmpegmediaplugin`) | video playback (`QMediaPlayer`, `QVideoSink`) | LGPL-3.0-only, GPL-2.0-only, GPL-3.0-only or commercial | shared library and plugin | [Qt Multimedia](https://doc.qt.io/qt-6/qtmultimedia-index.html) |
-| FFmpeg (libavcodec, libavformat, libavutil, libswscale, libswresample) | video export, clip audio | LGPL-2.1-or-later; GPL when built with `--enable-gpl` (see open issue 2) | shared libraries | [ffmpeg.org/legal.html](https://ffmpeg.org/legal.html) |
-| FFTW 3 (single precision) | audio analysis FFT | GPL-2.0-or-later, or commercial from MIT (see open issue 1) | shared library | [FFTW FAQ](https://www.fftw.org/faq/section1.html) |
+| FFmpeg (libavcodec, libavformat, libavutil, libswscale, libswresample) | video export, clip audio | LGPL-2.1-or-later; GPL when built with `--enable-gpl` (see GPL components) | shared libraries | [ffmpeg.org/legal.html](https://ffmpeg.org/legal.html) |
+| FFTW 3 (single precision) | audio analysis FFT | GPL-2.0-or-later (see GPL components) | shared library | [FFTW FAQ](https://www.fftw.org/faq/section1.html) |
 | libsndfile | audio file decoding | LGPL-2.1-or-later | shared library | [libsndfile](https://github.com/libsndfile/libsndfile/blob/master/COPYING) |
 | nlohmann/json | JSON parsing (header-only) | MIT | compiled in | [nlohmann/json](https://github.com/nlohmann/json/blob/develop/LICENSE.MIT) |
 | tinygltf (`third_party/tiny_gltf.h`) | glTF loading (header-only; built without its bundled stb_image or json) | MIT | compiled in | [syoyo/tinygltf](https://github.com/syoyo/tinygltf/blob/release/LICENSE) |
@@ -93,14 +115,13 @@ workflow copy them into the Windows zip.
 | libselinux, libcap, libbsd, libmd | public domain, BSD-style |
 | `D3Dcompiler_47.dll` (Windows) | Microsoft redistributable, copied by `windeployqt6` |
 
-The Windows zip also contains the GPL FFmpeg of open issue 2. Its own
-dependencies (libx264, libx265, libaom, dav1d and others) are not in the zip.
+The Windows zip also contains the GPL FFmpeg described under GPL components.
 
 ## Build tools (not shipped)
 
 | Tool | License | Note |
 |---|---|---|
-| `qsb` (Qt Shader Tools) | GPL-3.0-only with Qt GPL Exception 1.0, or commercial | Compiles the GLSL in `shaders/` into `.qsb` bundles. The exception allows distributing a larger work that contains the tool's output under terms of your choice. ([Qt Shader Tools](https://doc.qt.io/qt-6/qtshadertools-index.html), [qsb.cpp](https://github.com/qt/qtshadertools/blob/dev/tools/qsb/qsb.cpp), [exception text](https://github.com/qt/qtbase/blob/dev/LICENSES/Qt-GPL-exception-1.0.txt)). kaos-reactor does not link the Shader Tools runtime library; `QShader` and `QRhi` are part of Qt Gui. |
+| `qsb` (Qt Shader Tools) | GPL-3.0-only with Qt GPL Exception 1.0, or commercial | Compiles the GLSL in `shaders/` into `.qsb` bundles. The exception covers the tool's output. ([Qt Shader Tools](https://doc.qt.io/qt-6/qtshadertools-index.html), [qsb.cpp](https://github.com/qt/qtshadertools/blob/dev/tools/qsb/qsb.cpp), [exception text](https://github.com/qt/qtbase/blob/dev/LICENSES/Qt-GPL-exception-1.0.txt)). kaos-reactor does not link the Shader Tools runtime library; `QShader` and `QRhi` are part of Qt Gui. |
 | `moc`, `rcc` (Qt Base) | GPL-3.0-only with Qt GPL Exception 1.0, or commercial | Same exception for the generated code. |
 | glslang, SPIRV-Cross (inside `qsb`) | BSD-3-Clause, Apache-2.0, MIT, GPL-3.0-or-later with the Bison exception | [Licenses used in Qt](https://doc.qt.io/qt-6/licenses-used-in-qt.html) |
 | meson, ninja | Apache-2.0 | |
@@ -122,7 +143,7 @@ must, among other things:
   reverse engineering ([ffmpeg.org/legal.html](https://ffmpeg.org/legal.html)).
 
 kaos-reactor links all of these dynamically. The v0.0.3 packages contain no
-license texts and no source offer for the bundled libraries.
+license texts and no source offer for the bundled libraries (see Open gaps).
 
 License texts: [LGPL-3.0](https://www.gnu.org/licenses/lgpl-3.0.txt),
 [LGPL-2.1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt),
