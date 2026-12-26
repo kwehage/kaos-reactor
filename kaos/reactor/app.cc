@@ -4026,6 +4026,26 @@ void App::build_layout() {
             });
         }
 
+        // ── Strip Offset (warp): strips of the frame sliding sideways on the beat ──
+        {
+            QVBoxLayout* rows_l = make_color_effect(FX_SLICES, "Strip Offset",
+                &EffectParams::slice_intensity, &EffectParams::slice_feedback,
+                "Cuts the frame into strips; on each beat some of them jump sideways, "
+                "further with louder bass.");
+            slice_dir_combo_ = small_combo(rows_l, "Strips", {"Horizontal", "Vertical"}, 0,
+                "Horizontal strips slide left and right; vertical ones up and down.");
+            connect(slice_dir_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                effect_params_.slice_direction = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            add_fx_extras(rows_l, effect_widgets_[FX_SLICES].enabled_cb, "strip_offset", "Strip Offset", {
+                {"count", "Strips", 0, 100, 30, 0.01f, false, &EffectParams::slice_count,
+                 "How many strips: 4 to 64."},
+                {"react", "React", 0, 100, 70, 0.01f, false, &EffectParams::slice_react,
+                 "How much the beats and bass throw the strips."},
+            });
+        }
+
         // ── Per-effect Mask / Blend rows ──────────────────────────────────────
         for (int fx = 0; fx < FX_COUNT; ++fx) {
             QWidget* panel = effect_panels[fx];
@@ -4402,6 +4422,114 @@ void App::build_layout() {
             connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
             connect(cb, &QCheckBox::toggled, this, [this](bool on) {
                 preview_widget_->set_datamosh(on);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+        }
+
+        // ── Pixel Sort and Slit-Scan (stage effects, like Datamosh) ──────────────
+        const auto stage_panel = [&](const char* name, const char* tip, int fx,
+                                     QCheckBox** out_cb) {
+            auto* cb = new QCheckBox(name);
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            cb->setToolTip(tip);
+            *out_cb = cb;
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            color_list_->add_panel(panel, fx);
+            color_list_->share_panel(fx, warp_list_);
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+            return rows_l;
+        };
+        const auto stage_combo = [&](QVBoxLayout* rows_l, const char* lbl, QStringList items,
+                                     const char* tip, float EffectParams::* field) {
+            auto* row = new QHBoxLayout();
+            auto* label = new QLabel(lbl);
+            label->setFixedWidth(72);
+            label->setStyleSheet("color: #aaa; font-size: 11px;");
+            auto* combo = new QComboBox();
+            combo->addItems(items);
+            combo->setCurrentIndex(int(effect_params_.*field));
+            combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+            combo->setToolTip(tip);
+            row->addWidget(label);
+            row->addWidget(combo, 1);
+            rows_l->addLayout(row);
+            connect(combo, &QComboBox::currentIndexChanged, this, [this, field](int i) {
+                effect_params_.*field = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            return combo;
+        };
+        {
+            QVBoxLayout* rows_l = stage_panel("Pixel Sort",
+                "Sorts runs of pixels along every row or column by brightness, hue or "
+                "saturation, so they streak into smooth ramps. The bass and beats widen the "
+                "range that sorts and lengthen the runs; each beat breaks them up anew.\n"
+                "Sorts everything above it; drag it anywhere in Color or Warps.",
+                FX_PIXEL_SORT, &pixel_sort_enabled_cb_);
+            sort_dir_combo_ = stage_combo(rows_l, "Along", {"Rows", "Columns"},
+                "Rows streak sideways, columns up and down.", &EffectParams::sort_direction);
+            sort_key_combo_ = stage_combo(rows_l, "Sort By", {"Brightness", "Hue", "Saturation"},
+                "What the pixels are sorted by, and what the range below selects.",
+                &EffectParams::sort_key);
+            sort_order_combo_ = stage_combo(rows_l, "Order", {"Ascending", "Descending"},
+                "Ascending: dark to bright along the run (low to high hue or saturation).",
+                &EffectParams::sort_reverse);
+            add_fx_extras(rows_l, pixel_sort_enabled_cb_, "pixel_sort", "Pixel Sort", {
+                {"amount", "Amount", 0, 100, 100, 0.01f, false, &EffectParams::sort_amount,
+                 "How much of the sorted picture shows."},
+                {"low", "Low", 0, 100, 35, 0.01f, false, &EffectParams::sort_low,
+                 "Pixels below this (brightness, hue or saturation) stay where they are."},
+                {"high", "High", 0, 100, 100, 0.01f, false, &EffectParams::sort_high,
+                 "Pixels above this stay where they are."},
+                {"length", "Length", 0, 100, 50, 0.01f, false, &EffectParams::sort_length,
+                 "Longest run, as a share of the row or column; runs are broken at random."},
+                {"react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::sort_react,
+                 "How much the bass and beats widen the range and lengthen the runs, and "
+                 "whether each beat breaks them up anew."},
+            });
+            connect(pixel_sort_enabled_cb_, &QCheckBox::toggled, this, [this](bool on) {
+                preview_widget_->set_pixel_sort(on);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+        }
+        {
+            QVBoxLayout* rows_l = stage_panel("Slit-Scan",
+                "Time displacement: each part of the picture shows it a different time ago, so "
+                "anything that moves bends and drags across the frame. The bass and beats "
+                "deepen the delay.\nWorks on everything above it; drag it anywhere in Color "
+                "or Warps.",
+                FX_SLIT_SCAN, &slit_scan_enabled_cb_);
+            scan_mode_combo_ = stage_combo(rows_l, "Delay By",
+                {"Rows", "Columns", "Radial", "Brightness", "Waves"},
+                "Rows: the top is now and the bottom the furthest past.\nColumns: left to "
+                "right.\nRadial: the centre is now.\nBrightness: bright parts lag behind.\n"
+                "Waves: moving bands of delay.", &EffectParams::scan_mode);
+            scan_order_combo_ = stage_combo(rows_l, "Direction", {"Normal", "Reversed"},
+                "Reversed swaps which end is now.", &EffectParams::scan_reverse);
+            add_fx_extras(rows_l, slit_scan_enabled_cb_, "slit_scan", "Slit-Scan", {
+                {"amount", "Amount", 0, 100, 100, 0.01f, false, &EffectParams::scan_amount,
+                 "How much of the delayed picture shows."},
+                {"delay", "Delay", 0, 100, 50, 0.01f, false, &EffectParams::scan_delay,
+                 "How far back the far end reaches: up to a second."},
+                {"waves", "Waves", 0, 100, 30, 0.01f, false, &EffectParams::scan_waves,
+                 "Waves: how many bands."},
+                {"react", "Music", 0, 100, 50, 0.01f, false, &EffectParams::scan_react,
+                 "How much the bass and beats deepen the delay."},
+            });
+            connect(slit_scan_enabled_cb_, &QCheckBox::toggled, this, [this](bool on) {
+                preview_widget_->set_slit_scan(on);
                 update_time_label(static_cast<int>(media_player_->position()));
             });
         }
@@ -5476,7 +5604,7 @@ void App::update_time_label(int ms) {
         faded.bleed_phase      = spin_at(ms / 1000.f, bleed_spin_);
         faded.hypno_phase = std::fmod(std::fmod(spin_at(ms / 1000.f, hypno_spin_), 4.f) + 4.f, 4.f);
         set_mosh_timing(faded, ms / 1000.f);
-        set_mask_phases(faded, ms / 1000.f);
+        set_effect_phases(faded, ms / 1000.f);
         set_layer_state(faded, ms / 1000.f);
         preview_widget_->set_frame_data(
             analysis_.frames[analysis_.frame_for_time(ms / 1000.f)], faded);
@@ -5762,9 +5890,10 @@ void App::set_layer_state(EffectParams& p, float t_seconds) const {
     }
 }
 
-void App::set_mask_phases(EffectParams& p, float t_seconds) const {
+void App::set_effect_phases(EffectParams& p, float t_seconds) const {
     for (int m = 0; m < kMaskCount; ++m) p.masks[m].phase = 2.f * spin_at(t_seconds, mask_spin_[m]);
     p.grad_cycle = 0.5f * spin_at(t_seconds, grad_spin_);
+    p.slice_seed = p.mosh_beat_count;   // the strips move anew on each beat
 }
 
 QStringList App::BlendModeNames() {
@@ -6782,7 +6911,7 @@ void App::export_tick() {
     faded.bleed_phase          = spin_at(time_s, bleed_spin_);
     faded.hypno_phase          = std::fmod(std::fmod(spin_at(time_s, hypno_spin_), 4.f) + 4.f, 4.f);
     set_mosh_timing(faded, time_s);
-    set_mask_phases(faded, time_s);
+    set_effect_phases(faded, time_s);
     set_layer_state(faded, time_s);
 
     preview_widget_->set_song_time(double(export_frame_) / double(export_fps_), false);
@@ -7129,6 +7258,18 @@ void App::do_save_project(const QString& path) {
             {"accent",  mosh_accent_combo_->currentIndex()},
             {"bar",     mosh_bar_cb_->isChecked()},
         };
+        root["pixel_sort_setup"] = QJsonObject{
+            {"enabled", pixel_sort_enabled_cb_->isChecked()},
+            {"along",   sort_dir_combo_->currentIndex()},
+            {"key",     sort_key_combo_->currentIndex()},
+            {"order",   sort_order_combo_->currentIndex()},
+        };
+        root["slit_scan_setup"] = QJsonObject{
+            {"enabled", slit_scan_enabled_cb_->isChecked()},
+            {"mode",    scan_mode_combo_->currentIndex()},
+            {"order",   scan_order_combo_->currentIndex()},
+        };
+        root["strip_offset_setup"] = QJsonObject{{"strips", slice_dir_combo_->currentIndex()}};
         QJsonArray shapes;
         for (QComboBox* c : mask_shape_combo_) shapes.append(c->currentIndex());
         root["masks_setup"] = QJsonObject{
@@ -7378,6 +7519,16 @@ void App::do_load_project(const QString& path) {
         mosh_accent_combo_->setCurrentIndex(mosh["accent"].toInt(0));
         mosh_bar_cb_->setChecked(mosh["bar"].toBool(true));
         datamosh_enabled_cb_->setChecked(mosh["enabled"].toBool());
+        const QJsonObject sort = root["pixel_sort_setup"].toObject();
+        sort_dir_combo_->setCurrentIndex(sort["along"].toInt(0));
+        sort_key_combo_->setCurrentIndex(sort["key"].toInt(0));
+        sort_order_combo_->setCurrentIndex(sort["order"].toInt(0));
+        pixel_sort_enabled_cb_->setChecked(sort["enabled"].toBool());
+        const QJsonObject scan = root["slit_scan_setup"].toObject();
+        scan_mode_combo_->setCurrentIndex(scan["mode"].toInt(0));
+        scan_order_combo_->setCurrentIndex(scan["order"].toInt(0));
+        slit_scan_enabled_cb_->setChecked(scan["enabled"].toBool());
+        slice_dir_combo_->setCurrentIndex(root["strip_offset_setup"].toObject()["strips"].toInt(0));
         const QJsonObject masks = root["masks_setup"].toObject();
         const QJsonArray  shapes = masks["shapes"].toArray();
         for (int m = 0; m < kMaskCount; ++m)

@@ -522,6 +522,12 @@ void PreviewWidget::pack_compositing(const EffectParams& p) {
     u.glow_cfg[1]  = p.mask_glow_mask;
     u.glow_cfg[2]  = p.mask_glow_feedback;
     u.glow_cfg[3]  = p.mask_view;
+    u.slice_cfg[0]  = p.slice_intensity;
+    u.slice_cfg[1]  = p.slice_count;
+    u.slice_cfg[2]  = p.slice_direction;
+    u.slice_cfg[3]  = p.slice_seed;
+    u.slice_cfg2[0] = p.slice_react;
+    u.slice_cfg2[1] = p.slice_feedback;
     for (int i = 0; i < kOverlayLayers; ++i) {
         const LayerParams& l = p.layers[i];
         const bool on = l.enabled > 0.5f;
@@ -711,6 +717,8 @@ std::vector<PreviewWidget::Segment> PreviewWidget::segments() const {
                           : fx == FX_AMP_SHAKE     ? shake_enabled_ && shake_track_ != nullptr
                           : fx == FX_WATERCOLOR    ? watercolor_enabled_
                           : fx == FX_DATAMOSH      ? datamosh_enabled_
+                          : fx == FX_PIXEL_SORT    ? pixel_sort_enabled_
+                          : fx == FX_SLIT_SCAN     ? slit_scan_enabled_
                                                    : false;
         if (fx < FX_COUNT)          out.back().effects.push_back(fx);
         else if (active && !world)  out.push_back({fx, {}});
@@ -885,6 +893,20 @@ void PreviewWidget::set_datamosh(bool enabled) {
     request_frame();
 }
 
+void PreviewWidget::set_pixel_sort(bool enabled) {
+    pixel_sort_enabled_ = enabled;
+    request_frame();
+}
+
+void PreviewWidget::set_slit_scan(bool enabled) {
+    if (enabled && !slit_scan_enabled_) {
+        slit_scan_.start_over();
+        slit_scan_clock_.invalidate();
+    }
+    slit_scan_enabled_ = enabled;
+    request_frame();
+}
+
 void PreviewWidget::refresh_datamosh() {
     datamosh_.refresh();
     request_frame();
@@ -987,6 +1009,21 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
                               live ? stage_params_.mosh_chug_strength : 0.f});
             picture  = datamosh_.output_texture();
             bindings = datamosh_.output_bindings();
+        } else if (chain[i].stage == FX_PIXEL_SORT) {
+            const bool live = music_is_live();
+            pixel_sort_.render(rhi_, cb, {picture, bg_texture_, region, size}, stage_params_,
+                               {live ? ubo_data_.bass : 0.f, live ? ubo_data_.beat_env : 0.f,
+                                int(stage_params_.mosh_beat_count)});
+            picture  = pixel_sort_.output_texture();
+            bindings = pixel_sort_.output_bindings();
+        } else if (chain[i].stage == FX_SLIT_SCAN) {
+            const bool live = music_is_live();
+            slit_scan_.render(rhi_, cb, {picture, bg_texture_, region, size,
+                                         step_seconds(slit_scan_clock_)},
+                              stage_params_,
+                              {live ? ubo_data_.bass : 0.f, live ? ubo_data_.beat_env : 0.f});
+            picture  = slit_scan_.output_texture();
+            bindings = slit_scan_.output_bindings();
         } else {
             double t = song_time_;
             if (song_running_ && !exporting_)
@@ -1077,6 +1114,7 @@ void PreviewWidget::set_exporting(bool exporting, float fps) {
         stained_glass_.reset_smoke();
         watercolor_.start_over();
         datamosh_.start_over();
+        slit_scan_.start_over();
         for (int i = 0; i < particle_effect_count_; ++i)
             if (is_branches(i)) last_particle_modes_[i] = -1;
     }
@@ -1353,6 +1391,8 @@ void PreviewWidget::releaseResources() {
     camera_shake_.release();
     watercolor_.release();
     datamosh_.release();
+    pixel_sort_.release();
+    slit_scan_.release();
     rhi_ = nullptr;
 }
 
@@ -4014,6 +4054,8 @@ void PreviewWidget::cleanup() {
     camera_shake_.release_frame_resources();
     watercolor_.release_frame_resources();
     datamosh_.release_frame_resources();
+    pixel_sort_.release_frame_resources();
+    slit_scan_.release_frame_resources();
     delete bindings_3d_fx_;      bindings_3d_fx_      = nullptr;
     delete scene_3d_cap_;        scene_3d_cap_        = nullptr;
     delete composite_pipeline_;    composite_pipeline_    = nullptr;

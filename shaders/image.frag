@@ -184,6 +184,8 @@ layout(std140, binding = 1) uniform UBO {
     vec4 layer_cfg[2];    // opacity, blend, mask (negative: inverted), over
     vec4 layer_xf[2];     // x, y, zoom, angle
     vec4 layer_ext[2];    // aspect ratio, fit, present, react
+    vec4 slice_cfg;       // Strip Offset intensity, count, direction, seed
+    vec4 slice_cfg2;      // react, feedback
 } u;
 
 const int FX_WAVE         = 0;
@@ -231,7 +233,8 @@ const int FX_BLEED        = 41;
 const int FX_GRADIENT_MAP = 42;
 const int FX_LUT          = 43;
 const int FX_MASK_GLOW    = 44;
-const int FX_COUNT        = 45;
+const int FX_SLICES       = 45;
+const int FX_COUNT        = 46;
 
 const int MASK_COUNT  = 3;
 const int MASK_OFF    = 0;
@@ -937,6 +940,22 @@ vec2 shatter_warp(vec2 uv) {
     return clamp(uv + disp, 0.0, 1.0);
 }
 
+vec2 slice_warp(vec2 uv) {
+    // Cuts the frame into strips; on each beat some of them jump sideways (wrapping
+    // round), by more with louder bass.
+    float n     = 4.0 + floor(u.slice_cfg.y * 60.0);
+    bool  vert  = u.slice_cfg.z > 0.5;
+    float id    = floor((vert ? uv.x : uv.y) * n);
+    float seed  = u.slice_cfg.w;
+    float h     = hash21(vec2(id, seed * 1.37 + 3.1)) - 0.5;
+    float moves = step(0.45, hash21(vec2(id + 17.0, seed * 0.71 + 9.2)));
+    float drive = u.slice_cfg.x * (0.25 + u.slice_cfg2.x * (1.2 * u.beat_env + 0.6 * u.bass));
+    float off   = h * 0.35 * drive * moves;
+    if (vert) uv.y = fract(uv.y + off);
+    else      uv.x = fract(uv.x + off);
+    return uv;
+}
+
 vec2 mirror_warp(vec2 uv) {
     // Reflect UV across an axis that rotates with spectral centroid.
     // Blend strength spikes on beats, creating stroboscopic mirror flashes.
@@ -1513,6 +1532,10 @@ void main() {
         else if (fx == FX_PIXELATE && u.pixelate_intensity > 0.0) {
             uv = pixelate_uv(uv); uv_fb = pixelate_uv(uv_fb);
             warp_fb = max(warp_fb, u.pixelate_feedback);
+        }
+        else if (fx == FX_SLICES && u.slice_cfg.x > 0.0) {
+            uv = slice_warp(uv); uv_fb = slice_warp(uv_fb);
+            warp_fb = max(warp_fb, u.slice_cfg2.y);
         }
         else if (fx == FX_KALEIDOSCOPE && u.kaleidoscope_intensity > 0.0) {
             uv = kaleidoscope_uv(uv); uv_fb = kaleidoscope_uv(uv_fb);

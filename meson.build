@@ -230,6 +230,22 @@ foreach _name : ['datamosh_import', 'datamosh_motion', 'datamosh_decode', 'datam
   )
 endforeach
 
+pixel_sort_targets = []
+foreach _name : ['pixel_sort_import', 'pixel_sort_out', 'slit_scan_import', 'slit_scan_out']
+  pixel_sort_targets += custom_target(_name + '_qsb',
+    input   : 'shaders' / (_name + '.frag'),
+    output  : _name + '.frag.qsb',
+    depend_files : files('shaders/pixel_sort_common.glsl', 'shaders/slit_scan_common.glsl'),
+    command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+pixel_sort_targets += custom_target('pixel_sort_comp_qsb',
+  input   : 'shaders/pixel_sort.comp',
+  output  : 'pixel_sort.comp.qsb',
+  depend_files : files('shaders/pixel_sort_common.glsl'),
+  command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+)
+
 branches_targets = []
 foreach _name : ['branches.comp', 'branches.vert', 'branches.frag']
   branches_targets += custom_target(_name.underscorify() + '_qsb',
@@ -256,6 +272,7 @@ shader_res = custom_target('shader_resources',
              raytrace_comp_qsb, rt_blit_frag_qsb, camera_shake_qsb]
             + fluid_comp_targets + fluid_srf_targets + frustum_targets
             + voronoi_comp_targets + glass_targets + watercolor_targets + datamosh_targets
+            + pixel_sort_targets
             + branches_targets,
 )
 
@@ -275,6 +292,8 @@ sources = files(
   'kaos/reactor/watercolor.cc',
   'kaos/reactor/datamosh.cc',
   'kaos/reactor/layer_decoder.cc',
+  'kaos/reactor/pixel_sort.cc',
+  'kaos/reactor/slit_scan.cc',
   'kaos/reactor/branch_grower.cc',
   'kaos/reactor/reorderable_effect_list.cc',
   'kaos/reactor/video_encoder.cc',

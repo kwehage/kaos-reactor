@@ -32,6 +32,8 @@ link below, or file bug reports and feature requests on the
   - [Masks, gradient map and blending](#masks-gradient-map-and-blending)
   - [Layers](#layers)
   - [Datamosh](#datamosh)
+  - [Pixel Sort](#pixel-sort)
+  - [Slit-Scan](#slit-scan)
   - [Cinematic Zoom](#cinematic-zoom)
 - [Export](#export)
 - [Prerequisites](#prerequisites)
@@ -81,6 +83,7 @@ These distort the sampling coordinates before the image is read. The **Warp Scal
 | **Kaleidoscope** | Folds the frame into 6 mirrored segments; rotation speed scales with intensity |
 | **Pixelate** | UV quantization — bass pulses the block size |
 | **Zoom Pulse** | Radial zoom driven by RMS and beat events |
+| **Strip Offset** | Cuts the frame into horizontal or vertical strips (**Strips**: 4 to 64); on each beat some jump sideways, further with louder bass (**React**) |
 
 ### Colour effects
 
@@ -197,6 +200,14 @@ Plays the picture as a video that has lost its keyframes (in the Color list in *
 - **Sustain** — with Length in seconds, how far loud passages (a build, a drop) hold the mosh before it resolves.
 - **Music** — how much the loudness of the hit sets the mosh's length, strength and block size, and the bass the push.
 - **Refresh** — a clean keyframe now.
+
+### Pixel Sort
+
+Along every row or column (**Along**), runs of pixels whose brightness, hue or saturation (**Sort By**) lies between **Low** and **High** are sorted by it (**Order**: ascending or descending), so they streak into smooth ramps while the rest of the picture stays where it is. **Length** caps the runs, as a share of the line, by breaking them at random. **Music** sets how far the bass and beats widen the range and lengthen the runs, and each beat breaks the runs up anew. **Amount** mixes the sorted picture in. A stage effect like Datamosh: it sorts everything above it in Color or Warps. It needs compute shaders; without them the picture passes through unsorted.
+
+### Slit-Scan
+
+Time displacement: each part of the picture shows it a different time ago, so anything that moves bends and drags across the frame. **Delay By** sets which parts lag: **Rows** (the top is now and the bottom is **Delay** ago, up to a second), **Columns**, **Radial** (the centre is now), **Brightness** (bright parts lag) or **Waves** (moving bands, **Waves** of them). **Direction** swaps which end is now, and **Music** sets how much the bass and beats deepen the delay. A stage effect: it works on everything above it, and on a still picture only where something above it moves (a warp, a layer, feedback).
 
 ### Branches (particle effect)
 

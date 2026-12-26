@@ -28,6 +28,11 @@
         <file>raytrace.comp.qsb</file>
         <file>rt_blit.frag.qsb</file>
         <file>voronoi_clear.comp.qsb</file>
+        <file>pixel_sort_import.frag.qsb</file>
+        <file>pixel_sort_out.frag.qsb</file>
+        <file>pixel_sort.comp.qsb</file>
+        <file>slit_scan_import.frag.qsb</file>
+        <file>slit_scan_out.frag.qsb</file>
         <file>voronoi_seed.comp.qsb</file>
         <file>voronoi_jfa.comp.qsb</file>
         <file>smoke_curl.comp.qsb</file>

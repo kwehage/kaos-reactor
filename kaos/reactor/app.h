@@ -461,6 +461,14 @@ private:
     QCheckBox* shake_enabled_cb_{nullptr};
     QCheckBox* watercolor_enabled_cb_{nullptr};
     QCheckBox* datamosh_enabled_cb_{nullptr};
+    QCheckBox* pixel_sort_enabled_cb_{nullptr};
+    QComboBox* sort_dir_combo_{nullptr};
+    QComboBox* sort_key_combo_{nullptr};
+    QComboBox* sort_order_combo_{nullptr};
+    QCheckBox* slit_scan_enabled_cb_{nullptr};
+    QComboBox* scan_mode_combo_{nullptr};
+    QComboBox* scan_order_combo_{nullptr};
+    QComboBox* slice_dir_combo_{nullptr};
     QComboBox* mosh_mode_combo_{nullptr};
     QComboBox* mosh_trigger_combo_{nullptr};
     QComboBox* mosh_style_combo_{nullptr};
@@ -503,7 +511,7 @@ private:
     // The clip of overlay `layer` showing at `t_seconds` (-1 for none), and how far
     // into it that is.
     int  layer_clip_at(int layer, float t_seconds, double* local_ms) const;
-    void set_mask_phases(EffectParams& p, float t_seconds) const;
+    void set_effect_phases(EffectParams& p, float t_seconds) const;
     static QStringList BlendModeNames();
     static QStringList GradientPresetNames();
     static QString     GradientPresetStops(int preset);   // empty for Custom

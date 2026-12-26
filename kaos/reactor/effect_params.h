@@ -50,6 +50,7 @@ enum EffectIndex : int {
     FX_GRADIENT_MAP,
     FX_LUT,
     FX_MASK_GLOW,
+    FX_SLICES,
     FX_COUNT
 };
 
@@ -135,7 +136,10 @@ inline constexpr int FX_STAINED_GLASS = 1000;
 inline constexpr int FX_AMP_SHAKE     = 1001;
 inline constexpr int FX_WATERCOLOR    = 1002;
 inline constexpr int FX_DATAMOSH      = 1003;
-inline constexpr int kStageEffects[]  = {FX_WATERCOLOR, FX_DATAMOSH, FX_STAINED_GLASS, FX_AMP_SHAKE};
+inline constexpr int FX_PIXEL_SORT    = 1004;
+inline constexpr int FX_SLIT_SCAN     = 1005;
+inline constexpr int kStageEffects[]  = {FX_WATERCOLOR, FX_DATAMOSH, FX_PIXEL_SORT, FX_SLIT_SCAN,
+                                         FX_STAINED_GLASS, FX_AMP_SHAKE};
 
 inline constexpr bool is_uv_warp(int fx) {
     return fx == FX_WAVE || fx == FX_DISPLACEMENT || fx == FX_PERLIN ||
@@ -143,14 +147,14 @@ inline constexpr bool is_uv_warp(int fx) {
            fx == FX_KALEIDOSCOPE || fx == FX_PIXELATE || fx == FX_ZOOM ||
            fx == FX_TWIST || fx == FX_SHATTER || fx == FX_MIRROR ||
            fx == FX_TUNNEL || fx == FX_JULIA || fx == FX_BURNING_SHIP ||
-           fx == FX_NEWTON;
+           fx == FX_NEWTON || fx == FX_SLICES;
 }
 
 inline constexpr int kDefaultWarpOrder[] = {
     FX_JULIA, FX_BURNING_SHIP, FX_NEWTON,
     FX_BARREL, FX_ZOOM, FX_WAVE, FX_DISPLACEMENT, FX_PERLIN, FX_RIPPLE, FX_POLAR,
     FX_TWIST, FX_SHATTER, FX_MIRROR, FX_TUNNEL,
-    FX_PIXELATE, FX_KALEIDOSCOPE,
+    FX_PIXELATE, FX_KALEIDOSCOPE, FX_SLICES,
 };
 
 inline constexpr int kDefaultColorOrder[] = {
@@ -427,6 +431,32 @@ struct EffectParams {
     float mask_glow_mask{1.f};   // 1..kMaskCount
 
     LayerParams layers[kOverlayLayers]{};
+
+    // Strip Offset: the frame cut into strips that slide sideways on the beat.
+    float slice_intensity{0.f};
+    float slice_feedback{0.f};
+    float slice_count{0.3f};       // 4 to 64 strips
+    float slice_direction{0.f};    // 0 horizontal strips, 1 vertical
+    float slice_react{0.7f};
+    float slice_seed{0.f};         // runtime: the beat count, so strips move anew each beat
+
+    // Pixel Sort (a stage effect).
+    float sort_amount{1.f};
+    float sort_low{0.35f};         // key range that sorts
+    float sort_high{1.f};
+    float sort_key{0.f};           // 0 brightness, 1 hue, 2 saturation
+    float sort_direction{0.f};     // 0 rows, 1 columns
+    float sort_reverse{0.f};
+    float sort_length{0.5f};       // longest run, as a share of the line
+    float sort_react{0.6f};
+
+    // Slit-Scan (a stage effect).
+    float scan_amount{1.f};
+    float scan_delay{0.5f};        // share of SlitScan::kMaxDelay
+    float scan_mode{0.f};          // 0 rows, 1 columns, 2 radial, 3 brightness, 4 waves
+    float scan_reverse{0.f};
+    float scan_react{0.5f};
+    float scan_waves{0.3f};
 };
 
 // Mirror of the GLSL std140 UBO in image.frag — layout must match exactly.
@@ -625,8 +655,10 @@ struct EffectUBO {
     float layer_cfg[kOverlayLayers][4]{};
     float layer_xf[kOverlayLayers][4]{};
     float layer_ext[kOverlayLayers][4]{};
+    float slice_cfg[4]{};    // Strip Offset intensity, count, direction, seed
+    float slice_cfg2[4]{};   // react, feedback, _, _
 };
-static_assert(sizeof(EffectUBO) == 2128, "EffectUBO size must match GLSL std140 layout");
+static_assert(sizeof(EffectUBO) == 2160, "EffectUBO size must match GLSL std140 layout");
 static_assert(1 + FX_COUNT <= kMaxEffectOrder, "effect_order too small for FX_COUNT");
 
 } // namespace kaos::reactor

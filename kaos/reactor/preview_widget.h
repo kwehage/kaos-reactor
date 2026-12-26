@@ -12,6 +12,8 @@
 #include "kaos/reactor/stained_glass.h"
 #include "kaos/reactor/watercolor.h"
 #include "kaos/reactor/datamosh.h"
+#include "kaos/reactor/pixel_sort.h"
+#include "kaos/reactor/slit_scan.h"
 
 #include <QElapsedTimer>
 #include <QImage>
@@ -71,6 +73,8 @@ public:
     void set_watercolor(bool enabled);
     void set_datamosh(bool enabled);
     void refresh_datamosh();   // a clean keyframe now
+    void set_pixel_sort(bool enabled);
+    void set_slit_scan(bool enabled);
     void set_media_cut(int id);  // which media item is shown; a change is a cut
     void set_shake_track(std::shared_ptr<const ShakeTrack> track);
     // Song time of the current frame. While `running`, frames drawn before the next
@@ -224,6 +228,11 @@ private:
     Datamosh      datamosh_;
     bool          datamosh_enabled_{false};
     QElapsedTimer datamosh_clock_;
+    PixelSort     pixel_sort_;
+    bool          pixel_sort_enabled_{false};
+    SlitScan      slit_scan_;
+    bool          slit_scan_enabled_{false};
+    QElapsedTimer slit_scan_clock_;
     int           media_cut_id_{-1};
 
     CameraShake                       camera_shake_;
