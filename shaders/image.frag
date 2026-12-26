@@ -9,6 +9,8 @@ layout(binding = 3) uniform sampler2D u_image_b;
 layout(binding = 4) uniform sampler2D u_voronoi_map;
 // 3D LUT as N slices of N x N side by side (blue selects the slice).
 layout(binding = 5) uniform sampler2D u_lut;
+layout(binding = 6) uniform sampler2D u_layer0;   // overlay layers
+layout(binding = 7) uniform sampler2D u_layer1;
 
 layout(std140, binding = 1) uniform UBO {
     float rms;
@@ -179,6 +181,9 @@ layout(std140, binding = 1) uniform UBO {
     vec4 grad_cfg2;       // spread, luma, react, feedback
     vec4 lut_cfg;         // intensity, size, feedback, _
     vec4 glow_cfg;        // Mask Glow intensity, mask, feedback, mask view
+    vec4 layer_cfg[2];    // opacity, blend, mask (negative: inverted), over
+    vec4 layer_xf[2];     // x, y, zoom, angle
+    vec4 layer_ext[2];    // aspect ratio, fit, present, react
 } u;
 
 const int FX_WAVE         = 0;
@@ -272,12 +277,56 @@ vec4 sample_positioned(sampler2D tex, vec2 uv, float ar, float px, float py, flo
 // Samples the active background source: a crossfade blend of image A (u_image)
 // and image B (u_image_b), each independently framed. crossfade == 0 → A only
 // (the common case), so the second sample is skipped.
+// ── Overlay layers ────────────────────────────────────────────────────────────
+
+const int LAYER_COUNT = 2;
+// Each layer's weight at this fragment (opacity, fade, music and mask), set once
+// in main() so the many source taps do not evaluate the mask again.
+float g_layer_w[2] = float[2](0.0, 0.0);
+
+// Samples overlay layer i at a frame position: centred at (x, y), rotated, zoomed,
+// and filling the frame (or showing all of itself, for fit). Transparent outside.
+vec4 sample_layer(int i, vec2 uv) {
+    vec4  x  = u.layer_xf[i], e = u.layer_ext[i];
+    float z  = max(x.z, 0.01) * (1.0 + e.w * (0.12 * u.beat_env + 0.06 * u.bass));
+    // In frame coordinates from the top left on every backend; the layer's
+    // image is uploaded unflipped, so its first row is at t.y = 0.
+    vec2  p  = vec2(uv.x, u.y_up > 0.5 ? 1.0 - uv.y : uv.y);
+    vec2  q  = (p - x.xy) * vec2(u.viewport_ar, 1.0);
+    float ca = cos(x.w), sa = sin(x.w);
+    q = mat2(ca, -sa, sa, ca) * q / z;
+    float ar = max(e.x, 1e-3);
+    float h  = e.y < 0.5 ? max(1.0, u.viewport_ar / ar) : min(1.0, u.viewport_ar / ar);
+    vec2  t  = q / (vec2(ar, 1.0) * h) + 0.5;
+    if (any(lessThan(t, vec2(0.0))) || any(greaterThan(t, vec2(1.0)))) return vec4(0.0);
+    return i == 0 ? texture(u_layer0, t) : texture(u_layer1, t);
+}
+
+vec3 blend_mode(vec3 a, vec3 b, int mode);
+
+vec3 composite_layer(int i, vec3 base, vec2 uv, float w) {
+    vec4 l = sample_layer(i, uv);
+    float a = l.a * w;
+    if (a <= 0.0) return base;
+    return mix(base, blend_mode(base, l.rgb, int(u.layer_cfg[i].y + 0.5)), a);
+}
+
+// Composites the layers that sit below (over = 0) or over (1) the effects.
+vec3 composite_layers(vec3 base, vec2 uv, float over) {
+    for (int i = 0; i < LAYER_COUNT; i++)
+        if (g_layer_w[i] > 0.0 && abs(u.layer_cfg[i].w - over) < 0.5)
+            base = composite_layer(i, base, uv, g_layer_w[i]);
+    return base;
+}
+
 vec4 src_sample(vec2 uv) {
     vec4 a = sample_positioned(u_image, uv, u.image_ar, u.pan_x, u.pan_y, u.zoom_scale);
-    if (u.crossfade <= 0.0) return vec4(a.rgb * (1.0 - u.source_dim), a.a);
-    vec4 b = sample_positioned(u_image_b, uv, u.image_ar_b, u.pan_x_b, u.pan_y_b, u.zoom_scale_b);
-    vec4 ab = mix(a, b, u.crossfade);
-    return vec4(ab.rgb * (1.0 - u.source_dim), ab.a);
+    vec4 ab = a;
+    if (u.crossfade > 0.0) {
+        vec4 b = sample_positioned(u_image_b, uv, u.image_ar_b, u.pan_x_b, u.pan_y_b, u.zoom_scale_b);
+        ab = mix(a, b, u.crossfade);
+    }
+    return vec4(composite_layers(ab.rgb * (1.0 - u.source_dim), uv, 0.0), ab.a);
 }
 
 // ── Colour helpers ────────────────────────────────────────────────────────────
@@ -1361,6 +1410,23 @@ vec3 apply_tv(vec3 color, vec2 uv, int idx) {
     return mix(color, clamp(sig, 0.0, 1.0), smoothstep(0.0, 0.15, bad));
 }
 
+// Layer i's weight at this fragment: opacity (with its fade), pulsed by the music,
+// times its mask.
+float layer_weight(int i, vec2 p) {
+    vec4 c = u.layer_cfg[i], e = u.layer_ext[i];
+    if (e.z < 0.5 || c.x <= 0.0) return 0.0;
+    float w = c.x * mix(1.0, clamp(0.35 + 0.9 * u.bass + 0.5 * u.beat_env, 0.0, 1.0), e.w);
+    int m = int(abs(c.z) + 0.5) - 1;
+    if (m >= 0 && m < MASK_COUNT && mask_shape(m) != MASK_OFF) {
+        // The luma key looks at the main picture under the layer.
+        vec3  under = sample_positioned(u_image, frag_uv, u.image_ar, u.pan_x, u.pan_y,
+                                        u.zoom_scale).rgb;
+        float cov   = mask_cover(m, p, under, frag_uv, 0.0);
+        w *= c.z < 0.0 ? 1.0 - cov : cov;
+    }
+    return w;
+}
+
 void main() {
     vec2 uv = frag_uv;
 
@@ -1378,6 +1444,8 @@ void main() {
 
     int  fx_count = int(u.effect_order[0].x);
     vec2 mp       = mask_pos();
+    for (int i = 0; i < LAYER_COUNT; i++) g_layer_w[i] = layer_weight(i, mp);
+    vec2 uv_layers = uv;  // the frame position, before the warps
 
     // Phase 1: UV warps in user-specified order.
     for (int i = 0; i < FX_COUNT; i++) {
@@ -1583,6 +1651,9 @@ void main() {
         float decay = 1.0 - u.feedback_intensity * (0.05 + u.rms * 0.4);
         color.rgb   = mix(color.rgb, prev * decay, u.feedback_intensity * 0.9);
     }
+
+    // Layers over the effects.
+    color.rgb = composite_layers(color.rgb, uv_layers, 1.0);
 
     // Mask view: the chosen mask over a dimmed picture, for setting it up.
     int view = int(u.glow_cfg.w + 0.5) - 1;

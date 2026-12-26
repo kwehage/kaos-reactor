@@ -7,6 +7,7 @@
 #include "kaos/reactor/effect_3d_params.h"
 #include "kaos/reactor/effect_params.h"
 #include "kaos/reactor/environment_params.h"
+#include "kaos/reactor/layer_decoder.h"
 #include "kaos/reactor/particle_params.h"
 #include "kaos/reactor/reorderable_effect_list.h"
 #include "kaos/reactor/scene_3d.h"
@@ -470,6 +471,16 @@ private:
     // Masks, per-effect compositing, Gradient Map, LUT, Mask Glow.
     QCheckBox* masks_cb_{nullptr};
     QComboBox* mask_view_combo_{nullptr};
+    MediaTimelineWidget*          layer_lane_[kOverlayLayers]{};
+    std::unique_ptr<LayerDecoder> layer_decoder_[kOverlayLayers];
+    QString                       layer_shown_key_[kOverlayLayers];
+    QCheckBox* layers_cb_{nullptr};
+    QCheckBox* layer_cb_[kOverlayLayers]{};
+    QComboBox* layer_blend_combo_[kOverlayLayers]{};
+    QComboBox* layer_mask_combo_[kOverlayLayers]{};
+    QCheckBox* layer_invert_cb_[kOverlayLayers]{};
+    QComboBox* layer_place_combo_[kOverlayLayers]{};
+    QComboBox* layer_fit_combo_[kOverlayLayers]{};
     QComboBox* mask_shape_combo_[kMaskCount]{};
     QComboBox* grad_preset_combo_{nullptr};
     QLineEdit* grad_stops_edit_{nullptr};
@@ -485,6 +496,13 @@ private:
     };
     FxCompWidgets fx_comp_widgets_[FX_COUNT]{};
     void load_lut(const QString& path);
+    // Overlay layers: their lanes, what each shows at a time, and the per-frame
+    // state (fade, spin) that goes with the effect parameters.
+    void update_layers(float t_seconds);
+    void set_layer_state(EffectParams& p, float t_seconds) const;
+    // The clip of overlay `layer` showing at `t_seconds` (-1 for none), and how far
+    // into it that is.
+    int  layer_clip_at(int layer, float t_seconds, double* local_ms) const;
     void set_mask_phases(EffectParams& p, float t_seconds) const;
     static QStringList BlendModeNames();
     static QStringList GradientPresetNames();
@@ -527,7 +545,7 @@ private:
         std::vector<ControlPoint> pts;
     };
     mutable SpinCache          hypno_spin_, rings_spin_, checker_spin_, melt_spin_, bleed_spin_;
-    mutable SpinCache          grad_spin_, mask_spin_[kMaskCount];
+    mutable SpinCache          grad_spin_, mask_spin_[kMaskCount], layer_spin_[kOverlayLayers];
     mutable std::vector<float> spin_base_;   // music_rate per analysis frame
     mutable float              spin_base_dur_{-1.f};
     float spin_at(float t_seconds, SpinCache& c) const;  // turns, unwrapped

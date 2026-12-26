@@ -30,6 +30,7 @@ link below, or file bug reports and feature requests on the
   - [Colour effects](#colour-effects)
   - [Glow, texture, and atmosphere](#glow-texture-and-atmosphere)
   - [Masks, gradient map and blending](#masks-gradient-map-and-blending)
+  - [Layers](#layers)
   - [Datamosh](#datamosh)
   - [Cinematic Zoom](#cinematic-zoom)
 - [Export](#export)
@@ -166,6 +167,19 @@ Every colour effect and warp has a **Mask** row: **Mask** picks the mask it appl
 | **Gradient Map** | Recolours the picture through a gradient of up to eight stops: a preset (**Heat Map**, **Infrared**, **Ember**, **Ice**, **Toxic**, **Dusk**) or **Stops** typed as `#rrggbb@position`, comma separated. **Source** picks along it by the brightness or by the distance from a mask edge (**Spread** sets how far it reaches, **Luma** how much the picture textures it). **Cycle** scrolls the colours with the music; **React** sets how far beats push them. Duotone is unchanged. |
 | **LUT** | Grades the picture through a 3D LUT from a `.cube` file (**Load .cube**); **Intensity** mixes it in. The path is saved in the project. |
 | **Mask Glow** | A halo around a mask's edge with a thin chromatic, iridescent rim: **Glow**, **Glow Reach**, **Fringe**, **Glow Hue** and **Glow Sat** in the mask's settings. The bass and beats swell it by the mask's **React**. |
+
+### Layers
+
+Two overlay layers (**Layers** in **2D EFFECTS**) draw images or videos over the main media. Turning a layer on shows its lane under the media lane; drop images or videos on it from the staging box, and move, trim and fade its clips as on the media lane. Each layer has:
+
+- **Place** — **Below Effects**: the layer joins the picture before the warps and colour effects, so they apply to it. **Over Effects**: drawn over them. Datamosh and the other stage effects apply to both.
+- **Fit** — **Fill** covers the frame at zoom 100; **Fit** shows all of the layer.
+- **Blend** and **Opacity** — as for an effect; **Screen** drops a dark background (fire, smoke, light leaks).
+- **Mask** — shows the layer only inside a mask (**Invert** for outside), e.g. another video inside a portal.
+- **Centre X/Y**, **Zoom**, **Rotate**, **Spin** — framing; Spin turns it continuously, faster with louder music.
+- **React** — how much the bass and beats pulse its opacity and size.
+
+Overlapping clips on a layer's lane cut half way through the overlap. Layer videos are decoded frame by frame for their time, so exports match the preview.
 
 ### Datamosh
 

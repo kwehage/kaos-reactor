@@ -742,6 +742,8 @@ void App::build_layout() {
                 media_settings_.erase(path);
                 if (pan_zoom_edit_path_ == path) pan_zoom_edit_path_.clear();
                 if (media_timeline_) media_timeline_->remove_clips_for_path(path);
+                for (MediaTimelineWidget* l : layer_lane_)
+                    if (l) l->remove_clips_for_path(path);
                 delete media_browser_->takeItem(media_browser_->row(item));
 
                 if (media_library_count() == 0) {
@@ -3684,6 +3686,150 @@ void App::build_layout() {
             parameter_layout->addWidget(panel);
         }
 
+        // ── Layers: image or video clips on their own lanes, over the main media ──
+        {
+            auto* cb = new QCheckBox("Layers");
+            cb->setChecked(false);
+            cb->setStyleSheet(
+                "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
+                "QCheckBox::indicator { width: 13px; height: 13px; }");
+            layers_cb_ = cb;
+            cb->setToolTip("Overlay layers: drop images or videos on a layer's lane below the "
+                           "media lane. Each layer has its own framing, mask, blend mode and "
+                           "opacity.");
+            auto* rows_w = new QWidget();
+            rows_w->setVisible(false);
+            auto* rows_l = new QVBoxLayout(rows_w);
+            rows_l->setContentsMargins(8, 2, 4, 4);
+            rows_l->setSpacing(4);
+            connect(cb, &QCheckBox::toggled, rows_w, &QWidget::setVisible);
+
+            auto add_combo = [&](QVBoxLayout* l, const char* lbl, QStringList items, int def,
+                                 const char* tip) {
+                auto* row = new QHBoxLayout();
+                auto* label = new QLabel(lbl);
+                label->setFixedWidth(72);
+                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* combo = new QComboBox();
+                combo->addItems(items);
+                combo->setCurrentIndex(def);
+                combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+                combo->setToolTip(tip);
+                row->addWidget(label);
+                row->addWidget(combo, 1);
+                l->addLayout(row);
+                return combo;
+            };
+            const auto refresh = [this]() {
+                update_time_label(static_cast<int>(media_player_->position()));
+            };
+
+            static const char* const kLayerGroups[kOverlayLayers] = {"layer1", "layer2"};
+            for (int i = 0; i < kOverlayLayers; ++i) {
+                auto* on = new QCheckBox(QString("Layer %1").arg(i + 1));
+                on->setStyleSheet("QCheckBox { color: #bbb; font-size: 11px; font-weight: bold; "
+                                  "padding-top: 4px; }");
+                on->setToolTip("Shows this layer's lane. Drop images or videos on it.");
+                layer_cb_[i] = on;
+                rows_l->addWidget(on);
+                connect(on, &QCheckBox::toggled, this, [this, i, refresh](bool v) {
+                    effect_params_.layers[i].enabled = v ? 1.f : 0.f;
+                    if (layer_lane_[i]) layer_lane_[i]->setVisible(v);
+                    refresh();
+                });
+
+                QComboBox* place = add_combo(rows_l, "Place", {"Below Effects", "Over Effects"}, 0,
+                    "Below Effects: the layer joins the picture before the warps and colour "
+                    "effects, so they apply to it.\nOver Effects: drawn over the warps and colour "
+                    "effects; Datamosh and the other stage effects still apply to it.");
+                layer_place_combo_[i] = place;
+                connect(place, &QComboBox::currentIndexChanged, this, [this, i, refresh](int v) {
+                    effect_params_.layers[i].over = float(v);
+                    refresh();
+                });
+                QComboBox* fit = add_combo(rows_l, "Fit", {"Fill", "Fit"}, 0,
+                    "Fill: the layer covers the frame at zoom 100.\nFit: all of it shows.");
+                layer_fit_combo_[i] = fit;
+                connect(fit, &QComboBox::currentIndexChanged, this, [this, i, refresh](int v) {
+                    effect_params_.layers[i].fit = float(v);
+                    refresh();
+                });
+                QComboBox* blend = add_combo(rows_l, "Blend", BlendModeNames(), 0,
+                    "How the layer combines with the picture under it. Screen drops a dark "
+                    "background (fire, smoke, light leaks).");
+                layer_blend_combo_[i] = blend;
+                connect(blend, &QComboBox::currentIndexChanged, this, [this, i, refresh](int v) {
+                    effect_params_.layers[i].blend = float(v);
+                    refresh();
+                });
+
+                auto* mrow = new QHBoxLayout();
+                auto* mlabel = new QLabel("Mask");
+                mlabel->setFixedWidth(72);
+                mlabel->setStyleSheet("color: #aaa; font-size: 11px;");
+                auto* mask = new QComboBox();
+                mask->addItems({"None", "Mask 1", "Mask 2", "Mask 3"});
+                mask->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+                mask->setToolTip("Shows the layer only inside this mask (see Masks).");
+                auto* inv = new QCheckBox("Invert");
+                inv->setStyleSheet("QCheckBox { color: #aaa; font-size: 10px; }");
+                inv->setToolTip("Shows the layer outside the mask instead.");
+                mrow->addWidget(mlabel);
+                mrow->addWidget(mask, 1);
+                mrow->addWidget(inv);
+                rows_l->addLayout(mrow);
+                layer_mask_combo_[i] = mask;
+                layer_invert_cb_[i]  = inv;
+                connect(mask, &QComboBox::currentIndexChanged, this, [this, i, refresh](int v) {
+                    effect_params_.layers[i].mask = float(v);
+                    refresh();
+                });
+                connect(inv, &QCheckBox::toggled, this, [this, i, refresh](bool v) {
+                    effect_params_.layers[i].mask_invert = v ? 1.f : 0.f;
+                    refresh();
+                });
+
+                const QString lane = QString("Layer %1").arg(i + 1);
+                auto ref = [i](float LayerParams::* f) {
+                    return std::function<float&(EffectParams&)>(
+                        [i, f](EffectParams& p) -> float& { return p.layers[i].*f; });
+                };
+                add_fx_extras(rows_l, on, kLayerGroups[i], lane, {
+                    {"x", "Centre X", -50, 150, 50, 0.01f, false, nullptr,
+                     "Where the layer's centre sits, from the left of the frame.",
+                     ref(&LayerParams::x)},
+                    {"y", "Centre Y", -50, 150, 50, 0.01f, false, nullptr,
+                     "Where the layer's centre sits, from the top of the frame.",
+                     ref(&LayerParams::y)},
+                    {"zoom", "Zoom", 5, 400, 100, 0.01f, false, nullptr,
+                     "Size of the layer; 100 = filling (or fitting) the frame.",
+                     ref(&LayerParams::zoom)},
+                    {"rotate", "Rotate", -180, 180, 0, 1.f, false, nullptr,
+                     "Rotation, in degrees.", ref(&LayerParams::rotate)},
+                    {"spin", "Spin", -100, 100, 0, 0.01f, false, nullptr,
+                     "Turns the layer continuously, faster with louder music and on beats.",
+                     ref(&LayerParams::spin)},
+                    {"opacity", "Opacity", 0, 100, 100, 0.01f, false, nullptr,
+                     "How much of the layer shows.", ref(&LayerParams::opacity)},
+                    {"react", "React", 0, 100, 0, 0.01f, false, nullptr,
+                     "How much the bass and beats pulse the layer's opacity and size.",
+                     ref(&LayerParams::react)},
+                });
+                FxExtra& sp = find_extra(kLayerGroups[i], "spin");
+                layer_spin_[i].speed_slider = sp.slider;
+                layer_spin_[i].speed_auto   = sp.auto_cb;
+                layer_spin_[i].speed_lane   = sp.lane;
+            }
+
+            auto* panel = new QWidget();
+            auto* pl = new QVBoxLayout(panel);
+            pl->setContentsMargins(0, 0, 0, 0);
+            pl->setSpacing(0);
+            pl->addWidget(cb);
+            pl->addWidget(rows_w);
+            parameter_layout->addWidget(panel);
+        }
+
         // A colour effect with Intensity and Feedback rows; returns its rows layout
         // for more controls.
         auto make_color_effect = [&](int fx, const char* name, float EffectParams::* int_fld,
@@ -4820,6 +4966,38 @@ void App::build_layout() {
 
         connect(media_timeline_, &MediaTimelineWidget::clips_changed,
                 this, &App::on_media_clips_changed);
+
+        // Overlay layer lanes, under the media lane; shown while their layer is on.
+        for (int i = 0; i < kOverlayLayers; ++i) {
+            auto* lane = new MediaTimelineWidget();
+            lane->setFixedHeight(40);
+            lane->set_label(QString("Layer %1").arg(i + 1));
+            lane->setVisible(false);
+            layer_lane_[i] = lane;
+            auto* row = new QHBoxLayout();
+            row->setContentsMargins(0, 0, 0, 0);
+            row->setSpacing(0);
+            row->addWidget(lane);
+            auto* spacer = new QWidget();
+            spacer->setFixedWidth(sb_w);
+            row->addWidget(spacer);
+            timeline_layout->addLayout(row);
+            connect(lane, &MediaTimelineWidget::clips_changed, this, [this]() {
+                update_media_display(media_current_t() * std::max(0.f, analysis_.duration), false);
+            });
+            connect(lane, &MediaTimelineWidget::clip_dropped, this,
+                    [this, lane](const QString& path, bool is_video, float start_t) {
+                        MediaClip c = make_clip(path, is_video);
+                        c.start_t = start_t;
+                        const double timeline_ms = std::max(0.f, analysis_.duration) * 1000.0;
+                        const double len = is_video && c.native_ms > 0.f ? footage_ms(c) : 4000.0;
+                        c.duration_t = timeline_ms > 0.0
+                            ? float(std::clamp(len / timeline_ms, 0.01, std::max(0.01, 1.0 - start_t)))
+                            : std::min(0.15f, 1.f - start_t);
+                        if (timeline_ms > 0.0) lane->set_timeline_ms(timeline_ms);
+                        lane->add_clip(c);
+                    });
+        }
         connect(media_timeline_, &MediaTimelineWidget::clip_dropped, this,
                 [this](const QString& path, bool is_video, float start_t) {
                     MediaClip c = make_clip(path, is_video);
@@ -4907,6 +5085,8 @@ void App::load_audio(const QString& path) {
         if (!settings.use_audio) continue;
         settings.use_audio = false;
         if (media_timeline_) media_timeline_->apply_settings(asset, settings);
+        for (MediaTimelineWidget* l : layer_lane_)
+            if (l) l->apply_settings(asset, settings);
     }
     update_clip_settings();
     audio_path_      = path;
@@ -4936,6 +5116,8 @@ void App::on_analysis_done() {
 
 void App::show_analysis() {
     if (media_timeline_) media_timeline_->set_timeline_ms(analysis_.duration * 1000.0);
+    for (MediaTimelineWidget* l : layer_lane_)
+        if (l) l->set_timeline_ms(analysis_.duration * 1000.0);
     waveform_widget_->set_analysis(analysis_);
     preview_widget_->set_shake_track(analysis_.shake);
 
@@ -5018,6 +5200,8 @@ void App::set_clip_audio(const QString& path, bool on) {
                                  [](const auto& e) { return e.second.use_audio; });
     if (!any && soundtrack_mode_ && !audio_path_.isEmpty()) {
         media_timeline_->apply_settings(path, s);
+        for (MediaTimelineWidget* l : layer_lane_)
+            if (l) l->apply_settings(path, s);
         load_audio(audio_path_);  // back to the song the clip audio replaced
         refresh_soundtrack();     // (silence, if it could not be loaded just now)
         return;
@@ -5027,6 +5211,8 @@ void App::set_clip_audio(const QString& path, bool on) {
     const bool placed = std::any_of(clips.begin(), clips.end(),
                                     [&](const MediaClip& c) { return c.path == path; });
     media_timeline_->apply_settings(path, s);
+    for (MediaTimelineWidget* l : layer_lane_)
+        if (l) l->apply_settings(path, s);
     if (on && !soundtrack_mode_) {
         if (!placed && analysis_.duration > 0.f) {
             // Clips stretched over the whole song go back to a natural length, so
@@ -5216,6 +5402,15 @@ void App::rescale_automation(double factor) {
     for (auto& e : automation_entries_) e.widget->set_points(scaled(e.widget->points()));
     for (auto& e : auto_3d_entries_)    e.widget->set_points(scaled(e.widget->points()));
     for (auto& e : color_auto_entries_) e.lane->set_keyframes(scaled(e.lane->keyframes()));
+    for (MediaTimelineWidget* lane : layer_lane_) {
+        if (!lane || lane->clips().empty()) continue;
+        std::vector<MediaClip> clips = lane->clips();
+        for (MediaClip& c : clips) {
+            c.start_t    = float(c.start_t * factor);
+            c.duration_t = float(c.duration_t * factor);
+        }
+        lane->set_clips(std::move(clips));
+    }
     for (auto& p : particle_automation_) {
         for (auto& [label, lane] : p.scalar) lane.second = scaled(lane.second);
         for (auto& [label, lane] : p.color)  lane.second = scaled(lane.second);
@@ -5282,6 +5477,7 @@ void App::update_time_label(int ms) {
         faded.hypno_phase = std::fmod(std::fmod(spin_at(ms / 1000.f, hypno_spin_), 4.f) + 4.f, 4.f);
         set_mosh_timing(faded, ms / 1000.f);
         set_mask_phases(faded, ms / 1000.f);
+        set_layer_state(faded, ms / 1000.f);
         preview_widget_->set_frame_data(
             analysis_.frames[analysis_.frame_for_time(ms / 1000.f)], faded);
         waveform_widget_->set_position(pos_t);
@@ -5494,6 +5690,78 @@ int App::last_event_frame(float t_seconds, MusicEvent kind) const {
 
 // Where the song is relative to its beats and onsets, for Datamosh's accents and
 // tempo-synced length. All from the analysis, so realtime and export agree.
+int App::layer_clip_at(int layer, float t_seconds, double* local_ms) const {
+    const float dur = analysis_.duration;
+    if (dur <= 0.f || !layer_lane_[layer]) return -1;
+    const ActiveMedia m = layer_lane_[layer]->media_at(std::clamp(t_seconds / dur, 0.f, 1.f));
+    // Overlapping clips on a layer cut over half way through the overlap.
+    const int idx = m.b >= 0 && m.alpha >= 0.5f ? m.b : m.a;
+    if (idx < 0) return -1;
+    const MediaClip& c = layer_lane_[layer]->clips()[size_t(idx)];
+    if (local_ms)
+        *local_ms = std::max(0.0, double(t_seconds) * 1000.0 - double(c.start_t) * dur * 1000.0);
+    return idx;
+}
+
+void App::update_layers(float t_seconds) {
+    if (!preview_widget_) return;
+    for (int i = 0; i < kOverlayLayers; ++i) {
+        double local_ms = 0.0;
+        const int idx = layer_lane_[i] && effect_params_.layers[i].enabled > 0.5f
+            ? layer_clip_at(i, t_seconds, &local_ms) : -1;
+        if (idx < 0) {
+            if (!layer_shown_key_[i].isEmpty()) {
+                preview_widget_->set_layer_image(i, QImage());
+                layer_shown_key_[i].clear();
+            }
+            continue;
+        }
+        const MediaClip& c = layer_lane_[i]->clips()[size_t(idx)];
+        if (!c.is_video) {  // a still: upload only when it changes
+            const QString key = "img:" + c.path;
+            if (layer_shown_key_[i] != key) {
+                preview_widget_->set_layer_image(i, media_full_image(c.path));
+                layer_shown_key_[i] = key;
+            }
+            continue;
+        }
+        // A video, decoded here frame by frame, so exports get exactly the frame
+        // for their time.
+        std::unique_ptr<LayerDecoder>& dec = layer_decoder_[i];
+        if (!dec) dec = std::make_unique<LayerDecoder>();
+        if (dec->path() != c.path && !dec->open(c.path)) {
+            preview_widget_->set_layer_image(i, QImage());
+            layer_shown_key_[i].clear();
+            continue;
+        }
+        const double native = dec->duration_ms();
+        const double end_ms = native > 0.0 ? std::max(1.0, native - c.trim_end_ms) : 0.0;
+        bool changed = false;
+        const QImage frame = dec->frame_at(clip_source_ms(local_ms, c.trim_ms, end_ms), &changed);
+        if (frame.isNull()) continue;
+        const QString key = "vid:" + c.path;
+        if (changed || layer_shown_key_[i] != key) {
+            preview_widget_->set_layer_image(i, frame);
+            layer_shown_key_[i] = key;
+        }
+    }
+}
+
+void App::set_layer_state(EffectParams& p, float t_seconds) const {
+    const double timeline_ms = std::max(0.f, analysis_.duration) * 1000.0;
+    for (int i = 0; i < kOverlayLayers; ++i) {
+        LayerParams& l = p.layers[i];
+        l.angle = l.rotate * float(M_PI / 180.0) + 2.5f * spin_at(t_seconds, layer_spin_[i]);
+        l.fade  = 1.f;
+        double local_ms = 0.0;
+        const int idx = layer_clip_at(i, t_seconds, &local_ms);
+        if (idx < 0) continue;
+        const MediaClip& c = layer_lane_[i]->clips()[size_t(idx)];
+        l.fade = float(fade_gain(local_ms, double(c.duration_t) * timeline_ms,
+                                 c.fade_in_ms, c.fade_out_ms));
+    }
+}
+
 void App::set_mask_phases(EffectParams& p, float t_seconds) const {
     for (int m = 0; m < kMaskCount; ++m) p.masks[m].phase = 2.f * spin_at(t_seconds, mask_spin_[m]);
     p.grad_cycle = 0.5f * spin_at(t_seconds, grad_spin_);
@@ -5648,6 +5916,7 @@ float App::spin_at(float t_seconds, SpinCache& c) const {
         hypno_spin_.n = rings_spin_.n = checker_spin_.n = melt_spin_.n = bleed_spin_.n = 0;
         grad_spin_.n = 0;
         for (SpinCache& m : mask_spin_) m.n = 0;
+        for (SpinCache& m : layer_spin_) m.n = 0;
     }
 
     bool stale = c.n != n || c.dur != analysis_.duration || c.auto_on != auto_on ||
@@ -5783,6 +6052,8 @@ void App::edit_settings(const std::function<void(ClipSettings&)>& edit) {
     update_clip_settings();
     edit_settle_timer_->start();
     media_timeline_->apply_settings(path, s);
+    for (MediaTimelineWidget* l : layer_lane_)
+        if (l) l->apply_settings(path, s);
 }
 
 void App::park_at(double ms) {
@@ -6125,6 +6396,7 @@ void App::update_media_display(float t_seconds, bool exporting) {
     if (!media_timeline_ || !preview_widget_) return;
 
     media_display_s_ = t_seconds;
+    update_layers(t_seconds);
 
     if (shuffle_enabled_) {  // shuffle bypasses the timeline entirely
         preview_widget_->set_source_dim(0.f);
@@ -6511,6 +6783,7 @@ void App::export_tick() {
     faded.hypno_phase          = std::fmod(std::fmod(spin_at(time_s, hypno_spin_), 4.f) + 4.f, 4.f);
     set_mosh_timing(faded, time_s);
     set_mask_phases(faded, time_s);
+    set_layer_state(faded, time_s);
 
     preview_widget_->set_song_time(double(export_frame_) / double(export_fps_), false);
     preview_widget_->set_frame_data(frame, faded);
@@ -6870,6 +7143,24 @@ void App::do_save_project(const QString& path) {
         };
         root["lut_setup"]       = QJsonObject{{"path", lut_path_}};
         root["mask_glow_setup"] = QJsonObject{{"mask", glow_mask_combo_->currentIndex()}};
+        QJsonArray layers;
+        for (int i = 0; i < kOverlayLayers; ++i) {
+            QJsonArray clips;
+            for (const MediaClip& c : layer_lane_[i]->clips())
+                clips.append(QJsonObject{{"path", c.path}, {"is_video", c.is_video},
+                                         {"start_t", double(c.start_t)},
+                                         {"duration_t", double(c.duration_t)}});
+            layers.append(QJsonObject{
+                {"enabled", layer_cb_[i]->isChecked()},
+                {"place",   layer_place_combo_[i]->currentIndex()},
+                {"fit",     layer_fit_combo_[i]->currentIndex()},
+                {"blend",   layer_blend_combo_[i]->currentIndex()},
+                {"mask",    layer_mask_combo_[i]->currentIndex()},
+                {"mask_invert", layer_invert_cb_[i]->isChecked()},
+                {"clips",   clips},
+            });
+        }
+        root["layers_setup"] = QJsonObject{{"open", layers_cb_->isChecked()}, {"layers", layers}};
     }
 
     QJsonDocument doc(root);
@@ -7106,6 +7397,27 @@ void App::do_load_project(const QString& path) {
             lut_label_->setText("No LUT");
             preview_widget_->set_lut({}, 0);
         }
+        const QJsonObject layers_setup = root["layers_setup"].toObject();
+        const QJsonArray  layers       = layers_setup["layers"].toArray();
+        for (int i = 0; i < kOverlayLayers; ++i) {
+            const QJsonObject l = i < layers.size() ? layers[i].toObject() : QJsonObject{};
+            std::vector<MediaClip> clips;
+            for (const auto& v : l["clips"].toArray()) {
+                const QJsonObject o = v.toObject();
+                MediaClip c  = make_clip(o["path"].toString(), o["is_video"].toBool());
+                c.start_t    = float(o["start_t"].toDouble());
+                c.duration_t = float(o["duration_t"].toDouble(0.1));
+                clips.push_back(std::move(c));
+            }
+            layer_lane_[i]->set_clips(std::move(clips));
+            layer_place_combo_[i]->setCurrentIndex(l["place"].toInt(0));
+            layer_fit_combo_[i]->setCurrentIndex(l["fit"].toInt(0));
+            layer_blend_combo_[i]->setCurrentIndex(l["blend"].toInt(0));
+            layer_mask_combo_[i]->setCurrentIndex(l["mask"].toInt(0));
+            layer_invert_cb_[i]->setChecked(l["mask_invert"].toBool(false));
+            layer_cb_[i]->setChecked(l["enabled"].toBool(false));
+        }
+        layers_cb_->setChecked(layers_setup["open"].toBool(false));
     }
 
     if (root.contains("shuffle")) {

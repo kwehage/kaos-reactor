@@ -274,6 +274,7 @@ sources = files(
   'kaos/reactor/shake_track.cc',
   'kaos/reactor/watercolor.cc',
   'kaos/reactor/datamosh.cc',
+  'kaos/reactor/layer_decoder.cc',
   'kaos/reactor/branch_grower.cc',
   'kaos/reactor/reorderable_effect_list.cc',
   'kaos/reactor/video_encoder.cc',

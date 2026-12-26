@@ -59,6 +59,8 @@ public:
     // 3D colour LUT for the LUT effect: size^3 RGBA texels in .cube order (red
     // fastest); size 0 clears it.
     void set_lut(std::vector<float> rgba, int size);
+    // Overlay layer i's current picture; a null image hides the layer.
+    void set_layer_image(int i, const QImage& image);
     void set_crossfade(float alpha);         // 0 = image A only, 1 = image B only
     void set_source_dim(float dim);          // fade to black: 0 = none, 1 = black
     void set_image_b_position(float pan_x, float pan_y, float zoom);  // source B framing
@@ -265,6 +267,12 @@ private:
     float     time_{0.f};
     void pack_compositing(const EffectParams& params);
     void upload_lut_if_dirty(QRhiCommandBuffer* cb);
+    void upload_layers_if_dirty(QRhiCommandBuffer* cb);
+    QRhiTexture* layer_texture_[kOverlayLayers]{};
+    QImage       pending_layer_[kOverlayLayers]{};
+    bool         layer_dirty_[kOverlayLayers]{};
+    float        layer_present_[kOverlayLayers]{};
+    float        layer_ar_[kOverlayLayers]{1.f, 1.f};
     QRhiTexture*       lut_texture_{nullptr};
     std::vector<float> pending_lut_;
     int                pending_lut_size_{0};

@@ -106,6 +106,28 @@ struct MaskParams {
     float phase{0.f};        // runtime: integrated noise flow
 };
 
+// An overlay layer: image or video clips on their own lane, drawn over the main
+// media with their own framing, mask, blend mode and opacity.
+inline constexpr int kOverlayLayers = 2;
+
+struct LayerParams {
+    float enabled{0.f};
+    float x{0.5f};          // centre, as a fraction of the frame
+    float y{0.5f};
+    float zoom{1.f};
+    float rotate{0.f};      // degrees
+    float spin{0.f};        // degrees per second
+    float opacity{1.f};
+    float react{0.f};       // how much the bass and beats pulse its opacity and size
+    float blend{0.f};       // BlendMode
+    float mask{0.f};        // 0 none, 1..kMaskCount
+    float mask_invert{0.f};
+    float over{0.f};        // 0 below the effects (they apply to it), 1 over them
+    float fit{0.f};         // 0 fills the frame, 1 shows all of it
+    float angle{0.f};       // runtime: rotate + integrated spin, radians
+    float fade{1.f};        // runtime: the clip's fade in and out
+};
+
 // These occupy a slot in the effect order but are separate stages, not part of
 // image.frag: the order is split around them (see PreviewWidget::finish_scene).
 // In their default order, after every other effect.
@@ -403,6 +425,8 @@ struct EffectParams {
     float mask_glow_intensity{0.f};
     float mask_glow_feedback{0.f};
     float mask_glow_mask{1.f};   // 1..kMaskCount
+
+    LayerParams layers[kOverlayLayers]{};
 };
 
 // Mirror of the GLSL std140 UBO in image.frag — layout must match exactly.
@@ -595,8 +619,14 @@ struct EffectUBO {
     float grad_cfg2[4]{};   // spread, luma, react, feedback
     float lut_cfg[4]{};     // intensity, size, feedback, _
     float glow_cfg[4]{};    // Mask Glow intensity, mask, feedback, mask view
+    // Per overlay layer:
+    //   opacity (with its fade), blend mode, mask (negative: inverted), over |
+    //   x, y, zoom, angle | aspect ratio, fit, present, react
+    float layer_cfg[kOverlayLayers][4]{};
+    float layer_xf[kOverlayLayers][4]{};
+    float layer_ext[kOverlayLayers][4]{};
 };
-static_assert(sizeof(EffectUBO) == 2032, "EffectUBO size must match GLSL std140 layout");
+static_assert(sizeof(EffectUBO) == 2128, "EffectUBO size must match GLSL std140 layout");
 static_assert(1 + FX_COUNT <= kMaxEffectOrder, "effect_order too small for FX_COUNT");
 
 } // namespace kaos::reactor
