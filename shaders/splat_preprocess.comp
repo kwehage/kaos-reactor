@@ -1,0 +1,188 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "splat_common.glsl"
+// One thread per Gaussian: applies the music, projects the 3D covariance to a 2D
+// screen-space ellipse (EWA splatting, Zwicker et al. 2001, as used by Kerbl et al.
+// 2023), evaluates the view-dependent colour from its spherical harmonics, and
+// writes a depth key for the sort.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 1) readonly  buffer Geom  { uvec4 geom[]; };       // 2 per Gaussian
+layout(std430, binding = 2) readonly  buffer Sh    { uint  sh[]; };
+layout(std430, binding = 3) writeonly buffer Proj  { uvec4 projected[]; };  // 2 per Gaussian
+layout(std430, binding = 4) writeonly buffer Keys  { uint  keys[]; };
+layout(std430, binding = 5) writeonly buffer Vals  { uint  vals[]; };
+
+// Real spherical-harmonic basis constants, degrees 0–3.
+const float kC0 = 0.28209479177387814;
+const float kC1 = 0.4886025119029199;
+const float kC2[5] = float[](1.0925484305920792, -1.0925484305920792, 0.31539156525252005,
+                             -1.0925484305920792, 0.5462742152960396);
+const float kC3[7] = float[](-0.5900435899266435, 2.890611442640554, -0.4570457994644658,
+                             0.3731763325901154, -0.4570457994644658, 1.445305721320277,
+                             -0.5900435899266435);
+
+uint hash_u(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+float hash_f(uint x) { return float(hash_u(x) >> 8) * (1.0 / 16777216.0); }
+
+vec3 random_dir(uint i) {
+    float z   = hash_f(i * 3u + 1u) * 2.0 - 1.0;
+    float phi = hash_f(i * 3u + 2u) * 6.2831853;
+    float r   = sqrt(max(0.0, 1.0 - z * z));
+    return vec3(r * cos(phi), r * sin(phi), z);
+}
+
+float band(float x) {   // x in [0, 31], linear between bands
+    float f  = clamp(x, 0.0, 31.0);
+    int   i0 = int(f);
+    int   i1 = min(i0 + 1, 31);
+    float a  = u.bands[i0 >> 2][i0 & 3];
+    float b  = u.bands[i1 >> 2][i1 & 3];
+    return mix(a, b, fract(f));
+}
+
+vec3 eval_sh(uint base, vec3 d) {
+    float h[48];
+    uint words = u.counts.y;
+    for (uint w = 0u; w < 24u; ++w) {
+        vec2 v = w < words ? unpackHalf2x16(sh[base + w]) : vec2(0.0);
+        h[2u * w] = v.x;
+        h[2u * w + 1u] = v.y;
+    }
+#define C(k) vec3(h[3 * (k)], h[3 * (k) + 1], h[3 * (k) + 2])
+    vec3 col = kC0 * C(0);
+    uint coeffs = u.counts.z;
+    if (coeffs >= 4u) {
+        float x = d.x, y = d.y, z = d.z;
+        col += -kC1 * y * C(1) + kC1 * z * C(2) - kC1 * x * C(3);
+        if (coeffs >= 9u) {
+            float xx = x * x, yy = y * y, zz = z * z;
+            col += kC2[0] * x * y * C(4) + kC2[1] * y * z * C(5)
+                 + kC2[2] * (2.0 * zz - xx - yy) * C(6)
+                 + kC2[3] * x * z * C(7) + kC2[4] * (xx - yy) * C(8);
+            if (coeffs >= 16u) {
+                col += kC3[0] * y * (3.0 * xx - yy) * C(9)
+                     + kC3[1] * x * y * z * C(10)
+                     + kC3[2] * y * (4.0 * zz - xx - yy) * C(11)
+                     + kC3[3] * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * C(12)
+                     + kC3[4] * x * (4.0 * zz - xx - yy) * C(13)
+                     + kC3[5] * z * (xx - yy) * C(14)
+                     + kC3[6] * x * (xx - 3.0 * yy) * C(15);
+            }
+        }
+    }
+#undef C
+    return max(col + 0.5, vec3(0.0));
+}
+
+void cull(uint i) {
+    keys[i] = kCulledKey;
+    vals[i] = i;
+    projected[2u * i]      = uvec4(0u);
+    projected[2u * i + 1u] = uvec4(0u);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * (u.counts.w * kSplatGroup);
+    if (i >= u.counts.x) return;
+
+    uvec4 g0 = geom[2u * i];
+    uvec4 g1 = geom[2u * i + 1u];
+    vec3  mean    = uintBitsToFloat(g0.xyz);
+    float opacity = uintBitsToFloat(g0.w) * u.react0.y;
+    vec2  ls01 = unpackHalf2x16(g1.x);
+    vec2  ls2w = unpackHalf2x16(g1.y);
+    vec2  qxy  = unpackHalf2x16(g1.z);
+    vec2  qz_  = unpackHalf2x16(g1.w);
+
+    // ── Music: breathing along the spectrum, and a beat-driven scatter ──────
+    float extent = u.react1.z;
+    if (u.react0.z > 0.0) {
+        float r   = length(mean);
+        vec3  dir = r > 1e-6 ? mean / r : random_dir(i);
+        float x   = clamp(r / (1.6 * extent), 0.0, 1.0) * 31.0 + (hash_f(i) - 0.5) * 4.0;
+        mean += dir * (u.react0.z * band(x) * extent * 0.08);
+    }
+    if (u.react0.w > 0.0)
+        mean += random_dir(i + 0x9e3779b9u) * (u.react0.w * extent * 0.35
+                                               * (0.3 + 0.7 * hash_f(i ^ 0x5bd1e995u)));
+
+    vec4 eye = u.view * (u.model * vec4(mean, 1.0));
+    float t  = -eye.z;
+    if (t <= u.viewport.z || opacity < 1.0 / 255.0) { cull(i); return; }
+    vec4 clip = u.proj * eye;
+    vec3 ndc  = clip.xyz / clip.w;
+    if (ndc.z > 1.0) { cull(i); return; }
+
+    // ── 3D covariance Σ = M Mᵀ with M = R S, taken to eye space ──────────────
+    vec3 s = exp(vec3(ls01, ls2w.x)) * u.react0.x;
+    vec4 q = vec4(ls2w.y, qxy, qz_.x);   // w x y z
+    q /= max(length(q), 1e-8);
+    float qw = q.x, qx = q.y, qy = q.z, qz = q.w;
+    mat3 R = mat3(
+        1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz), 2.0 * (qx * qz - qw * qy),
+        2.0 * (qx * qy - qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz + qw * qx),
+        2.0 * (qx * qz + qw * qy), 2.0 * (qy * qz - qw * qx), 1.0 - 2.0 * (qx * qx + qy * qy));
+    mat3 M  = mat3(R[0] * s.x, R[1] * s.y, R[2] * s.z);
+    mat3 Mv = mat3(u.view * u.model) * M;
+
+    // ── EWA: Jacobian of the perspective projection at the mean, in pixels ──
+    float fx = u.proj[0][0] * 0.5 * u.viewport.x;
+    float fy = u.proj[1][1] * 0.5 * u.viewport.y;
+    float lim_x = 1.3 / abs(u.proj[0][0]);
+    float lim_y = 1.3 / abs(u.proj[1][1]);
+    float tx = clamp(eye.x / t, -lim_x, lim_x) * t;
+    float ty = clamp(eye.y / t, -lim_y, lim_y) * t;
+    vec3 j0 = vec3(fx / t, 0.0, fx * tx / (t * t));
+    vec3 j1 = vec3(0.0, fy / t, fy * ty / (t * t));
+    vec3 a0 = transpose(Mv) * j0;
+    vec3 a1 = transpose(Mv) * j1;
+    // Σ' = J W Σ Wᵀ Jᵀ, plus a low-pass of 0.3 px² so no Gaussian is narrower than a pixel.
+    float c00 = dot(a0, a0) + 0.3;
+    float c01 = dot(a0, a1);
+    float c11 = dot(a1, a1) + 0.3;
+
+    // ── Screen-space ellipse: eigen-axes, cut where the Gaussian drops below 1/255 ──
+    float mid  = 0.5 * (c00 + c11);
+    float disc = sqrt(max(mid * mid - (c00 * c11 - c01 * c01), 0.0));
+    float l1   = mid + disc;
+    float l2   = max(mid - disc, 1e-4);
+    vec2  v1   = abs(c01) > 1e-7 ? normalize(vec2(c01, l1 - c00))
+                                 : (c00 >= c11 ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+    vec2  v2   = vec2(-v1.y, v1.x);
+    float alpha = min(opacity, 0.99);
+    float r     = sqrt(2.0 * log(255.0 * alpha));
+    float cap   = 2.0 * max(u.viewport.x, u.viewport.y);
+    vec2  half_px = 0.5 * u.viewport.xy;
+    vec2  ax1 = v1 * min(sqrt(l1) * r, cap) / half_px;
+    vec2  ax2 = v2 * min(sqrt(l2) * r, cap) / half_px;
+    vec2  box = abs(ax1) + abs(ax2);
+    if (any(greaterThan(ndc.xy - box, vec2(1.0))) || any(lessThan(ndc.xy + box, vec2(-1.0)))) {
+        cull(i);
+        return;
+    }
+
+    // ── Colour: view-dependent SH in object space, then the colour shift ────
+    vec3 col = eval_sh(i * u.counts.y, normalize(mean - u.cam_obj.xyz));
+    if (u.react1.x != 0.0) {
+        const vec3 k = vec3(0.57735027);
+        float cs = cos(u.react1.x), sn = sin(u.react1.x);
+        col = col * cs + cross(k, col) * sn + k * dot(k, col) * (1.0 - cs);
+        col = max(col, vec3(0.0));
+    }
+    col *= u.react1.y;
+
+    // Back to front: far Gaussians get small keys. Log depth keeps precision near the camera.
+    float kd  = clamp(log2(t / u.viewport.z) / log2(u.viewport.w / u.viewport.z), 0.0, 1.0);
+    keys[i] = uint((1.0 - kd) * 16777214.0);
+    vals[i] = i;
+    projected[2u * i]      = uvec4(floatBitsToUint(ndc.x), floatBitsToUint(ndc.y),
+                                   floatBitsToUint(ndc.z), packHalf2x16(ax1));
+    projected[2u * i + 1u] = uvec4(packHalf2x16(ax2), packHalf2x16(col.rg),
+                                   packHalf2x16(vec2(col.b, alpha)), floatBitsToUint(r));
+}

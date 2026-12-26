@@ -229,6 +229,18 @@ foreach _name : ['branches.comp', 'branches.vert', 'branches.frag']
   )
 endforeach
 
+# ── Gaussian splats: projection, radix sort, drawing ─────────────────────────
+splat_targets = []
+foreach _name : ['splat_preprocess.comp', 'splat_sort_hist.comp', 'splat_sort_scan.comp',
+                 'splat_sort_scatter.comp', 'splat.vert', 'splat.frag', 'splat_depth.frag']
+  splat_targets += custom_target(_name.underscorify() + '_qsb',
+    input   : 'shaders' / _name,
+    output  : _name + '.qsb',
+    depend_files : files('shaders/splat_common.glsl', 'shaders/splat_sort_common.glsl'),
+    command : [qsb, '--glsl', '310 es,430', '-o', '@OUTPUT@', '@INPUT@'],
+  )
+endforeach
+
 # Copy the QRC into the build directory so rcc resolves the .qsb references
 # relative to the same directory where the generated shader bundles land.
 shader_qrc = configure_file(
@@ -245,7 +257,8 @@ shader_res = custom_target('shader_resources',
              particle_comp_qsb, particle_vert_qsb, particle_frag_qsb,
              raytrace_comp_qsb, rt_blit_frag_qsb, camera_shake_qsb]
             + fluid_comp_targets + fluid_srf_targets + frustum_targets
-            + voronoi_comp_targets + glass_targets + watercolor_targets + branches_targets,
+            + voronoi_comp_targets + glass_targets + watercolor_targets + branches_targets
+            + splat_targets,
 )
 
 # ── C++ sources ───────────────────────────────────────────────────────────────
@@ -272,6 +285,8 @@ sources = files(
   'kaos/reactor/camera_controller.cc',
   'kaos/reactor/scene_3d.cc',
   'kaos/reactor/scene_loader.cc',
+  'kaos/reactor/splat_cloud.cc',
+  'kaos/reactor/gaussian_splats.cc',
 )
 
 
