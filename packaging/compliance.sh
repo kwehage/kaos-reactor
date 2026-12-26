@@ -51,6 +51,10 @@ msys2_sources_url="${MSYS2_SOURCES_URL:-https://repo.msys2.org/mingw/sources}"
 unowned_allowed=("D3Dcompiler_47.dll")
 # The kaos-reactor executable itself.
 own_binaries=("kaos-reactor" "kaos-reactor.exe")
+# Microsoft's CPU-only ONNX Runtime release, downloaded by the meson wrap and
+# installed with kaos-reactor (Model Depth loads it at run time).
+ort_version=$(sed -n 's/^directory = onnxruntime-linux-x64-//p' "$repo_root/subprojects/onnxruntime-linux.wrap")
+ort_bundled=0
 
 die() { echo "compliance.sh: $*" >&2; exit 1; }
 warn() { echo "compliance.sh: warning: $*" >&2; }
@@ -188,6 +192,29 @@ qt_module_of() {  # basename -> Qt source module
   esac
 }
 
+# ── No proprietary GPU runtime ──────────────────────────────────────────────
+# NVIDIA's CUDA, cuDNN and TensorRT libraries, Microsoft's DirectML, and the
+# ONNX Runtime GPU providers that load them are proprietary or depend on
+# proprietary libraries, and must not ship in a GPL package. Users install them
+# themselves (README, GPU depth).
+gpu_libs=()
+shopt -s nocasematch
+while IFS= read -r -d '' f; do
+  b=${f##*/}
+  case "$b" in
+    libcuda.so*|libcudart*|libcublas*|libcudnn*|libcufft*|libcurand*|libcusparse*|libcusolver*|\
+    libnvrtc*|libnvjitlink*|libnvinfer*|libnvonnxparser*|libnccl*|libnvToolsExt*|\
+    nvcuda.dll|cudart64_*|cublas64_*|cublaslt64_*|cudnn*|cufft64_*|curand64_*|cusparse64_*|\
+    nvrtc64_*|nvjitlink*|nvinfer*|nccl*|directml*|\
+    libonnxruntime_providers_*|onnxruntime_providers_*)
+      gpu_libs+=("${f#"$bundle"/}") ;;
+  esac
+done < <(find "$bundle" \( -type f -o -type l \) -print0)
+shopt -u nocasematch
+if [ "${#gpu_libs[@]}" -gt 0 ]; then
+  die "proprietary GPU runtime libraries in the package (release builds must use -Ddepth_gpu=none and the CPU-only ONNX Runtime): ${gpu_libs[*]}"
+fi
+
 # ── Map every bundled file ─────────────────────────────────────────────────
 while IFS= read -r -d '' f; do
   rel=${f#"$bundle"/}
@@ -227,6 +254,17 @@ while IFS= read -r -d '' f; do
     record_pkg "$rel" "$pkg"
     continue
   fi
+  case "$b" in
+    libonnxruntime.so*|onnxruntime.dll)
+      [ -n "$ort_version" ] || die "cannot read the ONNX Runtime version from subprojects/onnxruntime-linux.wrap"
+      printf '%s\tprebuilt\tonnxruntime (Microsoft release, CPU only)\t%s\tonnxruntime\t%s\n' "$rel" "$ort_version" "$ort_version" >> "$manifest"
+      if [ "$ort_bundled" -eq 0 ]; then
+        mkdir -p "$lic/packages/onnxruntime"
+        cp "$script_dir"/licenses/onnxruntime/* "$lic/packages/onnxruntime/"
+        ort_bundled=1
+      fi
+      continue ;;
+  esac
   for u in "${unowned_allowed[@]}"; do
     if [ "$b" = "$u" ]; then
       printf '%s\tunowned\t\t\t\t\n' "$rel" >> "$manifest"
@@ -256,6 +294,7 @@ cp "$repo_root/LICENSE" "$lic/kaos-reactor/LICENSE"
 cp "$repo_root/THIRD_PARTY_NOTICES.md" "$lic/kaos-reactor/THIRD_PARTY_NOTICES.md"
 cp "$script_dir"/licenses/common/* "$lic/common/"
 cp "$repo_root/third_party/MaterialXRender/External/TinyObjLoader/LICENSE" "$lic/kaos-reactor/tinyobjloader-LICENSE"
+cp "$repo_root/third_party/fonts/LICENSE-LiberationMono.txt" "$lic/kaos-reactor/LiberationMono-LICENSE.txt"
 if [ "$appimage_runtime" -eq 1 ]; then
   mkdir -p "$lic/packages/appimage-runtime"
   cp "$script_dir"/licenses/appimage-runtime/* "$lic/packages/appimage-runtime/"
@@ -336,6 +375,16 @@ if [ -n "$sources" ]; then
       grep -oE 'https://github.com/[^" ]+\.tar\.(gz|xz)' | sort -u | while read -r url; do
         fetch "$url" "$sources/appimage-runtime/${url##*/}"
       done
+  fi
+  if [ "$ort_bundled" -eq 1 ]; then
+    # ONNX Runtime is MIT; it compiles in Eigen, which is MPL-2.0, whose
+    # source must be available with the binary. The Eigen revision is the one
+    # pinned in ONNX Runtime's cmake/deps.txt at the release tag.
+    mkdir -p "$sources/onnxruntime"
+    fetch "https://raw.githubusercontent.com/microsoft/onnxruntime/v$ort_version/cmake/deps.txt" "$sources/onnxruntime/deps.txt"
+    eigen_url=$(awk -F';' '$1=="eigen"{print $2; exit}' "$sources/onnxruntime/deps.txt")
+    [ -n "$eigen_url" ] || die "no eigen entry in ONNX Runtime $ort_version cmake/deps.txt"
+    fetch "$eigen_url" "$sources/onnxruntime/${eigen_url##*/}"
   fi
   (cd "$sources" && find . -type f ! -name SOURCES.tsv -print0 | sort -z | xargs -0 sha256sum) > "$sources/SOURCES.tsv"
 fi

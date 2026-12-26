@@ -43,7 +43,10 @@ jobs:
 
       - name: Build
         run: |
-          meson setup build --prefix /usr
+          # Model Depth: Microsoft's CPU-only ONNX Runtime from the pinned wrap,
+          # never a GPU build (compliance.sh fails on any GPU runtime library).
+          meson setup build --prefix /usr --force-fallback-for=libonnxruntime \
+            -Ddepth_gpu=none
           meson compile -C build
 
       - name: Stage install
@@ -156,7 +159,10 @@ jobs:
 
       - name: Build
         run: |
-          CC=gcc CXX=g++ meson setup build
+          # Model Depth: Microsoft's CPU-only ONNX Runtime from the pinned wrap,
+          # never a GPU build (compliance.sh fails on any GPU runtime library).
+          CC=gcc CXX=g++ meson setup build --force-fallback-for=libonnxruntime \
+            -Ddepth_gpu=none
           meson compile -C build
 
       - name: Stage distribution
@@ -165,6 +171,10 @@ jobs:
           mkdir -p $DIST
 
           cp build/kaos-reactor.exe $DIST/
+
+          # The CPU-only ONNX Runtime, loaded at run time for Model Depth (not
+          # its providers_shared DLL, which only GPU providers need).
+          cp subprojects/onnxruntime-win-x64-*/lib/onnxruntime.dll $DIST/
 
           # Qt DLLs and platform plugins
           windeployqt6 --no-translations $DIST/kaos-reactor.exe

@@ -66,15 +66,16 @@ package. Each package then contains:
 
 - `licenses/MANIFEST.tsv`: every bundled file with its package, version and
   source package;
-- `licenses/kaos-reactor/`: this file, the kaos-reactor LICENSE and the
-  tinyobjloader license;
+- `licenses/kaos-reactor/`: this file, the kaos-reactor LICENSE, the
+  tinyobjloader license and the Liberation Mono font license (OFL-1.1);
 - `licenses/common/`: the GPL-2.0, GPL-3.0, LGPL-2.1 and LGPL-3.0 texts and the
   Qt GPL Exception;
 - `licenses/packages/<package>/`: the license files that each package installs
   (Debian `copyright` files, MSYS2 `share/licenses`), the `LICENSES/` folders of
   the Qt module sources, the FFmpeg and ICU license files and FFmpeg's configure
-  line, and the AppImage runtime licenses (type2-runtime MIT, libfuse LGPL-2.1,
-  squashfuse BSD-2-Clause, zstd BSD-3-Clause);
+  line, the AppImage runtime licenses (type2-runtime MIT, libfuse LGPL-2.1,
+  squashfuse BSD-2-Clause, zstd BSD-3-Clause), and ONNX Runtime's `LICENSE`
+  and `ThirdPartyNotices.txt`;
 - `SOURCE_OFFER.txt`: where the corresponding source is, under GPL-3.0
   section 6(d), GPL-2.0 section 3 and LGPL-2.1 section 6(d).
 
@@ -85,7 +86,8 @@ source packages (`apt-get source`), the MSYS2 source packages
 (repo.msys2.org/mingw/sources), the Qt module sources (download.qt.io), the
 FFmpeg release and qt5 provisioning scripts that build the FFmpeg shipped
 with Qt, the ICU release, and the AppImage runtime with the libfuse and
-squashfuse releases it builds. The kaos-reactor source is the release's
+squashfuse releases it builds, and the Eigen revision compiled into ONNX
+Runtime. The kaos-reactor source is the release's
 "Source code" archive.
 
 The tinyobjloader header is vendored in
@@ -114,6 +116,9 @@ Remaining gaps:
 | tinyobjloader (`third_party/MaterialXRender/External/TinyObjLoader`, from MaterialX v1.39.6) | OBJ loading (header-only) | MIT; MaterialX itself is Apache-2.0 | compiled in | [tinyobjloader](https://github.com/tinyobjloader/tinyobjloader/blob/release/LICENSE), [MaterialX](https://github.com/AcademySoftwareFoundation/MaterialX/blob/main/LICENSE) |
 | GCC runtime (libstdc++, libgcc) | C++ runtime | GPL-3.0 with the GCC Runtime Library Exception | shared library | [GCC exception](https://www.gnu.org/licenses/gcc-exception-3.1.html) |
 | MinGW-w64 winpthreads (Windows) | threads | MIT and BSD-style | shared library | [mingw-w64](https://www.mingw-w64.org/) |
+| Qt 6 Network | downloading the Model Depth model | LGPL-3.0-only, GPL-2.0-only, GPL-3.0-only or commercial | shared library | [qtbase](https://github.com/qt/qtbase) |
+| Liberation Mono 2.x (`third_party/fonts/LiberationMono-Regular.ttf`) | HUD text | SIL Open Font License 1.1 (`third_party/fonts/LICENSE-LiberationMono.txt`) | compiled in (Qt resource), unmodified | [liberationfonts](https://github.com/liberationfonts/liberation-fonts) |
+| ONNX Runtime 1.32.0, CPU-only release (Microsoft) | Model Depth | MIT; compiles in third-party code listed in its `ThirdPartyNotices.txt`, including Eigen (MPL-2.0) | shared library, loaded at run time (`dlopen` / `LoadLibrary`), not linked; installed as `lib/kaos-reactor/libonnxruntime.so.1` or `onnxruntime.dll` | [microsoft/onnxruntime v1.32.0](https://github.com/microsoft/onnxruntime/releases/tag/v1.32.0), `packaging/licenses/onnxruntime/` |
 
 The source tree does not use jsoncpp, assimp, minimp3 or dr_libs.
 
@@ -124,8 +129,49 @@ The source tree does not use jsoncpp, assimp, minimp3 or dr_libs.
 | zlib | `kwehage-gaussian-splats` | reading gzip-compressed `.spz` splat scenes | zlib License (no notice needed in binaries; the notice must stay in source copies) | [zlib.net/zlib_license.html](https://zlib.net/zlib_license.html) |
 | Zstandard (libzstd), if `.spz` version 4 support is added | `kwehage-gaussian-splats` (planned) | zstd-compressed `.spz` version 4 | BSD-3-Clause or GPL-2.0-only, used under BSD-3-Clause (the BSD text must accompany binaries) | [facebook/zstd LICENSE](https://github.com/facebook/zstd/blob/dev/LICENSE) |
 
-`kwehage-effects-dec23` (PR #1, already merged into main) and
-`kwehage-datamosh-and-masks` add no new dependencies.
+`kwehage-effects-dec23` (PR #1, already merged into main) adds no new
+dependencies. `kwehage-datamosh-and-masks` adds the Liberation Mono font, and
+`kwehage-model-depth` adds Qt Network, ONNX Runtime and the Model Depth model
+(rows above, and Model Depth below).
+
+## Model Depth: ONNX Runtime, GPU runtimes and the model
+
+**ONNX Runtime (bundled, CPU only).** Microsoft's prebuilt CPU release,
+downloaded by the meson wrap `subprojects/onnxruntime-linux.wrap` or
+`onnxruntime-windows.wrap` (pinned version and sha256), is installed with
+kaos-reactor. kaos-reactor uses only its C API headers at build time and opens
+the library at run time. `packaging/compliance.sh` records it in
+`MANIFEST.tsv` as `prebuilt`, copies its `LICENSE` and `ThirdPartyNotices.txt`
+(kept in `packaging/licenses/onnxruntime/`) into
+`licenses/packages/onnxruntime/`, and adds the Eigen source that ONNX Runtime
+pins in `cmake/deps.txt` to the third-party sources archive (Eigen is MPL-2.0,
+which requires its source to be available with the binary; MPL-2.0 is
+compatible with the GPL). Its `onnxruntime_providers_shared` library is not
+shipped: only GPU providers use it.
+
+**GPU runtimes (never shipped).** NVIDIA's CUDA, cuDNN and TensorRT libraries
+and Microsoft's DirectML are proprietary, and ONNX Runtime's GPU providers
+(`onnxruntime_providers_cuda`, `_tensorrt`, the DirectML build) depend on them.
+None of them is in a kaos-reactor package: users install them (README, GPU
+depth), and kaos-reactor loads them if present. `packaging/compliance.sh` fails
+the release if any CUDA, cuDNN, TensorRT, NCCL, DirectML or
+`onnxruntime_providers_*` library is in the package, and release builds use
+`-Ddepth_gpu=none` and `--force-fallback-for=libonnxruntime`. The
+`-Ddepth_gpu=cuda` development option downloads Microsoft's CUDA release of ONNX
+Runtime as a subproject and never installs it.
+
+**The model (downloaded by the user, never shipped).**
+[Depth Anything V2 Small](https://github.com/DepthAnything/Depth-Anything-V2),
+Copyright (c) 2024 the Depth Anything authors, Apache-2.0, in the ONNX export by
+the Hugging Face onnx-community
+([onnx-community/depth-anything-v2-small](https://huggingface.co/onnx-community/depth-anything-v2-small),
+revision `4472b7362082ad9968fee890ca0f1e5aca36b93d`, `onnx/model.onnx`,
+sha256 `afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c`,
+marked Apache-2.0 with `base_model: depth-anything/Depth-Anything-V2-Small`).
+kaos-reactor shows the Apache-2.0 notice before downloading it into the user's
+cache and refuses any other file. Depth Anything V2 Base, Large and Giant are
+CC-BY-NC-4.0 (non-commercial), which is incompatible with distribution under
+the GPL, and are refused by name and by hash.
 
 ## Bundled indirectly in the release packages
 
