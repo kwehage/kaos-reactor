@@ -3683,8 +3683,10 @@ void App::build_layout() {
                 return combo;
             };
 
-            mask_view_combo_ = add_combo(rows_l, "Show", {"Off", "Mask 1", "Mask 2", "Mask 3"}, 0,
-                "Shows a mask over the dimmed picture while setting it up.");
+            mask_view_combo_ = add_combo(rows_l, "Show", {"Off", "Mask 1", "Mask 2", "Mask 3", "All"}, 0,
+                "Shows a mask over the dimmed picture while setting it up.\nAll: every mask "
+                "whose Shape is not Off, Mask 1 pink, Mask 2 cyan, Mask 3 amber, each with a "
+                "line along its edge.");
             connect(mask_view_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
                 effect_params_.mask_view = float(i);
                 update_time_label(static_cast<int>(media_player_->position()));

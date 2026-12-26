@@ -168,7 +168,7 @@ Up to three masks (**Masks** in **2D EFFECTS**) limit where an effect applies. E
 - **Image Edges** — near the edges in the picture, **Width** wide.
 - **Frame Edge** — a band around the border of the frame.
 
-**Softness** feathers the edge, and **React** sets how much the bass swells the shape and beats pulse it. **Show** draws one mask over the dimmed picture while setting it up.
+**Softness** feathers the edge, and **React** sets how much the bass swells the shape and beats pulse it. **Show** draws one mask over the dimmed picture while setting it up, or **All** of them at once, each in its own tint (Mask 1 pink, Mask 2 cyan, Mask 3 amber) with a line along its edge.
 
 Every colour effect and warp has a **Mask** row: **Mask** picks the mask it applies inside (**Invert** for outside), **Blend** how it combines with the picture under it (**Normal**, **Screen**, **Add**, **Multiply**, **Difference**, **Overlay**, **Soft Light**) and **Opacity** how much of it shows. Invert with a soft mask makes a soft inversion; a masked warp bends only the inside of the mask. Datamosh and the other stage effects do not take a mask yet.
 

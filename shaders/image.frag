@@ -1721,11 +1721,27 @@ void main() {
     // Layers over the effects.
     color.rgb = composite_layers(color.rgb, uv_layers, 1.0);
 
-    // Mask view: the chosen mask over a dimmed picture, for setting it up.
+    // Mask view: the chosen mask over a dimmed picture, for setting it up; or all
+    // of them, each in its own tint with a thin line along its edge.
     int view = int(u.glow_cfg.w + 0.5) - 1;
     if (view >= 0 && view < MASK_COUNT && mask_shape(view) != MASK_OFF) {
         float cov = mask_cover(view, mp, color.rgb, uv, 0.0);
         color.rgb = mix(color.rgb * 0.2, color.rgb, cov) + 0.18 * cov * vec3(1.0, 0.25, 0.6);
+    } else if (view == MASK_COUNT) {
+        const vec3 tints[3] = vec3[3](vec3(1.0, 0.25, 0.6), vec3(0.2, 0.85, 1.0),
+                                      vec3(1.0, 0.7, 0.15));
+        vec3  base = color.rgb, tint = vec3(0.0), line = vec3(0.0);
+        float lit = 0.0, edge = 0.0;
+        for (int m = 0; m < MASK_COUNT; m++) {
+            if (mask_shape(m) == MASK_OFF) continue;
+            float cov = mask_cover(m, mp, base, uv, 0.0);
+            lit   = max(lit, cov);
+            tint += 0.18 * cov * tints[m];
+            // The edge, where the coverage crosses one half, about 1.5 pixels wide.
+            float e = clamp(1.0 - abs(cov - 0.5) / max(1.5 * fwidth(cov), 1e-3), 0.0, 1.0);
+            if (e > edge) { edge = e; line = tints[m]; }
+        }
+        color.rgb = mix(mix(base * 0.2, base, lit) + tint, line, 0.85 * edge);
     }
 
     out_color = color;
