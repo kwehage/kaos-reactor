@@ -29,6 +29,7 @@ link below, or file bug reports and feature requests on the
   - [UV warp effects](#uv-warp-effects)
   - [Colour effects](#colour-effects)
   - [Glow, texture, and atmosphere](#glow-texture-and-atmosphere)
+  - [Gaussian Splats](#gaussian-splats)
   - [Cinematic Zoom](#cinematic-zoom)
 - [Export](#export)
 - [Prerequisites](#prerequisites)
@@ -156,6 +157,27 @@ Repaints the picture or video in watercolor (in the Color list in **2D EFFECTS**
 - **Spread** — 0 grows in one direction (set by Rotation), 3.14 in all directions.
 - **Music** — 0 grows steadily, 1 grows only with the music.
 
+### Gaussian Splats
+
+**3D ASSETS → Load Asset...** (or drag and drop) also opens Gaussian splat scenes: captured places and objects made of millions of soft, coloured ellipsoids, as trained with [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) (Kerbl et al., SIGGRAPH 2023). They show in both 3D render modes and in exports, depth-sorted on the GPU every frame and drawn together with the meshes, floor and particles. In the ray-traced mode they are drawn over the traced picture: they cast no shadows and show in no reflections.
+
+| Format | What it holds |
+|---|---|
+| `.ply` | The output of 3DGS training: positions, scales, rotations, opacities and view-dependent colour (spherical harmonics up to degree 3) |
+| `.splat` | The compact web format (antimatter15): colour without view dependence |
+
+Compressed `.ply` files (SuperSplat / PlayCanvas) and `.spz` are not read; export an uncompressed `.ply` from those tools.
+
+Each scene is centred on its middle and scaled to a few units across when it loads, and turned upright (most captures are stored upside down); the Position, Rotation and Scale sliders then place it. Below them, **SPLAT MUSIC** sets how the song moves it. All start at rest, so the scene looks as captured:
+
+- **Scale Pulse** — the splats swell with the bass and on beats.
+- **Opacity** — overall opacity. **Opacity React** fades quiet passages and fills in loud ones.
+- **Breathing** — the spectrum pushes the scene outward in shells: low notes move the middle, high notes the edges.
+- **Scatter** — beats throw the splats apart; they drift back between beats.
+- **Color Shift** — the hue follows the brightness of the sound, and beats flash it brighter.
+
+Scenes, their settings and the 3D camera are saved with the project. A scene of 2 million splats adds about 6 ms per 1080p frame on an RTX 5060 Ti.
+
 ### Cinematic Zoom
 
 A separate camera-movement effect that runs independently of the audio-reactive effects and the manual pan/zoom controls. It animates purely over the length of the clip — no audio reactivity.
@@ -261,6 +283,16 @@ The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them in
 
 Load audio and an image via **File → Open Audio / Open Image**, or drag and drop files directly onto the preview. Use the timeline scrubber to preview the sync, then export when ready.
 
+| Option | Effect |
+|---|---|
+| `--audio`, `--image`, `--video` *path* | Load a song, picture or video at startup |
+| `--project` *path* | Open a project |
+| `--asset` *path* | Load a 3D asset or Gaussian splat scene |
+| `--export` *path.mp4* | Export once everything has loaded, then quit |
+| `--orbit` *degrees* | While exporting, turn the 3D camera about its target this many degrees per second |
+| `--raster` | Rasterized instead of ray-traced shading |
+| `--profile` | Print the GPU time of the 3D frame (and of the splat sort) every 120 frames |
+
 ### Trimming, fades and clip audio
 
 Select an image or video under **IMAGES / VIDEO** in the right panel. Its settings apply to every clip of it on the timeline, and are saved with the project.
@@ -280,4 +312,5 @@ Drag clips on the media timeline to move them, or drag their edges to change how
 |---|---|
 | Audio | WAV · FLAC · MP3 · OGG · AIFF |
 | Image | PNG · JPEG · BMP · TIFF |
+| 3D | glTF · GLB · OBJ · Gaussian splats: PLY · SPLAT |
 | Export | MP4 (H.264 + AAC, via ffmpeg) |
