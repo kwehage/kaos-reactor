@@ -333,7 +333,7 @@ font_res = custom_target('font_resources',
 
 # ── C++ sources ───────────────────────────────────────────────────────────────
 reactor_cc = [
-  'main.cc', 'app.cc', 'app_audio.cc', 'audio_bands.cc', 'audio_file.cc', 'audio_analyzer.cc', 'automation_lane.cc',
+  'main.cc', 'app.cc', 'app_audio.cc', 'app_lut.cc', 'lut_match.cc', 'audio_bands.cc', 'audio_file.cc', 'audio_analyzer.cc', 'automation_lane.cc',
   'automation_lane_widget.cc', 'color_auto_lane_widget.cc', 'preview_widget.cc',
   'stained_glass.cc', 'camera_shake.cc', 'shake_track.cc', 'watercolor.cc', 'datamosh.cc',
   'layer_decoder.cc', 'pixel_sort.cc', 'slit_scan.cc', 'hud.cc', 'onnx_runtime.cc',
@@ -344,7 +344,7 @@ reactor_cc = [
   'gaussian_splats.cc', 'hud_text.cc',
 ]
 reactor_h = [
-  'app.h', 'audio_analysis.h', 'audio_analyzer.h', 'audio_bands.h', 'audio_pick.h', 'audio_file.h', 'audio_frame_data.h',
+  'app.h', 'audio_analysis.h', 'audio_analyzer.h', 'audio_bands.h', 'audio_pick.h', 'lut_match.h', 'audio_file.h', 'audio_frame_data.h',
   'automation_lane.h', 'automation_lane_widget.h', 'branch_grower.h',
   'camera_controller.h', 'camera_shake.h', 'cinematic_target_widget.h',
   'color_auto_lane_widget.h', 'datamosh.h', 'depth_model.h', 'depth_pass.h',

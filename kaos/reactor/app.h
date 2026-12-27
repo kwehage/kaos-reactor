@@ -565,7 +565,32 @@ private:
     QComboBox* grad_source_combo_{nullptr};
     QComboBox* glow_mask_combo_{nullptr};
     QLabel*    lut_label_{nullptr};
-    QString    lut_path_;
+    QString    lut_path_;            // the .cube file shown, if the table came from one
+    // The table the LUT effect uses, and with a reference picture the full match it
+    // came from (Match 100%), the picture, and a small copy of it for the thumbnail.
+    std::vector<float> lut_table_;
+    int                lut_size_{0};
+    std::vector<float> lut_match_full_;
+    QString            lut_ref_path_;
+    QImage             lut_ref_image_;
+    float              lut_match_amount_{1.f};
+    QLabel*      lut_ref_thumb_{nullptr};
+    QLabel*      lut_preview_{nullptr};
+    QSlider*     lut_match_slider_{nullptr};
+    QPushButton* lut_rematch_btn_{nullptr};
+    QPushButton* lut_save_btn_{nullptr};
+    void build_lut_panel(QVBoxLayout* rows_l, QWidget* drop_target);
+    // A reference picture (or video: frames across it) to match the media to.
+    void set_lut_reference(const QString& path, bool is_video);
+    // Builds the table from the reference and the media frame showing now.
+    void rematch_lut();
+    // Pushes the table (the full match mixed by Match) and redraws the previews.
+    void apply_lut_match();
+    void clear_lut();
+    void save_lut_cube();
+    QImage current_media_frame();
+    QJsonObject lut_to_json() const;
+    void        lut_from_json(const QJsonObject& o);
     struct FxCompWidgets {
         QComboBox* mask{nullptr};
         QCheckBox* invert{nullptr};
@@ -589,9 +614,6 @@ private:
     static QStringList GradientPresetNames();
     static QString     GradientPresetStops(int preset);   // empty for Custom
     static void        ParseGradientStops(const QString& text, EffectParams& p);
-    // Reads a .cube 3D LUT: size^3 RGBA texels, red fastest. False on a bad file.
-    static bool        ReadCubeLut(const QString& path, std::vector<float>& rgba, int& size,
-                                   QString& error);
     QCheckBox* mosh_bar_cb_{nullptr};
     int        shuffle_cut_count_{0};   // shuffle jumps so far: each is a cut for Datamosh
     QComboBox* glass_type_combo_{nullptr};

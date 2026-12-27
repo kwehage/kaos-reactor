@@ -4248,20 +4248,9 @@ void App::build_layout() {
         {
             QVBoxLayout* rows_l = make_color_effect(FX_LUT, "LUT",
                 &EffectParams::lut_intensity, &EffectParams::lut_feedback,
-                "A colour grade from a 3D LUT (.cube file).");
-            auto* row = new QHBoxLayout();
-            auto* load = new QPushButton("Load .cube");
-            load->setStyleSheet("QPushButton { color:#ccc; font-size:11px; }");
-            lut_label_ = new QLabel("No LUT");
-            lut_label_->setStyleSheet("color: #888; font-size: 11px;");
-            row->addWidget(load);
-            row->addWidget(lut_label_, 1);
-            rows_l->addLayout(row);
-            connect(load, &QPushButton::clicked, this, [this]() {
-                const QString path = QFileDialog::getOpenFileName(
-                    this, "Load LUT", QFileInfo(lut_path_).absolutePath(), "3D LUT (*.cube)");
-                if (!path.isEmpty()) load_lut(path);
-            });
+                "A colour grade from a 3D LUT: a .cube file, or matched to a reference "
+                "picture dropped on this panel.");
+            build_lut_panel(rows_l, effect_panels[FX_LUT]);
         }
 
         // ── Mask Glow ─────────────────────────────────────────────────────────
@@ -6168,67 +6157,6 @@ void App::ParseGradientStops(const QString& text, EffectParams& p) {
     p.grad_stop_count = float(n);
 }
 
-bool App::ReadCubeLut(const QString& path, std::vector<float>& rgba, int& size, QString& error) {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        error = "Could not open " + path;
-        return false;
-    }
-    size = 0;
-    float lo[3] = {0.f, 0.f, 0.f}, hi[3] = {1.f, 1.f, 1.f};
-    std::vector<float> rgb;
-    while (!file.atEnd()) {
-        const QString line = QString::fromUtf8(file.readLine()).trimmed();
-        if (line.isEmpty() || line.startsWith('#')) continue;
-        const QStringList f = line.split(' ', Qt::SkipEmptyParts);
-        if (f[0] == "LUT_3D_SIZE" && f.size() > 1) {
-            size = f[1].toInt();
-        } else if (f[0] == "LUT_1D_SIZE") {
-            error = "1D LUTs are not supported, only 3D (.cube with LUT_3D_SIZE).";
-            return false;
-        } else if (f[0] == "DOMAIN_MIN" && f.size() > 3) {
-            for (int i = 0; i < 3; ++i) lo[i] = f[i + 1].toFloat();
-        } else if (f[0] == "DOMAIN_MAX" && f.size() > 3) {
-            for (int i = 0; i < 3; ++i) hi[i] = f[i + 1].toFloat();
-        } else if (f.size() == 3) {
-            bool ok0 = false, ok1 = false, ok2 = false;
-            const float r = f[0].toFloat(&ok0), g = f[1].toFloat(&ok1), b = f[2].toFloat(&ok2);
-            if (ok0 && ok1 && ok2) rgb.insert(rgb.end(), {r, g, b});
-        }
-    }
-    if (size < 2 || size > 128) {
-        error = "Missing or unsupported LUT_3D_SIZE.";
-        return false;
-    }
-    const size_t count = size_t(size) * size_t(size) * size_t(size);
-    if (rgb.size() != count * 3) {
-        error = QString("Expected %1 entries, found %2.").arg(count).arg(rgb.size() / 3);
-        return false;
-    }
-    // The shader looks the table up with colours in 0..1; outputs are mapped from the
-    // file's domain to 0..1 as well.
-    rgba.resize(count * 4);
-    for (size_t i = 0; i < count; ++i) {
-        for (int c = 0; c < 3; ++c)
-            rgba[i * 4 + size_t(c)] = (rgb[i * 3 + size_t(c)] - lo[c]) / std::max(1e-6f, hi[c] - lo[c]);
-        rgba[i * 4 + 3] = 1.f;
-    }
-    return true;
-}
-
-void App::load_lut(const QString& path) {
-    std::vector<float> rgba;
-    int     size = 0;
-    QString error;
-    if (!ReadCubeLut(path, rgba, size, error)) {
-        statusBar()->showMessage("LUT: " + error);
-        return;
-    }
-    lut_path_ = path;
-    lut_label_->setText(QString("%1 (%2³)").arg(QFileInfo(path).fileName()).arg(size));
-    preview_widget_->set_lut(std::move(rgba), size);
-}
-
 // Where the song is now, for Datamosh's event ages; its hits come from p.audio. All from
 // the analysis, so realtime and export agree.
 void App::set_mosh_timing(EffectParams& p, float t_seconds) const {
@@ -7574,7 +7502,7 @@ void App::do_save_project(const QString& path) {
             {"stops",  grad_stops_edit_->text()},
             {"source", grad_source_combo_->currentIndex()},
         };
-        root["lut_setup"]       = QJsonObject{{"path", lut_path_}};
+        root["lut_setup"]       = lut_to_json();
         root["mask_glow_setup"] = QJsonObject{{"mask", glow_mask_combo_->currentIndex()}};
         QJsonArray layers;
         for (int i = 0; i < kOverlayLayers; ++i) {
@@ -7848,14 +7776,7 @@ void App::do_load_project(const QString& path) {
         grad_stops_edit_->setText(grad["stops"].toString(GradientPresetStops(0)));
         grad_source_combo_->setCurrentIndex(grad["source"].toInt(0));
         glow_mask_combo_->setCurrentIndex(root["mask_glow_setup"].toObject()["mask"].toInt(0));
-        const QString lut = root["lut_setup"].toObject()["path"].toString();
-        if (!lut.isEmpty() && QFileInfo::exists(lut)) {
-            load_lut(lut);
-        } else {
-            lut_path_.clear();
-            lut_label_->setText("No LUT");
-            preview_widget_->set_lut({}, 0);
-        }
+        lut_from_json(root["lut_setup"].toObject());
         const QJsonObject layers_setup = root["layers_setup"].toObject();
         const QJsonArray  layers       = layers_setup["layers"].toArray();
         for (int i = 0; i < kOverlayLayers; ++i) {
