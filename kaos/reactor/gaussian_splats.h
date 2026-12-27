@@ -32,11 +32,11 @@ namespace kaos::reactor {
 class GaussianSplats {
 public:
     struct Audio {
-        float rms{0.f};
-        float bass{0.f};
-        float centroid{0.f};
-        float beat_env{0.f};      // short envelope, 1 at a beat
-        float scatter_env{0.f};   // longer envelope for the scatter
+        float loudness{0.f};
+        float swell{0.f};
+        float colour{0.f};        // turns the colours
+        float pulse{0.f};         // short envelope, 1 at a hit
+        float scatter{0.f};       // longer envelope for the scatter
         const std::vector<float>* fft{nullptr};   // spectrum normalized to its peak
     };
 

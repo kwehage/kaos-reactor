@@ -11,7 +11,7 @@ struct SkyParams {
     float sun_disk_degrees{0.5f}; // angular radius of sun disc
     float zenith_r{0.05f}, zenith_g{0.12f}, zenith_b{0.80f};
     float horizon_r{0.90f}, horizon_g{0.70f}, horizon_b{0.50f};
-    // Audio automation [0=off, >0 scaled against RMS/beat]
+    // Audio automation [0=off, >0 scaled against the 3D Clouds input]
     float turbidity_auto{0.f};
     float sun_elevation_auto{0.f};
     float exposure_auto{0.f};

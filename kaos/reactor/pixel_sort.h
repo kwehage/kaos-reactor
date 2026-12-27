@@ -20,8 +20,8 @@ namespace kaos::reactor {
 
 // Pixel sorting: along every row (or column), runs of pixels whose brightness, hue or
 // saturation lies in a range are sorted by it, so they streak into smooth ramps while
-// the rest of the picture stays put. The bass and beats widen the range and lengthen
-// the runs; every beat breaks them up anew. Needs compute shaders; without them the
+// the rest of the picture stays put. The Swell and Pulse inputs widen the range and lengthen
+// the runs; every Break hit breaks them up anew. Needs compute shaders; without them the
 // picture passes through unsorted.
 class PixelSort {
 public:
@@ -32,8 +32,8 @@ public:
         QSize        size;
     };
     struct Music {
-        float bass{0.f}, beat{0.f};   // envelopes, 0-1
-        int   beat_count{0};
+        float swell{0.f}, pulse{0.f};   // 0-1: a level and a hit envelope
+        int   breaks{0};             // Break hits so far
     };
 
     void render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,

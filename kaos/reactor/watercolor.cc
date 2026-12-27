@@ -28,8 +28,8 @@ template <class T> void drop(T*& p) { delete p; p = nullptr; }
 void Watercolor::start_over() {
     fresh_     = true;
     time_      = 0.f;
-    last_beat_ = 0.f;
-    bass_      = 0.f;
+    last_pulse_ = 0.f;
+    swell_      = 0.f;
     next_drop_ = 0;
     drops_     = {};
     rng_.seed(11);
@@ -145,16 +145,16 @@ void Watercolor::update_drops(float dt, float aspect, float amount, const Music&
         d.age += dt;
         if (d.age > kDropLife) d.strength = 0.f;
     }
-    const bool hit = music.beat > last_beat_ + 0.15f;
-    last_beat_ = music.beat;
+    const bool hit = music.pulse > last_pulse_ + 0.15f;
+    last_pulse_ = music.pulse;
     if (!hit || amount <= 0.f) return;
     auto uniform = [this]() { return float(rng_()) * (1.f / 4294967296.f); };
-    const int count = 1 + int(music.beat * amount * 2.5f);
+    const int count = 1 + int(music.pulse * amount * 2.5f);
     for (int i = 0; i < count; ++i) {
         Drop& d = drops_[size_t(next_drop_)];
         next_drop_ = (next_drop_ + 1) % kMaxDrops;
         d = {uniform() * aspect, uniform(),
-             (0.10f + 0.22f * uniform()) * (0.6f + 0.6f * amount), music.beat * amount, 0.f,
+             (0.10f + 0.22f * uniform()) * (0.6f + 0.6f * amount), music.pulse * amount, 0.f,
              uniform(), uniform(), uniform() < 0.65f};
     }
 }
@@ -183,7 +183,7 @@ void Watercolor::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     const float aspect = width_px / std::max(1.f, height_px);
     const float react  = std::clamp(p.paint_react, 0.f, 1.f);
     time_ += frame.dt;
-    bass_ += (music.bass - bass_) * (1.f - std::exp(-frame.dt * 6.f));
+    swell_ += (music.swell - swell_) * (1.f - std::exp(-frame.dt * 6.f));
     update_drops(frame.dt, aspect, react, music);
 
     Ubo u{};
@@ -202,7 +202,7 @@ void Watercolor::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     u.look[0] = p.paint_edges;
     u.look[1] = p.paint_paper;
     u.look[2] = p.paint_pigment;
-    u.look[3] = bass_ * react;
+    u.look[3] = swell_ * react;
     u.sizes[0] = float(paint_size_.width());
     u.sizes[1] = float(paint_size_.height());
     u.sizes[2] = width_px;

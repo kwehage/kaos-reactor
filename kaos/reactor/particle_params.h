@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kaos/reactor/audio_pick.h"
+
 namespace kaos::reactor {
 
 struct ParticleParams {
@@ -17,6 +19,9 @@ struct ParticleParams {
     float lorenz_scale{0.04f};  // world-space scale of Lorenz attractor
     float noise_freq{1.0f};     // plasma field frequency / gravity-well orbit radius
     float audio_react{0.5f};    // how strongly audio drives field + spawn
+    // Audio inputs (kAudioParticles in kAudioRoles): loudness, swell, pulse, shimmer.
+    AudioPick audio[4]{{kSourceFull, kSignalLevel}, {kSourceLows, kSignalLevel},
+                       {kSourceFull, kSignalHit}, {kSourceHighs, kSignalLevel}};
     float stretch{0.0f};        // velocity-stretch multiplier (0 = circular billboard)
     float color_a[4]{0.3f, 0.6f, 1.0f, 1.0f};
     float color_b[4]{1.0f, 0.3f, 0.8f, 1.0f};

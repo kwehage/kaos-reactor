@@ -18,6 +18,8 @@
 #include "kaos/reactor/stained_glass_params.h"
 
 #include <QFutureWatcher>
+#include <QJsonObject>
+#include <QJsonValue>
 #include <QElapsedTimer>
 #include <QMainWindow>
 #include <QStringList>
@@ -52,6 +54,7 @@ QT_FORWARD_DECLARE_CLASS(QSlider)
 QT_FORWARD_DECLARE_CLASS(QTimer)
 QT_FORWARD_DECLARE_CLASS(QVideoFrame)
 QT_FORWARD_DECLARE_CLASS(QVideoSink)
+QT_FORWARD_DECLARE_CLASS(QVBoxLayout)
 QT_FORWARD_DECLARE_CLASS(QWidget)
 
 namespace kaos::reactor {
@@ -292,16 +295,13 @@ private:
     bool   ensure_video_loaded(const QString& path);  // true if the source changed
     void   try_apply_shuffle_seek();  // apply pending random offset once seekable
     float  media_current_t() const;
-    float  beat_envelope(float t_seconds, float decay_s = 0.12f) const;  // 1 at a beat, exp decay
-    enum class MusicEvent { kBeat, kOnset, kKick, kChug, kHit };
-    int    last_event_frame(float t_seconds, MusicEvent kind) const;  // analysis frame of the last one, -1 none
     void   set_mosh_timing(EffectParams& p, float t_seconds) const;
     int    media_library_count() const;
 
     // ── Shuffle mode ────────────────────────────────────────────────────────
     // When enabled, the media timeline is bypassed: the preview randomly jumps
     // to a different staged asset (videos start at a random offset) whenever a
-    // qualifying beat is detected or a timeout elapses. Both sliders are
+    // qualifying hit is detected or a timeout elapses. Both sliders are
     // automatable via the standard auto_3d_entries_ lanes.
     QCheckBox* shuffle_enabled_cb_{nullptr};
     QCheckBox* shuffle_random_cb_{nullptr};
@@ -317,8 +317,8 @@ private:
 
     bool  shuffle_enabled_{false};
     bool  shuffle_random_{true};       // true = random pick; false = sequential (list order)
-    float shuffle_sensitivity_{0.5f};  // [0,1] beat-onset trigger threshold (0 = never)
-    float shuffle_min_time_{0.5f};     // [0,1] hold/timeout: 1 = beats only, 0 = 0.1s
+    float shuffle_sensitivity_{0.5f};  // [0,1] Switch Level threshold (0 = never)
+    float shuffle_min_time_{0.5f};     // [0,1] hold/timeout: 1 = hits only, 0 = 0.1s
     float shuffle_offset_amt_{1.0f};   // [0,1] scales the random video start offset (0 = from start)
 
     int      shuffle_shown_idx_{-1};        // library row currently displayed
@@ -326,7 +326,7 @@ private:
     bool     shuffle_video_needs_seek_{false}; // pending offset seek once a new clip loads
     float    shuffle_last_change_t_{-1e9f}; // seconds; when the current asset was picked
     float    shuffle_prev_t_{-1e9f};        // last t (seek detection)
-    bool     shuffle_prev_beat_{false};     // rising-edge latch for beat trigger
+    bool     shuffle_prev_hot_{false};     // rising-edge latch for the switch trigger
     unsigned shuffle_rng_{0x9e3779b9u};
 
     // Speed + glitch. Each row is an automatable [0,1] slider.
@@ -525,11 +525,9 @@ private:
     QComboBox* scan_order_combo_{nullptr};
     QComboBox* slice_dir_combo_{nullptr};
     QComboBox* mosh_mode_combo_{nullptr};
-    QComboBox* mosh_trigger_combo_{nullptr};
     QComboBox* mosh_style_combo_{nullptr};
     QCheckBox* mosh_cuts_cb_{nullptr};
     QComboBox* mosh_length_combo_{nullptr};
-    QComboBox* mosh_accent_combo_{nullptr};
 
     // Masks, per-effect compositing, Gradient Map, LUT, Mask Glow.
     QCheckBox* masks_cb_{nullptr};
@@ -631,6 +629,7 @@ private:
     mutable SpinCache          grad_spin_, mask_spin_[kMaskCount], layer_spin_[kOverlayLayers];
     mutable std::vector<float> spin_base_;   // music_rate per analysis frame
     mutable float              spin_base_dur_{-1.f};
+    mutable AudioPick          spin_picks_[2]{};   // the Spin picks spin_base_ was made with
     float spin_at(float t_seconds, SpinCache& c) const;  // turns, unwrapped
     QCheckBox* cinematic_checkbox_{nullptr};
     QCheckBox* cinematic_reverse_checkbox_{nullptr};
@@ -670,6 +669,40 @@ private:
     bool          env_active_{false};
 
     void build_ptl_body(int idx);
+
+    // ── Audio bands and the audio inputs of every effect (app_audio.cc) ──
+    // The input rows of `row` (kAudioRoles) into `rows`: Source | Signal | Amount each.
+    // `pick` gives the pick to edit (default: effect_params_.audio_picks[row][slot]),
+    // `changed` runs after an edit; inputs registered (pick unset) are reset and loaded
+    // with the project.
+    void add_audio_inputs(QVBoxLayout* rows, int row,
+                          std::function<AudioPick*(int slot)> pick = {},
+                          std::function<void()> changed = {});
+    void sync_audio_inputs();                   // widgets from effect_params_.audio_picks
+    void build_audio_bands_section(QVBoxLayout* bl);
+    void sync_audio_bands();                    // widgets from band_settings_
+    void reanalyze_audio();                     // after the bands changed
+    void on_reanalysis_done();
+    QJsonObject audio_to_json() const;          // band settings and picks
+    void        audio_from_json(const QJsonObject& o);   // missing keys: defaults
+    static QJsonObject PickToJson(const AudioPick& p);
+    static AudioPick   PickFromJson(const QJsonValue& v, const AudioPick& fallback);
+    struct AudioInputUi {
+        int        row, slot;
+        QComboBox* source;
+        QComboBox* signal;
+        QSlider*   amount;   // nullptr for triggers
+    };
+    std::vector<AudioInputUi> audio_input_uis_;
+    AudioBandSettings         band_settings_;
+    struct BandUi {
+        QSpinBox*       edges[kSpectrumBands + 1]{};
+        QSpinBox*       gap[kAudioSourceCount]{};
+        QSpinBox*       sensitivity[kAudioSourceCount]{};
+    } band_ui_;
+    QTimer*                        band_timer_{nullptr};      // re-analysis after edits settle
+    QFutureWatcher<AudioAnalysis>* band_watcher_{nullptr};
+    bool                           band_pending_{false};      // edited again while analysing
     void push_particle_effects();
     void apply_shading();
     void show_preferences();

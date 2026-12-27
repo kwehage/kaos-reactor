@@ -249,30 +249,30 @@ void StainedGlass::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     if (scene_ != frame.scene || size_ != frame.size)
         init_frame(frame);
 
-    // Loudness is eased so the lamp swells with the music; beats stay sharp.
+    // Loudness is eased so the lamp swells with the music; hits stay sharp.
     const bool  reset = std::exchange(needs_reset_, false);
     const float ease  = reset ? 1.f : 1.f - std::exp(-frame.dt / 0.07f);
-    rms_  += (audio.rms  - rms_)  * ease;
-    bass_ += (audio.bass - bass_) * ease;
-    high_ += (0.5f * (audio.mid + audio.treble) - high_) * ease;
+    loud_    += (audio.loudness - loud_)    * ease;
+    swell_   += (audio.swell    - swell_)   * ease;
+    shimmer_ += (audio.shimmer  - shimmer_) * ease;
     if (reset) time_ = 0.f;
 
     const float lr    = p.glass_light_react;
-    const float drive = 0.75f * rms_ + 0.45f * bass_ + 0.8f * audio.beat_env;
+    const float drive = 0.75f * loud_ + 0.45f * swell_ + 0.8f * audio.pulse;
     const float light = 4.0f * p.glass_light * ((1.f - lr) + lr * drive);
     const float sr    = p.glass_smoke_react;
 
     Ubo u{};
     std::copy_n(dom_min_, 3, u.dom_min);    u.dom_min[3]  = cell_;
     std::copy_n(dom_size_, 3, u.dom_size);
-    u.phys[0] = 1.15f * std::pow(std::max(p.glass_rise, 0.f), 0.65f) * (1.f + 0.9f * sr * (rms_ - 0.3f));
+    u.phys[0] = 1.15f * std::pow(std::max(p.glass_rise, 0.f), 0.65f) * (1.f + 0.9f * sr * (loud_ - 0.3f));
     u.phys[1] = std::min(7.f * p.glass_turbulence, 6.f);   // eddies grow without bound past ~0.2/dt
-    u.phys[2] = 0.45f * p.glass_turbulence * ((1.f - 0.6f * sr) + 2.f * sr * high_);
+    u.phys[2] = 0.45f * p.glass_turbulence * ((1.f - 0.6f * sr) + 2.f * sr * shimmer_);
     u.phys[3] = 0.35f * p.glass_wind;
-    u.source[0] = 2.4f * p.glass_density * ((1.f - 0.7f * sr) + 1.8f * sr * bass_);
+    u.source[0] = 2.4f * p.glass_density * ((1.f - 0.7f * sr) + 1.8f * sr * swell_);
     u.source[1] = 0.04f + 0.9f * p.glass_fade * p.glass_fade;
     u.source[2] = 0.45f;
-    u.source[3] = 2.2f * sr * audio.beat_env;
+    u.source[3] = 2.2f * sr * audio.pulse;
 
     // Pan/tilt of 0 points straight out of the window at the viewer.
     const float pan  = rad(std::clamp(p.glass_pan,  -75.f, 75.f));

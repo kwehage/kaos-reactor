@@ -1,5 +1,7 @@
 #include "kaos/reactor/preview_widget.h"
 
+#include "kaos/reactor/audio_bands.h"
+
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFile>
@@ -127,17 +129,11 @@ void PreviewWidget::set_image_b_position(float pan_x, float pan_y, float zoom) {
     request_frame();
 }
 
-void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& params) {
+void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& params, float t) {
     stage_params_ = params;
+    audio_time_   = t;
+    for (int b = 0; b <= kSpectrumBands; ++b) hud_levels_[b] = frame.level[b];
     frame_data_clock_.start();
-    ubo_data_.rms                    = frame.rms;
-    ubo_data_.bass                   = frame.bass;
-    ubo_data_.mid                    = frame.mid;
-    ubo_data_.treble                 = frame.treble;
-    ubo_data_.spectral_centroid      = frame.spectral_centroid;
-    ubo_data_.spectral_flux          = frame.spectral_flux;
-    ubo_data_.beat                   = frame.beat  ? 1.f : 0.f;
-    ubo_data_.onset                  = frame.onset ? 1.f : 0.f;
     ubo_data_.zoom_intensity         = params.zoom_intensity;
     ubo_data_.wave_intensity         = params.wave_intensity;
     ubo_data_.hue_shift_intensity    = params.hue_shift_intensity;
@@ -223,8 +219,7 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_data_.tv_intensity               = params.tv_intensity;
     ubo_data_.tv_feedback                = params.tv_feedback;
     ubo_data_.tv_reactivity              = params.tv_reactivity;
-    ubo_data_.tv_beat                    = params.tv_beat;
-    ubo_data_.beat_env                = params.beat_env;
+    ubo_data_.tv_hit                     = params.tv_hit;
     ubo_data_.hypno_intensity            = params.hypno_intensity;
     ubo_data_.hypno_feedback             = params.hypno_feedback;
     ubo_data_.hypno_overlay              = params.hypno_overlay;
@@ -232,8 +227,6 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_data_.hypno_twist                = params.hypno_twist;
     ubo_data_.hypno_phase                = params.hypno_phase;
     ubo_data_.hypno_pulse                = params.hypno_pulse;
-    ubo_data_.hypno_beat_env                = params.hypno_beat_env;
-    ubo_data_.tv_beat_env = params.tv_beat_env;
     ubo_data_.rings_intensity = params.rings_intensity;
     ubo_data_.rings_feedback = params.rings_feedback;
     ubo_data_.rings_overlay = params.rings_overlay;
@@ -242,7 +235,6 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_data_.rings_drift = params.rings_drift;
     ubo_data_.rings_phase = params.rings_phase;
     ubo_data_.rings_pulse = params.rings_pulse;
-    ubo_data_.rings_beat_env = params.rings_beat_env;
     ubo_data_.rings_seed = params.rings_seed;
     ubo_data_.checker_intensity = params.checker_intensity;
     ubo_data_.checker_feedback = params.checker_feedback;
@@ -254,7 +246,6 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_data_.checker_fog = params.checker_fog;
     ubo_data_.checker_phase = params.checker_phase;
     ubo_data_.checker_pulse = params.checker_pulse;
-    ubo_data_.checker_beat_env = params.checker_beat_env;
     ubo_data_.melt_intensity = params.melt_intensity;
     ubo_data_.melt_feedback = params.melt_feedback;
     ubo_data_.melt_size = params.melt_size;
@@ -270,15 +261,10 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_data_.bleed_phase = params.bleed_phase;
     pack_compositing(params);
 
-    ubo_3d_.audio[0] = frame.rms;
-    ubo_3d_.audio[1] = frame.bass;
-    ubo_3d_.audio[2] = frame.beat  ? 1.f : 0.f;
-    ubo_3d_.audio[3] = frame.onset ? 1.f : 0.f;
-
-    ubo_3d_.audio2[0] = frame.mid;
-    ubo_3d_.audio2[1] = frame.treble;
-    ubo_3d_.audio2[2] = frame.spectral_centroid;
-    ubo_3d_.audio2[3] = frame.spectral_flux;
+    // The 3D effects' audio inputs (kAudioScene).
+    const AudioValue* scene = params.audio[kAudioScene];
+    ubo_3d_.audio[0]  = scene[3].value;   // clouds
+    ubo_3d_.audio2[1] = scene[2].value;   // roughness
 
     // Normalize spectrum into 512 bins for FFT SSBO upload.
     {
@@ -290,8 +276,8 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
         for (int i = 0; i < n;    ++i) fft_data_[i] = frame.spectrum[i] / peak;
         for (int i = n; i < kBins; ++i) fft_data_[i] = 0.f;
     }
-    splats_.set_audio({frame.rms, frame.bass, frame.spectral_centroid, params.beat_env,
-                       params.splat_scatter_env, &fft_data_});
+    const AudioValue* sp = params.audio[kAudioSplats];
+    splats_.set_audio({sp[0].value, sp[1].value, sp[2].value, sp[3].value, sp[4].value, &fft_data_});
 
     // Fill light — direction and color from user config, intensity constant.
     ubo_3d_.light2_dir[0] = fill_light_base_.direction.x();
@@ -303,28 +289,29 @@ void PreviewWidget::set_frame_data(const FrameData& frame, const EffectParams& p
     ubo_3d_.light2_color[2] = fill_light_base_.color.z();
     ubo_3d_.light2_color[3] = fill_light_base_.intensity * (1.f + effect_3d_.fill_light_intensity);
 
-    // Emissive — warm amber glow on beat, decays exponentially.
-    if (frame.beat) beat_pulse_smooth_ = 1.f;
-    else            beat_pulse_smooth_ *= 0.8f;
+    // Emissive — warm amber glow on each Pulse hit, decays exponentially.
+    pulse_smooth_ = scene[0].value;
 
     ubo_3d_.emissive[0] = 1.0f;
     ubo_3d_.emissive[1] = 0.7f;
     ubo_3d_.emissive[2] = 0.2f;
-    ubo_3d_.emissive[3] = beat_pulse_smooth_;
+    ubo_3d_.emissive[3] = pulse_smooth_;
 
-    // Camera shake — jitter resets on beat, decays between beats.
-    if (frame.beat) {
-        shake_x_ = (frame.spectral_centroid * 2.f - 1.f) * effect_3d_.shake_amount;
-        shake_y_ = (frame.spectral_flux     * 2.f - 1.f) * effect_3d_.shake_amount;
+    // Camera shake — jitter resets on each Shake hit, decays between them; the
+    // direction comes from the spectrum's brightness and change at the hit.
+    if (scene[1].event >= 0.f && scene[1].event != last_shake_event_) {
+        last_shake_event_ = scene[1].event;
+        shake_x_ = (frame.level[kSourceBrightness] * 2.f - 1.f) * effect_3d_.shake_amount;
+        shake_y_ = (frame.level[kSourceChange]     * 2.f - 1.f) * effect_3d_.shake_amount;
     } else {
         shake_x_ *= 0.7f;
         shake_y_ *= 0.7f;
     }
 
-    ubo_3d_.params[0] = beat_pulse_smooth_ * effect_3d_.beat_pulse_amount;
+    ubo_3d_.params[0] = pulse_smooth_ * effect_3d_.pulse_amount;
     ubo_3d_.params[1] = effect_3d_.disp_scale;
     ubo_3d_.params[2] = effect_3d_.emissive_intensity;
-    ubo_3d_.params[3] = effect_3d_.treble_roughness;
+    ubo_3d_.params[3] = effect_3d_.roughness_amount;
 }
 
 // ── QRhiWidget lifecycle ──────────────────────────────────────────────────────
@@ -519,6 +506,8 @@ void PreviewWidget::upload_lut_if_dirty(QRhiCommandBuffer* cb) {
 // parameters into ubo_data_.
 void PreviewWidget::pack_compositing(const EffectParams& p) {
     EffectUBO& u = ubo_data_;
+    for (int row = 0; row < kAudioShaderRows; ++row)
+        for (int k = 0; k < 4; ++k) u.fx_audio[row][k] = p.audio[row][k].value;
     for (int fx = 0; fx < kMaxEffectOrder; ++fx) {
         u.fx_comp[fx][0] = p.fx_mask[fx];
         u.fx_comp[fx][1] = p.fx_mask_invert[fx];
@@ -1006,9 +995,56 @@ float PreviewWidget::step_seconds(QElapsedTimer& clock) const {
     return dt;
 }
 
-// While paused the last frame's beat would otherwise keep driving the simulations.
+// While paused the last frame's hits would otherwise keep driving the simulations.
 bool PreviewWidget::music_is_live() const {
     return exporting_ || (frame_data_clock_.isValid() && frame_data_clock_.elapsed() < 300);
+}
+
+float PreviewWidget::music_value(int row, int slot) const {
+    return stage_params_.a(row, slot).value;
+}
+
+// A particle system's audio inputs at the playhead: loudness, swell, pulse (1 on the hit's
+// frame), shimmer.
+std::array<float, 4> PreviewWidget::particle_music(const ParticleParams& pp) const {
+    std::array<float, 4> v{};
+    if (!analysis_) return v;
+    for (int k = 0; k < 4; ++k) {
+        const AudioRoleSpec* r = FindAudioRole(kAudioParticles, k);
+        v[size_t(k)] = EvaluatePick(*analysis_, pp.audio[k], audio_time_, r ? r->decay : 0.f).value;
+    }
+    return v;
+}
+
+// Branches take the pulse as an envelope, like the other stage effects.
+BranchGrower::Music PreviewWidget::branch_music(const ParticleParams& pp) const {
+    if (!analysis_) return {};
+    auto at = [&](int k, float decay) {
+        return EvaluatePick(*analysis_, pp.audio[k], audio_time_, decay).value;
+    };
+    return {at(0, 0.12f), at(1, 0.12f), at(3, 0.12f), at(2, 0.12f)};
+}
+
+Datamosh::Music PreviewWidget::mosh_music(bool live) const {
+    const AudioValue* a = stage_params_.audio[kAudioDatamosh];
+    Datamosh::Music m;
+    m.loudness       = live ? a[5].value : 0.f;
+    m.push           = live ? a[6].value : 0.f;
+    m.trigger        = int(a[0].event);
+    m.trigger2       = int(a[1].event);
+    m.cut            = media_cut_id_;
+    m.frame          = int(stage_params_.mosh_frame);
+    m.fps            = stage_params_.mosh_fps;
+    m.tempo          = int(a[7].event);
+    m.tempo_count    = int(a[7].count);
+    m.tempo_period   = a[7].period;
+    m.surge          = int(a[2].event);
+    m.surge_strength = live ? a[2].strength : 0.f;
+    m.surge_period   = a[2].period;
+    m.slam           = int(a[3].event);
+    m.jitter         = int(a[4].event);
+    m.jitter_strength = live ? a[4].strength : 0.f;
+    return m;
 }
 
 QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
@@ -1027,16 +1063,17 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
             const bool  live = music_is_live();
             stained_glass_.render(rhi_, cb, {picture, region, size, y_up_in_ndc_, dt},
                 stage_params_, glass_setup_,
-                {ubo_data_.rms, ubo_data_.bass, ubo_data_.mid, ubo_data_.treble,
-                 live ? ubo_data_.beat_env : 0.f});
+                live ? StainedGlass::Audio{music_value(kAudioGlass, 0), music_value(kAudioGlass, 1),
+                                           music_value(kAudioGlass, 2), music_value(kAudioGlass, 3)}
+                     : StainedGlass::Audio{});
             picture  = stained_glass_.output_texture();
             bindings = stained_glass_.output_bindings();
         } else if (chain[i].stage == FX_WATERCOLOR) {
             const bool live = music_is_live();
             watercolor_.render(rhi_, cb, {picture, bg_texture_, region, size,
                                           step_seconds(watercolor_clock_)},
-                               stage_params_, {live ? ubo_data_.bass : 0.f,
-                                               live ? ubo_data_.beat_env : 0.f});
+                               stage_params_, {live ? music_value(kAudioWatercolor, 0) : 0.f,
+                                               live ? music_value(kAudioWatercolor, 1) : 0.f});
             picture  = watercolor_.output_texture();
             bindings = watercolor_.output_bindings();
         } else if (chain[i].stage == FX_DATAMOSH) {
@@ -1044,23 +1081,15 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
             datamosh_.render(rhi_, cb, {picture, bg_texture_, region, size,
                                         step_seconds(datamosh_clock_)},
                              stage_params_,
-                             {live ? ubo_data_.rms : 0.f, live ? ubo_data_.bass : 0.f,
-                              int(stage_params_.mosh_beat_id), int(stage_params_.mosh_onset_id),
-                              media_cut_id_, int(stage_params_.mosh_frame),
-                              stage_params_.mosh_fps, int(stage_params_.mosh_beat_count),
-                              stage_params_.mosh_beat_period,
-                              live ? stage_params_.mosh_onset_strength : 0.f,
-                              int(stage_params_.mosh_kick_id), int(stage_params_.mosh_chug_id),
-                              int(stage_params_.mosh_hit_id),
-                              live ? stage_params_.mosh_kick_strength : 0.f,
-                              live ? stage_params_.mosh_chug_strength : 0.f});
+                             mosh_music(live));
             picture  = datamosh_.output_texture();
             bindings = datamosh_.output_bindings();
         } else if (chain[i].stage == FX_PIXEL_SORT) {
             const bool live = music_is_live();
             pixel_sort_.render(rhi_, cb, {picture, bg_texture_, region, size}, stage_params_,
-                               {live ? ubo_data_.bass : 0.f, live ? ubo_data_.beat_env : 0.f,
-                                int(stage_params_.mosh_beat_count)});
+                               {live ? music_value(kAudioPixelSort, 0) : 0.f,
+                                live ? music_value(kAudioPixelSort, 1) : 0.f,
+                                int(stage_params_.a(kAudioPixelSort, 2).count)});
             picture  = pixel_sort_.output_texture();
             bindings = pixel_sort_.output_bindings();
         } else if (chain[i].stage == FX_SLIT_SCAN) {
@@ -1068,7 +1097,8 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
             slit_scan_.render(rhi_, cb, {picture, bg_texture_, region, size,
                                          step_seconds(slit_scan_clock_)},
                               stage_params_,
-                              {live ? ubo_data_.bass : 0.f, live ? ubo_data_.beat_env : 0.f});
+                              {live ? music_value(kAudioSlitScan, 0) : 0.f,
+                               live ? music_value(kAudioSlitScan, 1) : 0.f});
             picture  = slit_scan_.output_texture();
             bindings = slit_scan_.output_bindings();
         } else {
@@ -1672,9 +1702,7 @@ void PreviewWidget::grow_branches(int slot, ParticleComputeUBO& c, bool restart,
 
     b.grower.step(dt, {pp.speed_max, pp.speed_min, history, pp.audio_react,
                        {c.emitter_dir[0], c.emitter_dir[1], c.emitter_dir[2]}, pp.spread},
-                  live ? BranchGrower::Music{ubo_data_.rms, ubo_data_.bass, ubo_data_.treble,
-                                             ubo_data_.beat_env}
-                       : BranchGrower::Music{});
+                  live ? branch_music(pp) : BranchGrower::Music{});
     // Density counts for a 256K buffer; larger particle budgets fill in proportionally.
     const float    per_length = pp.spawn_rate * 0.55f * float(max_particles_) / float(1 << 18);
     const uint32_t spawn_n    = b.grower.assign_points(per_length, uint32_t(max_particles_), history);
@@ -1694,7 +1722,7 @@ void PreviewWidget::grow_branches(int slot, ParticleComputeUBO& c, bool restart,
     c.fluid0[2] = pp.noise_freq;
     c.fluid0[3] = history;
     c.fluid1[0] = b.grower.level() * pp.audio_react;
-    c.fluid1[1] = b.grower.kick() * pp.audio_react;
+    c.fluid1[1] = b.grower.surge() * pp.audio_react;
     c.fluid1[2] = restart ? 1.f : 0.f;
     c.fluid1[3] = float(segments.size());
 }
@@ -2540,10 +2568,10 @@ void PreviewWidget::upload_mesh_ubos(QRhiResourceUpdateBatch* batch,
 
     base.light2_color[3] = fill_light_base_.intensity * (1.f + effect_3d_.fill_light_intensity);
 
-    base.params[0] = beat_pulse_smooth_ * effect_3d_.beat_pulse_amount;
+    base.params[0] = pulse_smooth_ * effect_3d_.pulse_amount;
     base.params[1] = effect_3d_.disp_scale;
     base.params[2] = effect_3d_.emissive_intensity;
-    base.params[3] = effect_3d_.treble_roughness;
+    base.params[3] = effect_3d_.roughness_amount;
 
     if (!gpu_meshes_.empty() && scene_3d_visible_) {
         for (int i = 0; i < int(gpu_meshes_.size()); ++i) {
@@ -2556,7 +2584,7 @@ void PreviewWidget::upload_mesh_ubos(QRhiResourceUpdateBatch* batch,
             model.rotate(gm.transform.yaw,   0.f, 1.f, 0.f);
             model.rotate(gm.transform.pitch, 1.f, 0.f, 0.f);
             model.rotate(gm.transform.roll,  0.f, 0.f, 1.f);
-            model.scale(gm.transform.scale * (1.f + beat_pulse_smooth_ * effect_3d_.beat_pulse_amount));
+            model.scale(gm.transform.scale * (1.f + pulse_smooth_ * effect_3d_.pulse_amount));
             const float* md = model.constData(); std::copy(md, md + 16, ubo.model);
 
             const Material3D& mat = gm.material;
@@ -2668,8 +2696,7 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
 
     upload_mesh_ubos(batch, view, proj, cam_pos);
 
-    // Keep base/vd/pd alive for the particle UBO update block below.
-    Scene3DUBO base = ubo_3d_;
+    // Keep vd/pd alive for the particle UBO update block below.
     const float* vd = view.constData();
     const float* pd = proj.constData();
 
@@ -2698,6 +2725,7 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
                 particle_write_heads_[ei] = 0;
             }
             last_particle_modes_[ei] = pp.mode;
+            const std::array<float, 4> music = particle_music(pp);
 
             uint32_t spawn_n;
             if (fluid) {
@@ -2705,8 +2733,8 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
                 spawn_n = bn;
                 fluid_fill_remaining_ -= int(bn);
             } else {
-                float eff_rate = pp.spawn_rate * (1.f + pp.audio_react * base.audio[1]);
-                if (base.audio[2] > 0.5f) eff_rate += pp.spawn_rate * pp.audio_react * 4.f;
+                float eff_rate = pp.spawn_rate * (1.f + pp.audio_react * music[1]);
+                if (music[2] > 0.5f) eff_rate += pp.spawn_rate * pp.audio_react * 4.f;
                 spawn_n = uint32_t(std::min(eff_rate * kDt, float(max_particles_ / 8)));
             }
 
@@ -2729,8 +2757,8 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
             c.timing[2] = pp.size_min;     c.timing[3] = pp.size_max;
             c.speed[0]  = pp.speed_min;    c.speed[1]  = pp.speed_max;
             c.speed[2]  = kDt;             c.speed[3]  = particle_elapsed_arr_[ei];
-            c.audio[0]  = base.audio[0];   c.audio[1]  = base.audio[1];
-            c.audio[2]  = base.audio[2];   c.audio[3]  = base.audio2[1];
+            c.audio[0]  = music[0];        c.audio[1]  = music[1];
+            c.audio[2]  = music[2];        c.audio[3]  = music[3];
             c.field[0]  = pp.field_strength; c.field[1] = pp.lorenz_scale;
             c.field[2]  = pp.noise_freq;     c.field[3] = pp.audio_react;
             c.camera_pos[0] = cam_pos.x(); c.camera_pos[1] = cam_pos.y();
@@ -3788,10 +3816,10 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
         rt_ubo_data_.sky_horizon[2] = sky.horizon_b;
         rt_ubo_data_.sky_horizon[3] = 0.f;
 
-        // Audio automation: coverage and density pulse with RMS.
-        const float rms      = ubo_3d_.audio[0];
-        const float eff_cov  = std::clamp(cld.coverage + cld.coverage_auto * rms, 0.f, 1.f);
-        const float eff_dens = std::clamp(cld.density  + cld.density_auto  * rms, 0.f, 8.f);
+        // Audio automation: coverage and density pulse with the 3D Clouds input.
+        const float clouds   = ubo_3d_.audio[0];
+        const float eff_cov  = std::clamp(cld.coverage + cld.coverage_auto * clouds, 0.f, 1.f);
+        const float eff_dens = std::clamp(cld.density  + cld.density_auto  * clouds, 0.f, 8.f);
 
         rt_ubo_data_.cloud_params[0] = eff_cov;
         rt_ubo_data_.cloud_params[1] = eff_dens;
@@ -3924,6 +3952,7 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
                     particle_write_heads_[ei] = 0;
                 }
                 last_particle_modes_[ei] = pp.mode;
+                const std::array<float, 4> music = particle_music(pp);
 
                 uint32_t spawn_n;
                 if (fluid) {
@@ -3931,8 +3960,8 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
                     spawn_n = bn;
                     fluid_fill_remaining_ -= int(bn);
                 } else {
-                    float eff_rate = pp.spawn_rate * (1.f + pp.audio_react * ubo_3d_.audio[1]);
-                    if (ubo_3d_.audio[2] > 0.5f) eff_rate += pp.spawn_rate * pp.audio_react * 4.f;
+                    float eff_rate = pp.spawn_rate * (1.f + pp.audio_react * music[1]);
+                    if (music[2] > 0.5f) eff_rate += pp.spawn_rate * pp.audio_react * 4.f;
                     spawn_n = uint32_t(std::min(eff_rate * kDt, float(max_particles_ / 8)));
                 }
 
@@ -3954,8 +3983,8 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
                 c.timing[2] = pp.size_min;     c.timing[3] = pp.size_max;
                 c.speed[0]  = pp.speed_min;    c.speed[1]  = pp.speed_max;
                 c.speed[2]  = kDt;             c.speed[3]  = particle_elapsed_arr_[ei];
-                c.audio[0]  = ubo_3d_.audio[0]; c.audio[1] = ubo_3d_.audio[1];
-                c.audio[2]  = ubo_3d_.audio[2]; c.audio[3] = ubo_3d_.audio2[1];
+                c.audio[0]  = music[0]; c.audio[1] = music[1];
+                c.audio[2]  = music[2]; c.audio[3] = music[3];
                 c.field[0]  = pp.field_strength; c.field[1] = pp.lorenz_scale;
                 c.field[2]  = pp.noise_freq;     c.field[3] = pp.audio_react;
                 c.camera_pos[0] = cam_pos.x(); c.camera_pos[1] = cam_pos.y();
@@ -4385,10 +4414,11 @@ void PreviewWidget::run_voronoi_compute(QRhiCommandBuffer* cb) {
     VorSeedUBO su{};
     su.p0[0] = float(mode);   su.p0[1] = motion;       su.p0[2] = vor_time_;
     su.p0[3] = vor_reseed_ ? 1.f : 0.f;
-    su.p1[0] = float(active); su.p1[1] = ar;           su.p1[2] = ubo_data_.rms;
-    su.p1[3] = ubo_data_.bass;
-    su.p2[0] = ubo_data_.beat; su.p2[1] = float(kVorMapDim); su.p2[2] = ubo_data_.onset;
-    su.p2[3] = ubo_data_.treble;
+    su.p1[0] = float(active); su.p1[1] = ar;
+    su.p1[2] = music_value(FX_VORONOI, 0);   // drive
+    su.p1[3] = music_value(FX_VORONOI, 1);   // swell
+    su.p2[0] = music_value(FX_VORONOI, 2);   // pulse
+    su.p2[1] = float(kVorMapDim);
 
     auto* batch = rhi_->nextResourceUpdateBatch();
     batch->updateDynamicBuffer(vor_seed_ubo_, 0, sizeof(VorSeedUBO), &su);
@@ -4514,9 +4544,10 @@ QRhiResourceUpdateBatch* PreviewWidget::prepare_hud(const QRhiViewport& vp) {
     if (song_running_ && !exporting_)
         t += std::min(double(song_clock_.nsecsElapsed()) * 1e-9, 0.2);
     const bool live = music_is_live();
-    const HudMusic music{live ? ubo_data_.rms : 0.f, live ? ubo_data_.bass : 0.f,
-                         live ? ubo_data_.mid : 0.f, live ? ubo_data_.treble : 0.f,
-                         live ? ubo_data_.beat_env : 0.f, int(stage_params_.mosh_beat_count)};
+    HudMusic music;
+    for (int b = 0; live && b <= kSpectrumBands; ++b) music.levels[b] = hud_levels_[b];
+    music.pulse = live ? music_value(kAudioHud, 0) : 0.f;
+    music.count = int(stage_params_.a(kAudioHud, 1).count);
     // The picture's cache key changes whenever the HUD redraws it.
     const QImage& img = hud_.render(size, hud_setup_, stage_params_, music, t);
     hud_visible_ = true;
@@ -4636,8 +4667,7 @@ void PreviewWidget::update_2d_params(const EffectParams& params) {
     ubo_data_.tv_intensity           = params.tv_intensity;
     ubo_data_.tv_feedback            = params.tv_feedback;
     ubo_data_.tv_reactivity          = params.tv_reactivity;
-    ubo_data_.tv_beat                = params.tv_beat;
-    ubo_data_.beat_env            = params.beat_env;
+    ubo_data_.tv_hit                 = params.tv_hit;
     ubo_data_.hypno_intensity        = params.hypno_intensity;
     ubo_data_.hypno_feedback         = params.hypno_feedback;
     ubo_data_.hypno_overlay          = params.hypno_overlay;
@@ -4645,8 +4675,6 @@ void PreviewWidget::update_2d_params(const EffectParams& params) {
     ubo_data_.hypno_twist            = params.hypno_twist;
     ubo_data_.hypno_phase            = params.hypno_phase;
     ubo_data_.hypno_pulse            = params.hypno_pulse;
-    ubo_data_.hypno_beat_env            = params.hypno_beat_env;
-    ubo_data_.tv_beat_env = params.tv_beat_env;
     ubo_data_.rings_intensity = params.rings_intensity;
     ubo_data_.rings_feedback = params.rings_feedback;
     ubo_data_.rings_overlay = params.rings_overlay;
@@ -4655,7 +4683,6 @@ void PreviewWidget::update_2d_params(const EffectParams& params) {
     ubo_data_.rings_drift = params.rings_drift;
     ubo_data_.rings_phase = params.rings_phase;
     ubo_data_.rings_pulse = params.rings_pulse;
-    ubo_data_.rings_beat_env = params.rings_beat_env;
     ubo_data_.rings_seed = params.rings_seed;
     ubo_data_.checker_intensity = params.checker_intensity;
     ubo_data_.checker_feedback = params.checker_feedback;
@@ -4667,7 +4694,6 @@ void PreviewWidget::update_2d_params(const EffectParams& params) {
     ubo_data_.checker_fog = params.checker_fog;
     ubo_data_.checker_phase = params.checker_phase;
     ubo_data_.checker_pulse = params.checker_pulse;
-    ubo_data_.checker_beat_env = params.checker_beat_env;
     ubo_data_.melt_intensity = params.melt_intensity;
     ubo_data_.melt_feedback = params.melt_feedback;
     ubo_data_.melt_size = params.melt_size;

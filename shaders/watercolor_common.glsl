@@ -2,7 +2,7 @@ layout(std140, binding = 0) uniform Watercolor {
     vec4 rect;       // the picture within the source texture
     vec4 frame;      // aspect, dt, time, 1 = start over
     vec4 paint;      // wetness, follow, coverage, brush (uv of picture height)
-    vec4 look;       // edges, paper, pigment, bass push
+    vec4 look;       // edges, paper, pigment, swell push
     vec4 sizes;      // paint texture size, output size
     vec4 extra;      // bloom colour strength
     vec4 drops[8];   // x, y (picture heights), radius, strength

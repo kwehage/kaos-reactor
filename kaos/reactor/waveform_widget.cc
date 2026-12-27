@@ -15,7 +15,7 @@ void WaveformWidget::set_analysis(const AudioAnalysis& analysis) {
     rms_.clear();
     rms_.reserve(analysis.frames.size());
     for (const auto& frame : analysis.frames)
-        rms_.push_back(frame.rms);
+        rms_.push_back(frame.level[kSourceFull]);
     duration_ms_ = analysis.duration * 1000.f;
     update();
 }

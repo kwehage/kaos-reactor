@@ -70,12 +70,12 @@ struct alignas(16) Scene3DUBO {
     float light_color[4]{};   // w = intensity
     float albedo[4]{};
     float material[4]{};      // x=metallic, y=roughness
-    float audio[4]{};         // x=rms, y=bass, z=beat, w=onset
-    float audio2[4]{};        // x=mid, y=treble, z=spectral_centroid, w=spectral_flux
+    float audio[4]{};         // x = Clouds input (kAudioScene), rest unused
+    float audio2[4]{};        // y = Roughness input (kAudioScene), rest unused
     float light2_dir[4]{};
     float light2_color[4]{};  // w = intensity
-    float emissive[4]{};      // rgb = color, w = beat envelope
-    float params[4]{};        // x=beat_pulse_amount, y=disp_scale, z=emissive_amount, w=treble_roughness
+    float emissive[4]{};      // rgb = color, w = Pulse envelope
+    float params[4]{};        // x=pulse_amount, y=disp_scale, z=emissive_amount, w=roughness_amount
     float ambient[4]{};       // rgb = color, w = intensity
 };
 static_assert(sizeof(Scene3DUBO) == 384);

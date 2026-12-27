@@ -27,7 +27,7 @@ public:
         QVector3D direction{0.f, 1.f, 0.f};
         float     spread{3.14f};   // half-angle of the first shoots around `direction`
     };
-    struct Music { float rms{0.f}, bass{0.f}, treble{0.f}, beat{0.f}; };
+    struct Music { float loudness{0.f}, swell{0.f}, shimmer{0.f}, pulse{0.f}; };   // levels, a hit envelope
 
     // What one tip covered this frame. Mirrors Segment in branches.comp.
     struct Segment {
@@ -49,7 +49,7 @@ public:
 
     const std::vector<Segment>& segments() const { return segments_; }
     int   tip_count() const { return int(tips_.size()); }
-    float kick() const { return kick_; }
+    float surge() const { return surge_; }
     float level() const { return level_; }
 
 private:
@@ -77,8 +77,8 @@ private:
     std::vector<Segment> segments_;
     std::vector<float>   crowd_;
     double               time_{0.0};
-    float                level_{0.f}, treble_{0.f}, kick_{0.f}, loudest_{0.2f};
-    float                last_beat_{0.f}, node_gap_{0.f}, owed_points_{0.f};
+    float                level_{0.f}, shimmer_{0.f}, surge_{0.f}, loudest_{0.2f};
+    float                last_pulse_{0.f}, node_gap_{0.f}, owed_points_{0.f};
     std::deque<std::pair<double, uint32_t>> spawned_;
     uint32_t             alive_{0};
 };

@@ -13,7 +13,12 @@ struct AudioAnalysis {
     float duration{0.f};
     int   sample_rate{0};
     int   fft_size{2048};
+    AudioBandSettings bands;
     std::shared_ptr<const ShakeTrack> shake;
+    // Per source, hits (index 0) and accents (index 1): the frame of the last event at or
+    // before each frame (-1 before the first), and the events up to and including it.
+    std::vector<int> last_event[kAudioSourceCount][2];
+    std::vector<int> event_count[kAudioSourceCount][2];
 
     bool empty() const { return frames.empty(); }
 
@@ -25,6 +30,9 @@ struct AudioAnalysis {
             return static_cast<int>(frames.size()) - 1;
         return idx;
     }
+
+    // Fills last_event and event_count from the frames' hits and accents.
+    void index_events();
 };
 
 } // namespace kaos::reactor

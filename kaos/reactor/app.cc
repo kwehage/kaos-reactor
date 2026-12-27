@@ -3,6 +3,7 @@
 #include "kaos/reactor/cinematic_target_widget.h"
 #include "kaos/reactor/image_offset_widget.h"
 #include "kaos/reactor/audio_analyzer.h"
+#include "kaos/reactor/audio_bands.h"
 #include "kaos/reactor/audio_file.h"
 #include "kaos/reactor/audio_frame_data.h"
 #include "kaos/reactor/preview_widget.h"
@@ -504,6 +505,7 @@ void App::build_layout() {
     preview_container->setMinimumSize(640, 360);
     preview_container->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     connect(preview_widget_, &PreviewWidget::audio_dropped, this, &App::load_audio);
+    preview_widget_->set_audio_analysis(&analysis_);
     connect(preview_widget_, &PreviewWidget::asset_3d_dropped, this, &App::load_3d_asset);
 
     // ── Shared panel styles and helpers ─────────────────────────────────
@@ -944,13 +946,13 @@ void App::build_layout() {
             shuffle_enabled_cb_->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
             shuffle_enabled_cb_->setToolTip(
                 "Bypass the media timeline and jump to a new staged asset on a "
-                "beat or timeout.");
+                "Switch On hit or timeout.");
             shuffle_bl->addWidget(shuffle_enabled_cb_);
             connect(shuffle_enabled_cb_, &QCheckBox::toggled, this, [this](bool on) {
                 shuffle_enabled_    = on;
                 shuffle_shown_idx_  = -1;      // force a fresh pick
                 shuffle_prev_t_     = -1e9f;
-                shuffle_prev_beat_  = false;
+                shuffle_prev_hot_  = false;
                 media_shown_key_.clear();
                 update_media_display(
                     media_current_t() * std::max(0.001f, analysis_.duration), false);
@@ -974,8 +976,8 @@ void App::build_layout() {
                 shuffle_sens_slider_  = s;
                 shuffle_sens_auto_cb_ = cb;
                 shuffle_sens_lane_    = auto_3d_entries_.back().widget;
-                s->setToolTip("Beat-jump sensitivity: higher = subtler changes in "
-                              "the music trigger a jump; 0 = never jump on beats.");
+                s->setToolTip("Hit-jump sensitivity: higher = subtler changes in "
+                              "the music trigger a jump; 0 = never jump on hits.");
                 connect(s, &QSlider::valueChanged, this,
                         [this](int v) { shuffle_sensitivity_ = v / 100.f; });
             }
@@ -986,7 +988,7 @@ void App::build_layout() {
                 shuffle_min_slider_  = s;
                 shuffle_min_auto_cb_ = cb;
                 shuffle_min_lane_    = auto_3d_entries_.back().widget;
-                s->setToolTip("Auto-advance timeout: 1 = no timeout (beats only), "
+                s->setToolTip("Auto-advance timeout: 1 = no timeout (hits only), "
                               "0 = 0.01s (change as fast as possible).");
                 connect(s, &QSlider::valueChanged, this,
                         [this](int v) { shuffle_min_time_ = v / 100.f; });
@@ -1023,7 +1025,7 @@ void App::build_layout() {
                  "Each glitch picks a random length up to this."},
                 {kShufGlitchLink, "Glitch Link", "Shuffle: Glitch Energy", &shuffle_glitch_link_, 0,
                  "Tie the glitch amount to the music's energy: at 1, quiet passages "
-                 "don't glitch and loud passages / onsets glitch the most."},
+                 "don't glitch and loud passages / Glitch On hits glitch the most."},
             };
             for (const RowSpec& sp : specs) {
                 float* tgt = sp.target;
@@ -1034,6 +1036,7 @@ void App::build_layout() {
                 connect(s, &QSlider::valueChanged, this,
                         [tgt](int v) { *tgt = v / 100.f; });
             }
+            add_audio_inputs(shuffle_bl, kAudioShuffle);
         }
 
         // ── 3D ASSETS ────────────────────────────────────────────────────────
@@ -1536,7 +1539,7 @@ void App::build_layout() {
                          int def; const char* tip; };
             const Row rows[6] = {
                 {"Scale Pulse", "Splat: Scale Pulse", &SplatEffectParams::scale_pulse, 0,
-                 "The Gaussians swell with the bass and on beats."},
+                 "The Gaussians swell with the Swell and Pulse inputs (Audio, below)."},
                 {"Opacity", "Splat: Opacity", &SplatEffectParams::opacity, 100,
                  "Overall opacity of the scene."},
                 {"Opacity React", "Splat: Opacity React", &SplatEffectParams::opacity_react, 0,
@@ -1545,9 +1548,9 @@ void App::build_layout() {
                  "The spectrum pushes the scene outward in shells: lows near the "
                  "middle, highs at the edges."},
                 {"Scatter", "Splat: Scatter", &SplatEffectParams::scatter, 0,
-                 "Beats throw the Gaussians apart; they drift back between beats."},
+                 "Hits throw the Gaussians apart; they drift back between hits."},
                 {"Color Shift", "Splat: Color Shift", &SplatEffectParams::color_shift, 0,
-                 "Hue follows the brightness of the sound; beats flash it brighter."},
+                 "Hue follows the brightness of the sound; hits flash it brighter."},
             };
             for (int i = 0; i < 6; ++i) {
                 const Row& r = rows[i];
@@ -1565,6 +1568,7 @@ void App::build_layout() {
                 connect(slider, &QSlider::valueChanged, this,
                         [apply](int v) { apply(float(v) / 100.f); });
             }
+            add_audio_inputs(svl, kAudioSplats);   // shared by every splat scene
         }
 
         // Shared remove action for both the Remove button and the Delete key.
@@ -2232,16 +2236,20 @@ void App::build_layout() {
             });
         };
 
-        add_fx3d_row("Beat Pulse",    &Effect3DParams::beat_pulse_amount, "3D: Beat Pulse");
+        add_fx3d_row("Pulse",         &Effect3DParams::pulse_amount,      "3D: Pulse");
         add_fx3d_row("Displacement",  &Effect3DParams::disp_scale,        "3D: Displacement");
         add_fx3d_row("Camera Shake",  &Effect3DParams::shake_amount,       "3D: Camera Shake");
         add_fx3d_row("Emissive",      &Effect3DParams::emissive_intensity,  "3D: Emissive");
-        add_fx3d_row("Treble Rough.", &Effect3DParams::treble_roughness,   "3D: Treble Roughness");
+        add_fx3d_row("Roughness",     &Effect3DParams::roughness_amount,   "3D: Roughness");
         add_fx3d_row("Fill Light",    &Effect3DParams::fill_light_intensity,"3D: Fill Light");
+        add_audio_inputs(fx3d_bl, kAudioScene);
 
     }
 
     // ── 2D EFFECTS ──────────────────────────────────────────────────────────
+    {
+        build_audio_bands_section(make_section(panel_vbox, "AUDIO BANDS", false));
+    }
     {
         auto* parameter_layout = make_section(panel_vbox, "2D EFFECTS", false);
         parameter_layout->setContentsMargins(10, 10, 14, 10);
@@ -2442,6 +2450,7 @@ void App::build_layout() {
                 feedback_slider  = fs;
                 feedback_auto_cb = fac;
             }
+            add_audio_inputs(rows_layout, spec.effect_index);
 
             auto* intensity_lane = make_lane(QString(spec.name), spec.field, checkbox);
             AutomationLaneWidget* feedback_lane = nullptr;
@@ -2566,6 +2575,7 @@ void App::build_layout() {
             auto [sc_sl,   sc_au,   sc_lane_placeholder]   = add_row3("Scale",     50);
 
             extra_rows_fn(rows_l, cb);
+            add_audio_inputs(rows_l, effect_index);
 
             auto* int_lane = make_lane(QString(name),                   int_fld, cb);
             auto* fb_lane  = make_lane(QString("%1 Feedback").arg(name), fb_fld, cb);
@@ -2758,6 +2768,7 @@ void App::build_layout() {
                 });
             }
 
+            add_audio_inputs(rows_l, FX_VORONOI);
             auto* int_lane = make_lane("Voronoi", &EffectParams::voronoi_intensity, cb);
             auto* fb_lane  = make_lane("Voronoi Feedback",
                                        &EffectParams::voronoi_feedback, cb);
@@ -2983,13 +2994,14 @@ void App::build_layout() {
                 {"reactivity", "Reactivity", 0, 100, 75, 0.01f, false, &EffectParams::tv_reactivity,
                  "How much the music's energy drives the interference: 0 = constant, "
                  "1 = clean picture in silence, worst reception on loud passages."},
-                {"beat", "Beat Hit", 0, 100, 70, 0.01f, false, &EffectParams::tv_beat,
-                 "Extra reception loss on every beat: the picture rolls, tears and "
-                 "drops to snow, then recovers. 0 = beats have no extra effect."},
+                {"hit", "Hit", 0, 100, 70, 0.01f, false, &EffectParams::tv_hit,
+                 "Extra reception loss on every Pulse hit: the picture rolls, tears and "
+                 "drops to snow, then recovers. 0 = hits have no extra effect."},
                 {"decay", "Hit Decay", 5, 100, 12, 0.01f, false, &EffectParams::tv_decay,
-                 "How long each beat hit takes to clear up (0.05–1.0 s). Short = "
-                 "sharp stabs of static; long = reception stays broken between beats."},
+                 "How long each hit takes to clear up (0.05–1.0 s). Short = "
+                 "sharp stabs of static; long = reception stays broken between hits."},
             });
+            add_audio_inputs(rows_l, FX_TV);
 
             auto* int_lane = make_lane("Bad TV", &EffectParams::tv_intensity, cb);
             auto* fb_lane  = make_lane("Bad TV Feedback",
@@ -3099,14 +3111,15 @@ void App::build_layout() {
                  "How tightly the spiral is wound (and how hard the image swirls)."},
                 {"speed", "Speed", -100, 100, 40, 0.01f, false, &EffectParams::hypno_speed,
                  "Spin speed; negative spins the other way. The spin accelerates with the "
-                 "music's loudness and kicks forward on every beat."},
-                {"pulse", "Beat Pulse", 0, 100, 70, 0.01f, false, &EffectParams::hypno_pulse,
-                 "How hard the spiral pulses on each beat: the rings expand outward, the image "
+                 "music's loudness and kicks forward on every hit (AUDIO BANDS: Pace, Push)."},
+                {"pulse", "Pulse", 0, 100, 70, 0.01f, false, &EffectParams::hypno_pulse,
+                 "How hard the spiral pulses on each hit: the rings expand outward, the image "
                  "pulls inward, the bands flash and a bright ring shoots out from the centre."},
                 {"decay", "Pulse Decay", 5, 100, 12, 0.01f, false, &EffectParams::hypno_decay,
-                 "How long each beat pulse takes to fade (0.05–1.0 s time constant). Short = "
-                 "snappy throb; long = slow swell that rolls into the next beat."},
+                 "How long each hit pulse takes to fade (0.05–1.0 s time constant). Short = "
+                 "snappy throb; long = slow swell that rolls into the next hit."},
             });
+            add_audio_inputs(rows_l, FX_HYPNO);
             {
                 FxExtra& sp = find_extra("hypno", "speed");
                 hypno_spin_.speed_slider = sp.slider;
@@ -3223,15 +3236,16 @@ void App::build_layout() {
                  "Slow wander of the pivot point and of each ring's offset."},
                 {"speed", "Speed", -100, 100, 30, 0.01f, false, &EffectParams::rings_speed,
                  "Orbit speed of the off-centre axes (each ring gets a random rate and "
-                 "direction). Speeds up with loudness and kicks on beats."},
-                {"pulse", "Beat Pulse", 0, 100, 60, 0.01f, false, &EffectParams::rings_pulse,
-                 "How hard the rings pulse on each beat: they expand outward, the bands "
+                 "direction). Speeds up with the music (AUDIO BANDS: Pace, Push)."},
+                {"pulse", "Pulse", 0, 100, 60, 0.01f, false, &EffectParams::rings_pulse,
+                 "How hard the rings pulse on each hit: they expand outward, the bands "
                  "flash and the ring edges light up."},
                 {"decay", "Pulse Decay", 5, 100, 15, 0.01f, false, &EffectParams::rings_decay,
-                 "How long each beat pulse takes to fade (0.05–1.0 s)."},
+                 "How long each hit pulse takes to fade (0.05–1.0 s)."},
                 {"seed", "Seed", 0, 99, 0, 1.f, true, &EffectParams::rings_seed,
                  "Re-rolls the random off-centre axes, rates and directions."},
             });
+            add_audio_inputs(rows_l, FX_RINGS);
             {
                 FxExtra& sp = find_extra("hypno_rings", "speed");
                 rings_spin_.speed_slider = sp.slider;
@@ -3350,13 +3364,14 @@ void App::build_layout() {
                 {"fog", "Fog", 0, 100, 50, 0.01f, false, &EffectParams::checker_fog,
                  "Darkness toward the far end of the tunnel."},
                 {"speed", "Speed", -100, 100, 40, 0.01f, false, &EffectParams::checker_speed,
-                 "Fly-through speed (negative = backwards). Speeds up with loudness and kicks on beats."},
-                {"pulse", "Beat Pulse", 0, 100, 70, 0.01f, false, &EffectParams::checker_pulse,
-                 "How hard the tunnel pulses on each beat: the walls bulge toward you, the "
+                 "Fly-through speed (negative = backwards). Speeds up with the music (AUDIO BANDS: Pace, Push)."},
+                {"pulse", "Pulse", 0, 100, 70, 0.01f, false, &EffectParams::checker_pulse,
+                 "How hard the tunnel pulses on each hit: the walls bulge toward you, the "
                  "checks flash and a bright ring rushes outward."},
                 {"decay", "Pulse Decay", 5, 100, 12, 0.01f, false, &EffectParams::checker_decay,
-                 "How long each beat pulse takes to fade (0.05–1.0 s)."},
+                 "How long each hit pulse takes to fade (0.05–1.0 s)."},
             });
+            add_audio_inputs(rows_l, FX_CHECKER);
             {
                 FxExtra& sp = find_extra("checker_tunnel", "speed");
                 checker_spin_.speed_slider = sp.slider;
@@ -3469,7 +3484,7 @@ void App::build_layout() {
                 {"density", "Density", 0, 100, 50, 0.01f, false, &EffectParams::melt_density,
                  "How many blocks in each column are smearing at once."},
                 {"speed", "Speed", 0, 100, 50, 0.01f, false, &EffectParams::melt_speed,
-                 "How fast the smears run. Speeds up with loudness and kicks on beats."},
+                 "How fast the smears run. Speeds up with the music (AUDIO BANDS: Pace, Push)."},
             });
             {
                 FxExtra& sp = find_extra("pixel_melt", "speed");
@@ -3585,7 +3600,7 @@ void App::build_layout() {
                 {"ink", "Ink", 0, 100, 40, 0.01f, false, &EffectParams::bleed_ink,
                  "0 = runs keep the picture's colour, higher = darker, richer ink."},
                 {"speed", "Speed", 0, 100, 40, 0.01f, false, &EffectParams::bleed_speed,
-                 "How fast the runs flow. Speeds up with loudness and kicks on beats."},
+                 "How fast the runs flow. Speeds up with the music (AUDIO BANDS: Pace, Push)."},
             });
             {
                 FxExtra& sp = find_extra("edge_bleed", "speed");
@@ -3746,8 +3761,8 @@ void App::build_layout() {
                      "Portal: how fast the noise flows around the rim; it speeds up with the music.",
                      ref(&MaskParams::speed)},
                     {"react", "React", 0, 100, 50, 0.01f, false, nullptr,
-                     "How much the bass swells the shape and beats pulse it (and open the luma "
-                     "key, and flare the glow).", ref(&MaskParams::react)},
+                     "How much the Swell input swells the shape and the Pulse input pulses it (and "
+                     "opens the luma key); Wobble deforms a portal's rim.", ref(&MaskParams::react)},
                     {"low", "Luma Low", 0, 100, 55, 0.01f, false, nullptr,
                      "Luma Key: the darkest brightness inside the mask.", ref(&MaskParams::luma_lo)},
                     {"high", "Luma High", 0, 100, 100, 0.01f, false, nullptr,
@@ -3764,6 +3779,7 @@ void App::build_layout() {
                     {"sat", "Glow Sat", 0, 100, 80, 0.01f, false, nullptr,
                      "Mask Glow: saturation of the halo (0 = white).", ref(&MaskParams::glow_sat)},
                 });
+                add_audio_inputs(rows_l, kAudioMask0 + m);
                 FxExtra& sp = find_extra(kMaskGroups[m], "speed");
                 mask_spin_[m].speed_slider = sp.slider;
                 mask_spin_[m].speed_auto   = sp.auto_cb;
@@ -3904,14 +3920,15 @@ void App::build_layout() {
                     {"rotate", "Rotate", -180, 180, 0, 1.f, false, nullptr,
                      "Rotation, in degrees.", ref(&LayerParams::rotate)},
                     {"spin", "Spin", -100, 100, 0, 0.01f, false, nullptr,
-                     "Turns the layer continuously, faster with louder music and on beats.",
+                     "Turns the layer continuously, faster with louder music and on hits.",
                      ref(&LayerParams::spin)},
                     {"opacity", "Opacity", 0, 100, 100, 0.01f, false, nullptr,
                      "How much of the layer shows.", ref(&LayerParams::opacity)},
                     {"react", "React", 0, 100, 0, 0.01f, false, nullptr,
-                     "How much the bass and beats pulse the layer's opacity and size.",
+                     "How much the Swell and Pulse inputs pulse the layer's opacity and size.",
                      ref(&LayerParams::react)},
                 });
+                add_audio_inputs(rows_l, kAudioLayer0 + i);
                 FxExtra& sp = find_extra(kLayerGroups[i], "spin");
                 layer_spin_[i].speed_slider = sp.slider;
                 layer_spin_[i].speed_auto   = sp.auto_cb;
@@ -3936,7 +3953,7 @@ void App::build_layout() {
                 "QCheckBox::indicator { width: 13px; height: 13px; }");
             cb->setToolTip("A heads-up display over the finished picture (and in exports): text "
                            "that types itself out, time and level readouts, \"+\" marks and "
-                           "frame corners, flickering with the beat.");
+                           "frame corners, flickering with the hit.");
             hud_cb_ = cb;
             auto* rows_w = new QWidget();
             rows_w->setVisible(false);
@@ -3968,7 +3985,7 @@ void App::build_layout() {
                 "terminal.\n"
                 "Alien glyphs: an invented script, scrolling like a terminal.\n"
                 "Code and glyphs type on without end; Typing sets the speed and Music adds a "
-                "burst on every beat.");
+                "burst on every hit.");
             hud_seed_spin_ = new QSpinBox();
             hud_seed_spin_->setRange(1, 9999);
             hud_seed_spin_->setValue(hud_setup_.seed);
@@ -4023,7 +4040,7 @@ void App::build_layout() {
             hud_frame_cb_    = toggle("Frame", &HudSetup::frame, "Corner brackets.");
             hud_lines_cb_    = toggle("Lines", &HudSetup::lines, "Rules beside and under the text.");
             hud_readouts_cb_ = toggle("Readouts", &HudSetup::readouts,
-                                      "Time code, level bars and the beat count under the text.");
+                                      "Time code, level bars and the hit count under the text.");
             rows_l->addLayout(toggles);
 
             add_fx_extras(rows_l, cb, "hud", "HUD", {
@@ -4039,13 +4056,14 @@ void App::build_layout() {
                  "How fast the text types itself out (Text waits at the end and starts "
                  "again; code and glyphs scroll on)."},
                 {"flicker", "Flicker", 0, 100, 30, 0.01f, false, &EffectParams::hud_flicker,
-                 "How often the HUD dims or drops out for a frame; more on the beat."},
+                 "How often the HUD dims or drops out for a frame; more on the hit."},
                 {"react", "Music", 0, 100, 50, 0.01f, false, &EffectParams::hud_react,
-                 "How much beats flash the HUD and shove lines of text sideways; with code "
-                 "or glyphs, how much each beat types in a burst."},
+                 "How much hits flash the HUD and shove lines of text sideways; with code "
+                 "or glyphs, how much each hit types in a burst."},
                 {"grid", "Grid", 0, 100, 0, 0.01f, false, &EffectParams::hud_grid,
                  "0: \"+\" marks in the corners only; higher: a grid of them."},
             });
+            add_audio_inputs(rows_l, kAudioHud);
 
             auto* panel = new QWidget();
             auto* pl = new QVBoxLayout(panel);
@@ -4068,9 +4086,17 @@ void App::build_layout() {
                 "QCheckBox::indicator { width: 13px; height: 13px; }");
             auto* rows_w = new QWidget();
             rows_w->setVisible(false);
-            auto* rows_l = new QVBoxLayout(rows_w);
-            rows_l->setContentsMargins(8, 2, 4, 4);
+            // The effect's own rows (callers add more), then its audio inputs.
+            auto* outer_l = new QVBoxLayout(rows_w);
+            outer_l->setContentsMargins(8, 2, 4, 4);
+            outer_l->setSpacing(4);
+            auto* rows_l = new QVBoxLayout();
             rows_l->setSpacing(4);
+            outer_l->addLayout(rows_l);
+            auto* audio_l = new QVBoxLayout();
+            audio_l->setSpacing(4);
+            outer_l->addLayout(audio_l);
+            add_audio_inputs(audio_l, fx);
             auto slider_row = [&](const char* lbl, int def, QCheckBox** out_auto) {
                 auto* row = new QHBoxLayout();
                 auto* label = new QLabel(lbl);
@@ -4210,7 +4236,7 @@ void App::build_layout() {
                 {"cycle", "Cycle", 0, 100, 0, 0.01f, false, &EffectParams::grad_cycle_speed,
                  "Scrolls the gradient through the picture, faster with the music."},
                 {"react", "React", 0, 100, 50, 0.01f, false, &EffectParams::grad_react,
-                 "Beats push the gradient along; the bass heats it and widens the spread."},
+                 "The Pulse input pushes the gradient along; Heat heats it and widens the spread."},
             });
             FxExtra& cy = find_extra("gradient_map", "cycle");
             grad_spin_.speed_slider = cy.slider;
@@ -4243,7 +4269,7 @@ void App::build_layout() {
             QVBoxLayout* rows_l = make_color_effect(FX_MASK_GLOW, "Mask Glow",
                 &EffectParams::mask_glow_intensity, &EffectParams::mask_glow_feedback,
                 "A glowing halo with a chromatic, iridescent fringe around a mask's edge "
-                "(its colour, reach and fringe are set in Masks). Beats flare it.");
+                "(its colour, reach and fringe are set in Masks). Hits flare it.");
             glow_mask_combo_ = small_combo(rows_l, "Mask", {"Mask 1", "Mask 2", "Mask 3"}, 0,
                 "Which mask's edge glows.");
             connect(glow_mask_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
@@ -4252,12 +4278,12 @@ void App::build_layout() {
             });
         }
 
-        // ── Strip Offset (warp): strips of the frame sliding sideways on the beat ──
+        // ── Strip Offset (warp): strips of the frame sliding sideways on the hit ──
         {
             QVBoxLayout* rows_l = make_color_effect(FX_SLICES, "Strip Offset",
                 &EffectParams::slice_intensity, &EffectParams::slice_feedback,
-                "Cuts the frame into strips; on each beat some of them jump sideways, "
-                "further with louder bass.");
+                "Cuts the frame into strips; on each Step hit some of them jump sideways, "
+                "further with Pulse and Swell.");
             slice_dir_combo_ = small_combo(rows_l, "Strips", {"Horizontal", "Vertical"}, 0,
                 "Horizontal strips slide left and right; vertical ones up and down.");
             connect(slice_dir_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
@@ -4268,7 +4294,7 @@ void App::build_layout() {
                 {"count", "Strips", 0, 100, 30, 0.01f, false, &EffectParams::slice_count,
                  "How many strips: 4 to 64."},
                 {"react", "React", 0, 100, 70, 0.01f, false, &EffectParams::slice_react,
-                 "How much the beats and bass throw the strips."},
+                 "How much the Pulse and Swell inputs throw the strips."},
             });
         }
 
@@ -4443,7 +4469,7 @@ void App::build_layout() {
                 "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
                 "QCheckBox::indicator { width: 13px; height: 13px; }");
             cb->setToolTip("Repaints the picture or video in watercolour that keeps flowing.\n"
-                           "Bass stirs the paint and beats drop water into it.\n"
+                           "The Swell input stirs the paint and Pulse hits drop water into it.\n"
                            "Paints everything above it; drag it anywhere in Color or Warps.");
             watercolor_enabled_cb_ = cb;
 
@@ -4461,7 +4487,7 @@ void App::build_layout() {
                  "How quickly the paint catches up with the picture. Low lets it drift and smear "
                  "for seconds; raise it for fast video."},
                 {"blooms", "Blooms", 0, 100, 50, 0.01f, false, &EffectParams::paint_blooms,
-                 "Spots of colour, taken from elsewhere in the picture, that burst open on beats."},
+                 "Spots of colour, taken from elsewhere in the picture, that burst open on hits."},
                 {"edges", "Edges", 0, 100, 40, 0.01f, false, &EffectParams::paint_edges,
                  "Dark rims where a wash has dried."},
                 {"paper", "Paper", 0, 100, 15, 0.01f, false, &EffectParams::paint_paper,
@@ -4472,8 +4498,9 @@ void App::build_layout() {
                  "How much of the paper is painted. Automate it from 0 to 100 to have the "
                  "picture paint itself in."},
                 {"react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::paint_react,
-                 "How much bass stirs the paint and beats drop water into it."},
+                 "How much the Swell input stirs the paint and Pulse hits drop water into it."},
             });
+            add_audio_inputs(rows_l, kAudioWatercolor);
 
             auto* panel = new QWidget();
             auto* pl = new QVBoxLayout(panel);
@@ -4496,7 +4523,7 @@ void App::build_layout() {
             cb->setStyleSheet(
                 "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
                 "QCheckBox::indicator { width: 13px; height: 13px; }");
-            cb->setToolTip("Plays the picture as a broken video: beats drop a keyframe so the old "
+            cb->setToolTip("Plays the picture as a broken video: hits drop a keyframe so the old "
                            "picture melts into the new motion, or hold a P-frame so it smears.\n"
                            "Cuts between media items become moshed transitions.\n"
                            "Moshes everything above it; drag it anywhere in Color or Warps.");
@@ -4532,19 +4559,8 @@ void App::build_layout() {
                 "painted onto the old picture, which melts into the new.\n"
                 "P-Frame Hold: one frame's motion is repeated, smearing the picture further "
                 "every frame (bloom).\nBoth: each trigger does one or the other "
-                "(with Beats + Onsets: beats drop, onsets hold).",
+                "(with Also On picked: Trigger drops, Also On holds).",
                 &EffectParams::mosh_mode);
-            mosh_trigger_combo_ = combo_row("Trigger",
-                {"Beats", "Onsets", "Beats + Onsets", "Cuts Only", "Hits", "Kicks", "Chugs"},
-                "What starts a mosh. Cuts Only moshes only the cuts between media items.\n"
-                "For dense music (metal), where beats and onsets fire everywhere: Hits are big "
-                "accents such as the band coming back in after a stop, Kicks are low-band "
-                "drum hits, Chugs are palm-muted low-mid riff notes.",
-                &EffectParams::mosh_trigger);
-            mosh_accent_combo_ = combo_row("Accent", {"Beats", "Kicks", "Chugs", "Kicks + Chugs"},
-                "What lurches the smear while a mosh runs (see Kick). Beats suit steady "
-                "electronic music; Kicks and Chugs follow the drums and the riff.",
-                &EffectParams::mosh_accent);
             mosh_style_combo_ = combo_row("Transition",
                 {"Melt", "Pull Apart", "Bloom Wipe", "Block Reveal", "Glitch Cut", "Random"},
                 "How the clean picture comes back at the end of a mosh, and how a cut moves "
@@ -4554,19 +4570,19 @@ void App::build_layout() {
                 "Block Reveal: macroblocks refresh one by one.\n"
                 "Glitch Cut: a short burst of scrambled blocks, then the cut.",
                 &EffectParams::mosh_style);
-            mosh_length_combo_ = combo_row("Length", {"Seconds", "Beats"},
+            mosh_length_combo_ = combo_row("Length", {"Seconds", "Hits"},
                 "Seconds: a mosh lasts Hold seconds (louder hits longer, loud passages hold it).\n"
-                "Beats: it lasts Beats beats and, with Release on Bar, its clean keyframe lands "
-                "on the next bar line.",
+                "Hits: it lasts so many Tempo hits (see Audio) and, with Release on Bar, its clean "
+                "keyframe lands on the next bar line (four Tempo hits).",
                 &EffectParams::mosh_length_mode);
             {
                 auto* row = new QHBoxLayout();
                 mosh_bar_cb_ = new QCheckBox("Release on Bar");
                 mosh_bar_cb_->setChecked(effect_params_.mosh_bar > 0.5f);
                 mosh_bar_cb_->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
-                mosh_bar_cb_->setToolTip("With Length on Beats, the mosh runs on until the next "
-                                         "bar (every fourth beat), so the picture comes back on "
-                                         "a downbeat.");
+                mosh_bar_cb_->setToolTip("With Length on Hits, the mosh runs on until the next "
+                                         "bar (every fourth Tempo hit), so the picture comes back "
+                                         "on a downbeat.");
                 row->addWidget(mosh_bar_cb_);
                 row->addStretch(1);
                 rows_l->addLayout(row);
@@ -4598,18 +4614,19 @@ void App::build_layout() {
             }
             add_fx_extras(rows_l, cb, "datamosh", "Datamosh", {
                 {"chance", "Chance", 0, 100, 70, 0.01f, false, &EffectParams::mosh_chance,
-                 "Share of beats or onsets that start a mosh. A mosh runs to its clean keyframe "
-                 "before the next one can start."},
+                 "Share of Trigger hits that start a mosh. A mosh runs to its clean keyframe "
+                 "before the next one can start. Mosh Cuts alone: set Trigger to Off."},
                 {"hold", "Hold", 1, 100, 15, 0.1f, false, &EffectParams::mosh_hold,
                  "Seconds until the clean keyframe, with Length on Seconds (louder hits last "
                  "longer, see Music)."},
-                {"beats", "Beats", 1, 16, 4, 1.f, true, &EffectParams::mosh_beats,
-                 "Beats until the clean keyframe, with Length on Beats."},
-                {"kick", "Kick", 0, 100, 70, 0.01f, false, &EffectParams::mosh_kick,
-                 "How hard each beat lurches the smear: the vectors spike on the hit and "
-                 "settle before the next one. A held bloom pulses with the beat."},
-                {"snare", "Snare", 0, 100, 50, 0.01f, false, &EffectParams::mosh_snare,
-                 "Onsets (snares, hats) jitter the blocks apart and flash the residual."},
+                {"hits", "Hits", 1, 16, 4, 1.f, true, &EffectParams::mosh_hits,
+                 "Tempo hits until the clean keyframe, with Length on Hits."},
+                {"surge", "Motion Surge", 0, 100, 70, 0.01f, false, &EffectParams::mosh_surge,
+                 "How hard each Motion Surge hit lurches the smear: the vectors spike on the hit "
+                 "and settle before the next one. A held bloom pulses with them. Slam accents "
+                 "shove the picture harder still."},
+                {"jitter", "Block Jitter", 0, 100, 50, 0.01f, false, &EffectParams::mosh_jitter,
+                 "Block Jitter hits jitter the blocks apart and flash the residual."},
                 {"block", "Block", 4, 64, 16, 1.f, true, &EffectParams::mosh_block,
                  "Macroblock size in pixels of a 1080-line picture (16 is H.264's)."},
                 {"vectors", "Vectors", 0, 300, 100, 0.01f, false, &EffectParams::mosh_vectors,
@@ -4622,8 +4639,8 @@ void App::build_layout() {
                  "How readily blocks the motion can't predict are coded fresh, so pieces of the "
                  "new picture pop in."},
                 {"push", "Push", 0, 200, 30, 0.01f, false, &EffectParams::mosh_push,
-                 "A vector field driven by the bass that moves the picture by itself, so still "
-                 "images mosh too."},
+                 "A vector field driven by the Push input that moves the picture by itself, so "
+                 "still images mosh too."},
                 {"compression", "Compression", 0, 100, 40, 0.01f, false,
                  &EffectParams::mosh_compression,
                  "Quantisation: blockier luma steps and colour smeared over bigger blocks."},
@@ -4633,9 +4650,10 @@ void App::build_layout() {
                 {"sustain", "Sustain", 0, 100, 30, 0.01f, false, &EffectParams::mosh_sustain,
                  "How much loud passages (builds, drops) hold the mosh before it resolves."},
                 {"react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::mosh_react,
-                 "How much the loudness of the hit sets the mosh's length, strength and block "
-                 "size, and the bass the push."},
+                 "How much the Loudness input at the hit sets the mosh's length, strength and "
+                 "block size, and the Push input the push."},
             });
+            add_audio_inputs(rows_l, kAudioDatamosh);
 
             auto* panel = new QWidget();
             auto* pl = new QVBoxLayout(panel);
@@ -4700,8 +4718,8 @@ void App::build_layout() {
         {
             QVBoxLayout* rows_l = stage_panel("Pixel Sort",
                 "Sorts runs of pixels along every row or column by brightness, hue or "
-                "saturation, so they streak into smooth ramps. The bass and beats widen the "
-                "range that sorts and lengthen the runs; each beat breaks them up anew.\n"
+                "saturation, so they streak into smooth ramps. The Swell and Pulse inputs widen "
+                "the range that sorts and lengthen the runs; each Break hit breaks them up anew.\n"
                 "Sorts everything above it; drag it anywhere in Color or Warps.",
                 FX_PIXEL_SORT, &pixel_sort_enabled_cb_);
             sort_dir_combo_ = stage_combo(rows_l, "Along", {"Rows", "Columns"},
@@ -4722,9 +4740,10 @@ void App::build_layout() {
                 {"length", "Length", 0, 100, 50, 0.01f, false, &EffectParams::sort_length,
                  "Longest run, as a share of the row or column; runs are broken at random."},
                 {"react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::sort_react,
-                 "How much the bass and beats widen the range and lengthen the runs, and "
-                 "whether each beat breaks them up anew."},
+                 "How much the Swell and Pulse inputs widen the range and lengthen the runs, and "
+                 "whether each Break hit breaks them up anew."},
             });
+            add_audio_inputs(rows_l, kAudioPixelSort);
             connect(pixel_sort_enabled_cb_, &QCheckBox::toggled, this, [this](bool on) {
                 preview_widget_->set_pixel_sort(on);
                 update_time_label(static_cast<int>(media_player_->position()));
@@ -4733,8 +4752,8 @@ void App::build_layout() {
         {
             QVBoxLayout* rows_l = stage_panel("Slit-Scan",
                 "Time displacement: each part of the picture shows it a different time ago, so "
-                "anything that moves bends and drags across the frame. The bass and beats "
-                "deepen the delay.\nWorks on everything above it; drag it anywhere in Color "
+                "anything that moves bends and drags across the frame. The Swell and Pulse "
+                "inputs deepen the delay.\nWorks on everything above it; drag it anywhere in Color "
                 "or Warps.",
                 FX_SLIT_SCAN, &slit_scan_enabled_cb_);
             scan_mode_combo_ = stage_combo(rows_l, "Delay By",
@@ -4752,8 +4771,9 @@ void App::build_layout() {
                 {"waves", "Waves", 0, 100, 30, 0.01f, false, &EffectParams::scan_waves,
                  "Waves: how many bands."},
                 {"react", "Music", 0, 100, 50, 0.01f, false, &EffectParams::scan_react,
-                 "How much the bass and beats deepen the delay."},
+                 "How much the Swell and Pulse inputs deepen the delay."},
             });
+            add_audio_inputs(rows_l, kAudioSlitScan);
             connect(slit_scan_enabled_cb_, &QCheckBox::toggled, this, [this](bool on) {
                 preview_widget_->set_slit_scan(on);
                 update_time_label(static_cast<int>(media_player_->position()));
@@ -4846,7 +4866,7 @@ void App::build_layout() {
                  "How bright the lamp is."},
                 {"light_react", "Music", 0, 100, 70, 0.01f, false, &EffectParams::glass_light_react,
                  "How much the music drives the brightness: 0 = steady, 100 = dark in silence, "
-                 "swelling with loudness and flashing on beats."},
+                 "swelling with loudness and flashing on hits."},
                 {"x", "Position X", -200, 200, 0, 0.01f, false, &EffectParams::glass_x,
                  "Lamp position left/right (spot only). 100 = one picture height."},
                 {"y", "Position Y", -200, 200, 60, 0.01f, false, &EffectParams::glass_y,
@@ -4891,9 +4911,10 @@ void App::build_layout() {
                 {"ambient", "Ambient", 0, 100, 10, 0.01f, false, &EffectParams::glass_ambient,
                  "Room light on the smoke, so it shows outside the beams too."},
                 {"smoke_react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::glass_smoke_react,
-                 "How much the music drives the smoke: bass pours more in, loudness makes it rise, "
-                 "beats kick it upward and highs stir it."},
+                 "How much the music drives the smoke: Swell pours more in, Loudness makes it rise, "
+                 "Pulse hits kick it upward and Shimmer stirs it."},
             });
+            add_audio_inputs(gl, kAudioGlass);
             glass_detail_combo_ = combo_row("Detail", {"Low", "Medium", "High"}, glass_setup_.detail,
                 "Resolution of the smoke simulation. Lower it if playback stutters.");
 
@@ -5448,11 +5469,13 @@ void App::load_audio(const QString& path) {
     media_player_->setSource(QUrl::fromLocalFile(path));
     statusBar()->showMessage("Analyzing: " + path + "...");
 
-    auto future = QtConcurrent::run([p = path.toStdString()]() -> AudioAnalysis {
+    AudioAnalyzer::Config cfg;
+    cfg.bands = band_settings_;
+    auto future = QtConcurrent::run([p = path.toStdString(), cfg]() -> AudioAnalysis {
         auto file = AudioFile::load(p);
         if (!file)
             return {};
-        return AudioAnalyzer::analyze(*file);
+        return AudioAnalyzer::analyze(*file, cfg);
     });
 
     analysis_watcher_->setFuture(future);
@@ -5475,18 +5498,16 @@ void App::show_analysis() {
     waveform_widget_->set_analysis(analysis_);
     preview_widget_->set_shake_track(analysis_.shake);
 
-    int beats = 0, onsets = 0;
-    for (const auto& frame : analysis_.frames) {
-        if (frame.beat)  ++beats;
-        if (frame.onset) ++onsets;
-    }
-
+    QStringList hits;
+    for (int s = 0; s <= kSourceFull; ++s)
+        hits << QString("%1 %2").arg(analysis_.event_count[s][0].empty()
+                                         ? 0 : analysis_.event_count[s][0].back())
+                                .arg(AudioSourceName(s));
     statusBar()->showMessage(
-        QString("Loaded %1 frames @ %2 fps — %3 beats, %4 onsets")
+        QString("Loaded %1 frames @ %2 fps — hits: %3")
             .arg(analysis_.frames.size())
             .arg(analysis_.fps)
-            .arg(beats)
-            .arg(onsets));
+            .arg(hits.join(", ")));
 }
 
 bool App::Soundtrack::matches(const Soundtrack& o) const {
@@ -5652,7 +5673,9 @@ void App::refresh_soundtrack() {
     job.wav = audio_tmp_.filePath(QString("soundtrack_%1.wav").arg(++soundtrack_count_));
     statusBar()->showMessage("Updating soundtrack...");
 
-    soundtrack_watcher_->setFuture(QtConcurrent::run([job]() mutable {
+    AudioAnalyzer::Config cfg;
+    cfg.bands = band_settings_;
+    soundtrack_watcher_->setFuture(QtConcurrent::run([job, cfg]() mutable {
         std::vector<AudioFile::Segment> segments;
         for (const auto& seg : job.layout.segments) {
             auto& source = job.decoded[seg.path];
@@ -5670,7 +5693,7 @@ void App::refresh_soundtrack() {
                                 seg.fade_in_ms, seg.fade_out_ms});
         }
         const AudioFile mix = AudioFile::mix(segments, job.layout.total_ms);
-        if (mix.write_wav(job.wav.toStdString())) job.analysis = AudioAnalyzer::analyze(mix);
+        if (mix.write_wav(job.wav.toStdString())) job.analysis = AudioAnalyzer::analyze(mix, cfg);
         return job;
     }));
 }
@@ -5819,13 +5842,8 @@ void App::update_time_label(int ms) {
         faded.displacement_intensity *= fade;
         faded.perlin_intensity       *= fade;
 
-        faded.beat_env       = beat_envelope(ms / 1000.f);
-        faded.splat_scatter_env = beat_envelope(ms / 1000.f, 0.45f);
-        faded.hypno_beat_env = beat_envelope(ms / 1000.f, effect_params_.hypno_decay);
-        faded.tv_beat_env    = beat_envelope(ms / 1000.f, effect_params_.tv_decay);
-        faded.rings_beat_env = beat_envelope(ms / 1000.f, effect_params_.rings_decay);
+        EvaluateAudio(analysis_, ms / 1000.f, faded);
         faded.rings_phase    = spin_at(ms / 1000.f, rings_spin_);
-        faded.checker_beat_env = beat_envelope(ms / 1000.f, effect_params_.checker_decay);
         faded.checker_phase    = spin_at(ms / 1000.f, checker_spin_);
         faded.melt_phase       = spin_at(ms / 1000.f, melt_spin_);
         faded.bleed_phase      = spin_at(ms / 1000.f, bleed_spin_);
@@ -5834,11 +5852,13 @@ void App::update_time_label(int ms) {
         set_effect_phases(faded, ms / 1000.f);
         set_layer_state(faded, ms / 1000.f);
         preview_widget_->set_frame_data(
-            analysis_.frames[analysis_.frame_for_time(ms / 1000.f)], faded);
+            analysis_.frames[analysis_.frame_for_time(ms / 1000.f)], faded, ms / 1000.f);
         waveform_widget_->set_position(pos_t);
         if (media_timeline_) media_timeline_->set_position(pos_t);
     } else {
-        preview_widget_->set_frame_data(FrameData{}, effect_params_);
+        EffectParams silent = effect_params_;
+        EvaluateAudio(analysis_, 0.f, silent);
+        preview_widget_->set_frame_data(FrameData{}, silent, 0.f);
     }
 
     // Cinematic zoom — purely time-based, independent of audio features.
@@ -6008,43 +6028,6 @@ float App::media_current_t() const {
                       0.f, 1.f);
 }
 
-// Derived from the analysis (not a per-call latch) so realtime — where position
-// updates can skip the single beat frame — and export see identical bursts.
-float App::beat_envelope(float t_seconds, float decay_s) const {
-    if (analysis_.empty() || analysis_.fps <= 0.f) return 0.f;
-    const float kDecay    = std::max(0.01f, decay_s);
-    const float kLookback = std::max(0.5f, kDecay * 5.f);  // env < 1% beyond this
-    const int cur  = analysis_.frame_for_time(t_seconds);
-    const int stop = std::max(0, cur - int(kLookback * analysis_.fps));
-    for (int i = cur; i >= stop; --i) {
-        if (analysis_.frames[i].beat) {
-            const float since = std::max(0.f, t_seconds - float(i) / analysis_.fps);
-            return std::exp(-since / kDecay);
-        }
-    }
-    return 0.f;
-}
-
-// The beat (or onset) most recently passed, as a frame of the analysis, so a mosh
-// fires on the same events in realtime and in export even if frames are skipped.
-int App::last_event_frame(float t_seconds, MusicEvent kind) const {
-    if (analysis_.empty() || analysis_.fps <= 0.f) return -1;
-    const int cur  = analysis_.frame_for_time(t_seconds);
-    const int stop = std::max(0, cur - int(10.f * analysis_.fps));
-    for (int i = cur; i >= stop; --i) {
-        const FrameData& f = analysis_.frames[size_t(i)];
-        const bool hit = kind == MusicEvent::kBeat  ? f.beat
-                       : kind == MusicEvent::kOnset ? f.onset
-                       : kind == MusicEvent::kKick  ? f.kick
-                       : kind == MusicEvent::kChug  ? f.chug
-                                                    : f.hit;
-        if (hit) return i;
-    }
-    return -1;
-}
-
-// Where the song is relative to its beats and onsets, for Datamosh's accents and
-// tempo-synced length. All from the analysis, so realtime and export agree.
 int App::layer_clip_at(int layer, float t_seconds, double* local_ms) const {
     const float dur = analysis_.duration;
     if (dur <= 0.f || !layer_lane_[layer]) return -1;
@@ -6129,7 +6112,7 @@ void App::set_layer_state(EffectParams& p, float t_seconds) const {
 void App::set_effect_phases(EffectParams& p, float t_seconds) const {
     for (int m = 0; m < kMaskCount; ++m) p.masks[m].phase = 2.f * spin_at(t_seconds, mask_spin_[m]);
     p.grad_cycle = 0.5f * spin_at(t_seconds, grad_spin_);
-    p.slice_seed = p.mosh_beat_count;   // the strips move anew on each beat
+    p.slice_seed = p.audio[FX_SLICES][2].count;   // the strips move anew on each Step hit
 }
 
 QString App::DefaultHudText() {
@@ -6246,29 +6229,12 @@ void App::load_lut(const QString& path) {
     preview_widget_->set_lut(std::move(rgba), size);
 }
 
+// Where the song is now, for Datamosh's event ages; its hits come from p.audio. All from
+// the analysis, so realtime and export agree.
 void App::set_mosh_timing(EffectParams& p, float t_seconds) const {
-    p.mosh_beat_id  = float(last_event_frame(t_seconds, MusicEvent::kBeat));
-    p.mosh_onset_id = float(last_event_frame(t_seconds, MusicEvent::kOnset));
-    p.mosh_kick_id  = float(last_event_frame(t_seconds, MusicEvent::kKick));
-    p.mosh_chug_id  = float(last_event_frame(t_seconds, MusicEvent::kChug));
-    p.mosh_hit_id   = float(last_event_frame(t_seconds, MusicEvent::kHit));
     if (analysis_.empty()) return;
-    p.mosh_kick_strength = p.mosh_kick_id >= 0.f ? analysis_.frames[size_t(p.mosh_kick_id)].kick_strength : 0.f;
-    p.mosh_chug_strength = p.mosh_chug_id >= 0.f ? analysis_.frames[size_t(p.mosh_chug_id)].chug_strength : 0.f;
-    const int cur = analysis_.frame_for_time(t_seconds);
-    int count = 0, last = -1, before = -1;
-    for (int i = 0; i <= cur; ++i) {
-        if (!analysis_.frames[size_t(i)].beat) continue;
-        ++count;
-        before = last;
-        last   = i;
-    }
-    p.mosh_frame       = float(cur);
-    p.mosh_fps         = analysis_.fps;
-    p.mosh_beat_count  = float(count);
-    p.mosh_beat_period = before >= 0 ? float(last - before) / analysis_.fps : 0.5f;
-    p.mosh_onset_strength = p.mosh_onset_id >= 0.f
-        ? analysis_.frames[size_t(p.mosh_onset_id)].spectral_flux : 0.f;
+    p.mosh_frame = float(analysis_.frame_for_time(t_seconds));
+    p.mosh_fps   = analysis_.fps;
 }
 
 float App::spin_at(float t_seconds, SpinCache& c) const {
@@ -6280,12 +6246,19 @@ float App::spin_at(float t_seconds, SpinCache& c) const {
     }
     const size_t n  = analysis_.frames.size();
     const float  dt = 1.f / analysis_.fps;
-    if (spin_base_.size() != n || spin_base_dur_ != analysis_.duration) {
+    const AudioPick* pace = effect_params_.audio_picks[kAudioSpin];
+    auto same_pick = [](const AudioPick& a, const AudioPick& b) {
+        return a.source == b.source && a.signal == b.signal && a.amount == b.amount;
+    };
+    if (spin_base_.size() != n || spin_base_dur_ != analysis_.duration ||
+        !same_pick(pace[0], spin_picks_[0]) || !same_pick(pace[1], spin_picks_[1])) {
         spin_base_.resize(n);
         for (size_t i = 0; i < n; ++i)
-            spin_base_[i] = 0.15f + 0.9f * analysis_.frames[i].rms
-                          + 1.2f * beat_envelope(float(i) * dt);
+            spin_base_[i] = 0.15f + 0.9f * EvaluatePick(analysis_, pace[0], float(i) * dt, 0.12f).value
+                          + 1.2f * EvaluatePick(analysis_, pace[1], float(i) * dt, 0.12f).value;
         spin_base_dur_ = analysis_.duration;
+        spin_picks_[0] = pace[0];
+        spin_picks_[1] = pace[1];
         hypno_spin_.n = rings_spin_.n = checker_spin_.n = melt_spin_.n = bleed_spin_.n = 0;
         grad_spin_.n = 0;
         for (SpinCache& m : mask_spin_) m.n = 0;
@@ -6607,15 +6580,17 @@ void App::update_shuffle_display(float t_seconds, bool exporting) {
     const float dt = jumped ? 0.f : std::clamp(t_seconds - shuffle_prev_t_, 0.f, 0.25f);
     const FrameData* fr = (!analysis_.empty() && dur > 0.f)
         ? &analysis_.frames[analysis_.frame_for_time(t_seconds)] : nullptr;
-    const float rms = fr ? fr->rms : 0.5f;  // no audio → neutral energy
+    const AudioPick* sp = effect_params_.audio_picks[kAudioShuffle];
+    // No audio → neutral energy.
+    const float rms = fr ? EvaluatePick(analysis_, sp[0], t_seconds, 0.12f).value : 0.5f;
     if (shuffle_shown_idx_ < 0 || shuffle_shown_idx_ >= n) {
         shuffle_pick(n);
         shuffle_last_change_t_ = t_seconds;
-        shuffle_prev_beat_     = false;
+        shuffle_prev_hot_     = false;
         shuffle_energy_        = rms;
     } else if (jumped) {
         shuffle_last_change_t_ = t_seconds;
-        shuffle_prev_beat_     = false;
+        shuffle_prev_hot_     = false;
         shuffle_energy_        = rms;
         shuffle_reset_playhead();
         shuffle_video_needs_seek_ = true;
@@ -6646,27 +6621,28 @@ void App::update_shuffle_display(float t_seconds, bool exporting) {
         }
     }
 
-    // Beat trigger: sensitivity maps to a spectral-flux threshold. 0 disables
-    // it entirely; 1 makes even subtle spectral changes qualify. Rising-edge so
-    // a sustained loud passage fires once, not every frame.
+    // Switch trigger: a Switch On hit, or the Switch Level passing a threshold set by
+    // the sensitivity. 0 disables it entirely; 1 makes even subtle changes qualify.
+    // Rising-edge so a sustained loud passage fires once, not every frame.
     bool qualifying = false;
     if (shuffle_sensitivity_ > 0.001f && fr) {
         const float thr = 0.6f - shuffle_sensitivity_ * (0.6f - 0.03f);
-        const bool  hot = fr->spectral_flux >= thr || fr->beat;
-        qualifying = hot && !shuffle_prev_beat_;
-        shuffle_prev_beat_ = hot;
+        const bool  hot = EvaluatePick(analysis_, sp[2], t_seconds, 0.12f).value >= thr ||
+                          EvaluatePick(analysis_, sp[1], t_seconds, kHitFrame).value > 0.f;
+        qualifying = hot && !shuffle_prev_hot_;
+        shuffle_prev_hot_ = hot;
     } else {
-        shuffle_prev_beat_ = false;
+        shuffle_prev_hot_ = false;
     }
 
-    // Timeout: min_time 1 → disabled (beats only); else 0.01..8s auto-advance.
+    // Timeout: min_time 1 → disabled (hits only); else 0.01..8s auto-advance.
     constexpr float kFloor = 0.01f, kMaxHold = 8.0f;
     const bool  timeout_enabled = shuffle_min_time_ < 0.999f;
     const float hold_s   = kFloor + shuffle_min_time_ * (kMaxHold - kFloor);
     const float elapsed  = t_seconds - shuffle_last_change_t_;
     const bool  timed_out = timeout_enabled && elapsed >= hold_s;
 
-    // A finished video advances immediately (no min-time gate); beat/timeout
+    // A finished video advances immediately (no min-time gate); hit/timeout
     // jumps still respect the anti-flicker floor.
     if (video_ended || (elapsed >= kFloor && (qualifying || timed_out))) {
         shuffle_pick(n);
@@ -6701,14 +6677,15 @@ void App::update_shuffle_display(float t_seconds, bool exporting) {
     const double base_ms  = shuffle_base_ms(path);
 
     // Glitch: with the energy link at 1, quiet passages never glitch. Bursts
-    // fire randomly (Poisson-ish) and on onsets, then snap back to the playhead,
+    // fire randomly (Poisson-ish) and on Glitch On hits, then snap back to the playhead,
     // which kept advancing underneath.
     const float glitch_amt = shuffle_glitch_
         * ((1.f - shuffle_glitch_link_) + shuffle_glitch_link_ * std::min(1.f, shuffle_energy_ * 1.5f));
     if (!shuffle_glitch_on_ && glitch_amt > 0.001f && clip_dur > 400 && dt > 0.f &&
         !shuffle_video_needs_seek_) {
         const float roll   = float(shuffle_rand() & 0xffff) / 65535.f;
-        const float p      = glitch_amt * 6.f * dt + ((fr && fr->onset) ? glitch_amt * 0.8f : 0.f);
+        const float p      = glitch_amt * 6.f * dt + ((fr && EvaluatePick(analysis_, sp[3], t_seconds, kHitFrame).value > 0.f)
+                                  ? glitch_amt * 0.8f : 0.f);
         if (roll < p) {
             const float u1 = float(shuffle_rand() & 0xffff) / 65535.f;
             const float u2 = float(shuffle_rand() & 0xffff) / 65535.f;
@@ -7070,7 +7047,7 @@ void App::export_video() {
     shuffle_rng_       = 0x9e3779b9u;
     shuffle_shown_idx_ = -1;
     shuffle_prev_t_    = -1e9f;
-    shuffle_prev_beat_ = false;
+    shuffle_prev_hot_ = false;
     shuffle_video_needs_seek_ = false;
     shuffle_energy_    = 0.f;
     shuffle_reset_playhead();
@@ -7153,13 +7130,8 @@ void App::export_tick() {
     faded.glow_intensity         *= fade;
     faded.displacement_intensity *= fade;
     faded.perlin_intensity       *= fade;
-    faded.beat_env             = beat_envelope(time_s);
-    faded.splat_scatter_env    = beat_envelope(time_s, 0.45f);
-    faded.hypno_beat_env       = beat_envelope(time_s, effect_params_.hypno_decay);
-    faded.tv_beat_env          = beat_envelope(time_s, effect_params_.tv_decay);
-    faded.rings_beat_env       = beat_envelope(time_s, effect_params_.rings_decay);
+    EvaluateAudio(analysis_, time_s, faded);
     faded.rings_phase          = spin_at(time_s, rings_spin_);
-    faded.checker_beat_env     = beat_envelope(time_s, effect_params_.checker_decay);
     faded.checker_phase        = spin_at(time_s, checker_spin_);
     faded.melt_phase           = spin_at(time_s, melt_spin_);
     faded.bleed_phase          = spin_at(time_s, bleed_spin_);
@@ -7169,7 +7141,7 @@ void App::export_tick() {
     set_layer_state(faded, time_s);
 
     preview_widget_->set_song_time(double(export_frame_) / double(export_fps_), false);
-    preview_widget_->set_frame_data(frame, faded);
+    preview_widget_->set_frame_data(frame, faded, time_s);
     if (export_orbit_ != 0.f) {
         Camera3D cam    = export_camera_;
         cam.orientation = QQuaternion::fromAxisAndAngle(0.f, 1.f, 0.f, export_orbit_ * time_s)
@@ -7327,6 +7299,7 @@ void App::do_save_project(const QString& path) {
     root["version"] = 1;
     root["loop"] = loop_button_->isChecked();
     root["audio_path"] = audio_path_;
+    root["audio"]      = audio_to_json();
     root["clip_soundtrack"] = soundtrack_mode_;
     root["timeline_ms"] = soundtrack_mode_ ? soundtrack_ms_ : analysis_.duration * 1000.0;
     root["image_path"] = image_path_;
@@ -7461,6 +7434,11 @@ void App::do_save_project(const QString& path) {
         po["size_max"] = pp.size_max;         po["spread"] = pp.spread;
         po["field_strength"] = pp.field_strength; po["lorenz_scale"] = pp.lorenz_scale;
         po["noise_freq"] = pp.noise_freq;     po["audio_react"] = pp.audio_react;
+        {
+            QJsonArray picks;
+            for (const AudioPick& a : pp.audio) picks.append(PickToJson(a));
+            po["audio"] = picks;
+        }
         po["stretch"] = pp.stretch;
         po["pos_x"] = pp.pos_x; po["pos_y"] = pp.pos_y; po["pos_z"] = pp.pos_z;
         po["pitch"] = pp.pitch; po["yaw"] = pp.yaw;     po["roll"] = pp.roll;
@@ -7567,11 +7545,9 @@ void App::do_save_project(const QString& path) {
         root["datamosh_setup"] = QJsonObject{
             {"enabled", datamosh_enabled_cb_->isChecked()},
             {"mode",    mosh_mode_combo_->currentIndex()},
-            {"trigger", mosh_trigger_combo_->currentIndex()},
             {"style",   mosh_style_combo_->currentIndex()},
             {"cuts",    mosh_cuts_cb_->isChecked()},
             {"length",  mosh_length_combo_->currentIndex()},
-            {"accent",  mosh_accent_combo_->currentIndex()},
             {"bar",     mosh_bar_cb_->isChecked()},
         };
         root["pixel_sort_setup"] = QJsonObject{
@@ -7698,6 +7674,8 @@ void App::do_load_project(const QString& path) {
         x.lane->set_points({});
         x.slider->setValue(x.def);
     }
+    // Band settings and audio inputs before the audio is analysed (defaults when missing).
+    audio_from_json(root["audio"].toObject());
 
     // Reset media state before reloading.
     if (media_browser_) media_browser_->clear();
@@ -7844,11 +7822,9 @@ void App::do_load_project(const QString& path) {
         watercolor_enabled_cb_->setChecked(root["watercolor_setup"].toObject()["enabled"].toBool());
         const QJsonObject mosh = root["datamosh_setup"].toObject();
         mosh_mode_combo_->setCurrentIndex(mosh["mode"].toInt(0));
-        mosh_trigger_combo_->setCurrentIndex(mosh["trigger"].toInt(0));
         mosh_style_combo_->setCurrentIndex(mosh["style"].toInt(0));
         mosh_cuts_cb_->setChecked(mosh["cuts"].toBool(true));
         mosh_length_combo_->setCurrentIndex(mosh["length"].toInt(1));
-        mosh_accent_combo_->setCurrentIndex(mosh["accent"].toInt(0));
         mosh_bar_cb_->setChecked(mosh["bar"].toBool(true));
         datamosh_enabled_cb_->setChecked(mosh["enabled"].toBool());
         const QJsonObject sort = root["pixel_sort_setup"].toObject();
@@ -8082,6 +8058,11 @@ void App::do_load_project(const QString& path) {
             pp.lorenz_scale   = float(o["lorenz_scale"].toDouble(pp.lorenz_scale));
             pp.noise_freq     = float(o["noise_freq"].toDouble(pp.noise_freq));
             pp.audio_react    = float(o["audio_react"].toDouble(pp.audio_react));
+            {
+                const QJsonArray picks = o["audio"].toArray();
+                for (int k = 0; k < 4 && k < int(picks.size()); ++k)
+                    pp.audio[k] = PickFromJson(picks[k], pp.audio[k]);
+            }
             pp.stretch        = float(o["stretch"].toDouble(pp.stretch));
             pp.pos_x = float(o["pos_x"].toDouble()); pp.pos_y = float(o["pos_y"].toDouble());
             pp.pos_z = float(o["pos_z"].toDouble());
@@ -8590,7 +8571,7 @@ void App::build_ptl_body(int idx) {
             static constexpr Name kNames[] = {
                 {"Spawn Rate",    "Density",    "How many points each branch is made of."},
                 {"Speed Min",     "Branching",  "How readily growing tips split. Highs, loudness and "
-                                                "beats multiply it."},
+                                                "hits multiply it."},
                 {"Speed Max",     "Growth",     "How fast tips grow at full volume."},
                 {"Lifetime Min",  nullptr,      nullptr},
                 {"Lifetime Max",  "History",    "Seconds a branch stays before it thins out."},
@@ -8743,6 +8724,8 @@ void App::build_ptl_body(int idx) {
         [this, idx](float v) { particle_effects_[idx].stretch = v / 100.f; });
     add_row("Audio React",   0,  100, int(pp.audio_react * 100.f), 0.01, 2,
         [this, idx](float v) { particle_effects_[idx].audio_react = v / 100.f; });
+    add_audio_inputs(layout, kAudioParticles,
+                     [this, idx](int slot) { return &particle_effects_[idx].audio[slot]; }, push);
 
     // Helper: compact color picker row → swatch button + Auto checkbox + color lane.
     auto add_color_row = [&](const char* hdr_txt, float* rgba,

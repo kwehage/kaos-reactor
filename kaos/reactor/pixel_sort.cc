@@ -156,14 +156,14 @@ void PixelSort::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
         background_id_ != frame.background->globalResourceId())
         init_frame(frame, work);
 
-    // The music widens the range and lengthens the runs; each beat breaks them anew.
+    // The music widens the range and lengthens the runs; each Break hit breaks them anew.
     const float react = std::clamp(p.sort_react, 0.f, 1.f);
-    const float push  = react * (0.6f * music.bass + 0.4f * music.beat);
+    const float push  = react * (0.6f * music.swell + 0.4f * music.pulse);
     const float lo    = std::clamp(p.sort_low - 0.3f * push, 0.f, 1.f);
     const float hi    = std::clamp(p.sort_high + 0.3f * push, 0.f, 1.f);
     const int   line  = vertical ? work_size_.height() : work_size_.width();
     const float span  = std::max(2.f, float(line) * std::clamp(p.sort_length, 0.f, 1.f)
-                                          * (1.f + 1.5f * react * music.beat));
+                                          * (1.f + 1.5f * react * music.pulse));
 
     Ubo u{};
     u.rect[0]  = float(frame.region.x());
@@ -182,7 +182,7 @@ void PixelSort::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     u.lines[2] = vertical ? 1.f : 0.f;
     u.lines[3] = span;
     u.look[0]  = std::clamp(p.sort_amount, 0.f, 1.f);
-    u.look[1]  = react > 0.f ? float(music.beat_count % 65536) : 0.f;
+    u.look[1]  = react > 0.f ? float(music.breaks % 65536) : 0.f;
 
     auto* batch = rhi_->nextResourceUpdateBatch();
     batch->updateDynamicBuffer(ubo_, 0, sizeof(Ubo), &u);

@@ -20,7 +20,7 @@ namespace kaos::reactor {
 // Slit-scan (time displacement): each part of the picture shows it a different time
 // ago, so anything that moves bends, stretches and drags across the frame. The delay
 // grows from top to bottom, left to right, from the centre out, with brightness, or
-// in moving bands; the bass and beats deepen it. Keeps the last second or so of
+// in moving bands; the Swell and Pulse inputs deepen it. Keeps the last second or so of
 // frames in a ring.
 class SlitScan {
 public:
@@ -31,7 +31,7 @@ public:
         QSize        size;
         float        dt;           // seconds since the last frame; 0 = paused
     };
-    struct Music { float bass{0.f}, beat{0.f}; };
+    struct Music { float swell{0.f}, pulse{0.f}; };   // a level and a hit envelope
 
     void render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
                 const EffectParams& params, const Music& music);
@@ -78,7 +78,7 @@ private:
     int   head_{0};          // newest slice
     bool  fresh_{true};
     float frame_dt_{1.f / 60.f};   // smoothed time between frames
-    float time_{0.f}, bass_{0.f};
+    float time_{0.f}, swell_{0.f};
 };
 
 } // namespace kaos::reactor

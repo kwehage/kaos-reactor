@@ -26,7 +26,7 @@ template <class T> static void DropScan(T*& p) {
 void SlitScan::start_over() {
     fresh_ = true;
     time_  = 0.f;
-    bass_  = 0.f;
+    swell_ = 0.f;
 }
 
 void SlitScan::release_frame_resources() {
@@ -140,14 +140,14 @@ void SlitScan::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     if (frame.dt > 0.f) {
         frame_dt_ += (std::clamp(frame.dt, 1.f / 240.f, 0.25f) - frame_dt_) * 0.1f;
         time_ += frame.dt;
-        bass_ += (music.bass - bass_) * (1.f - std::exp(-frame.dt * 8.f));
+        swell_ += (music.swell - swell_) * (1.f - std::exp(-frame.dt * 8.f));
     }
     if (advance && !fresh_) head_ = (head_ + 1) % kSlices;
 
     // How far back the far end reaches, in slices.
     const float react  = std::clamp(p.scan_react, 0.f, 1.f);
     const float delay  = std::clamp(p.scan_delay, 0.f, 1.f) * kMaxDelay
-                       * (1.f + react * (1.2f * bass_ + 0.8f * music.beat));
+                       * (1.f + react * (1.2f * swell_ + 0.8f * music.pulse));
     const float slices = std::clamp(delay / frame_dt_, 0.f, float(kSlices - 1) - 0.001f);
 
     Ubo u{};
@@ -163,8 +163,8 @@ void SlitScan::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     u.shape[1] = p.scan_reverse;
     u.shape[2] = width_px / std::max(1.f, height_px);
     u.shape[3] = time_;
-    u.music[0] = bass_;
-    u.music[1] = music.beat;
+    u.music[0] = swell_;
+    u.music[1] = music.pulse;
     u.music[2] = 1.f + 8.f * std::clamp(p.scan_waves, 0.f, 1.f);
     u.music[3] = rhi_->isYUpInNDC() ? 1.f : 0.f;
 

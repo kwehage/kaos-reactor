@@ -15,12 +15,12 @@ layout(std140, binding = 0) uniform Scene3DUBO {
     vec4 light_color;   // w = intensity
     vec4 albedo;
     vec4 material;      // x=metallic, y=roughness
-    vec4 audio;         // x=rms, y=bass, z=beat, w=onset
-    vec4 audio2;        // x=mid, y=treble, z=spectral_centroid, w=spectral_flux
+    vec4 audio;         // x = Clouds input (kAudioScene), rest unused
+    vec4 audio2;        // y = Roughness input (kAudioScene), rest unused
     vec4 light2_dir;
     vec4 light2_color;  // w = intensity
-    vec4 emissive;      // rgb=color, w=beat envelope
-    vec4 params;        // x=beat_pulse_amount, y=disp_scale, z=emissive_amount, w=treble_roughness
+    vec4 emissive;      // rgb=color, w=Pulse envelope
+    vec4 params;        // x=beat_pulse_amount, y=disp_scale, z=emissive_amount, w=roughness amount
     vec4 ambient;       // rgb=color, w=intensity
 } ubo;
 

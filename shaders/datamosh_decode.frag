@@ -77,7 +77,7 @@ vec3 residual(ivec2 p, vec2 mv) {
 float aspect() { return size.x / size.y; }
 
 // The music's own vector field, one vector per macroblock: curling flow pushed by the
-// bass, which moves a still picture the way the next shot's motion would.
+// swell, which moves a still picture the way the next shot's motion would.
 vec2 field(ivec2 idx) {
     vec2  c = (vec2(idx) + 0.5) * B / size.y;     // picture heights
     vec2  q = c * 1.7 + vec2(m.push.z * 13.1, m.push.z * 7.7) + vec2(m.push.y * 0.11, -m.push.y * 0.07);

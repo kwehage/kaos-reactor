@@ -21,7 +21,7 @@ class QRhiTextureRenderTarget;
 namespace kaos::reactor {
 
 // Repaints the picture in watercolour. Each frame is simplified into washes that seed
-// wet pigment, which flows, bleeds and gets pushed about by drops of water on the beat.
+// wet pigment, which flows, bleeds and gets pushed about by drops of water on each Pulse hit.
 class Watercolor {
 public:
     struct Frame {
@@ -31,7 +31,7 @@ public:
         QSize        size;
         float        dt;
     };
-    struct Music { float bass{0.f}, beat{0.f}; };
+    struct Music { float swell{0.f}, pulse{0.f}; };   // a level and a hit envelope
 
     void render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
                 const EffectParams& params, const Music& music);
@@ -87,7 +87,7 @@ private:
 
     int                         current_{0};
     bool                        fresh_{true};
-    float                       time_{0.f}, last_beat_{0.f}, bass_{0.f};
+    float                       time_{0.f}, last_pulse_{0.f}, swell_{0.f};
     std::array<Drop, kMaxDrops> drops_{};
     int                         next_drop_{0};
     std::mt19937                rng_{11};

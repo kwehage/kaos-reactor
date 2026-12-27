@@ -8,7 +8,7 @@ layout(std140, binding = 0) uniform GlassUbo {
     vec4 dom_size;    // xyz = smoke domain size
     vec4 step_;       // x = dt, y = time, z = 1 clears the simulation
     vec4 phys;        // x = buoyancy, y = vorticity, z = turbulence, w = wind speed
-    vec4 emit;        // x = smoke/s, y = dissipation/s, z = cooling/s, w = beat burst
+    vec4 emit;        // x = smoke/s, y = dissipation/s, z = cooling/s, w = pulse burst
     vec4 light_pos;   // xyz, w = 0 directional / 1 spot
     vec4 light_dir;   // xyz = unit aim, w = cos(outer cone)
     vec4 light_col;   // rgb = colour * brightness, w = cos(inner cone)
