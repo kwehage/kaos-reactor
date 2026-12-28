@@ -21,7 +21,7 @@ layout(std140, binding = 0) uniform ParticleComputeUBO {
     vec4  camera_pos;
     uvec4 ctrl;         // x=write_head, y=spawn_count, w=max_particles
     vec4  tree;         // x=radius, y=displacement, z=noise frequency, w=history (s)
-    vec4  music;        // x=level, y=kick, z=1 restarting, w=segment count
+    vec4  music;        // x=level, y=hit, z=1 restarting, w=segment count
 } cu;
 
 uint uhash(uint x) {

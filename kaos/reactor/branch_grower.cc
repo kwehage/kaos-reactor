@@ -91,34 +91,34 @@ void BranchGrower::step(float dt, const Params& p, const Music& m) {
 
     // Quiet recordings should grow as well as loud ones, so levels are relative to the
     // loudest passage of the last half minute.
-    const float loud = std::max(m.rms, m.bass);
+    const float loud = std::max(m.loudness, m.swell);
     loudest_ = std::max({loud, 0.15f, loudest_ * std::exp(-dt / 30.f)});
     const float ease = 1.f - std::exp(-dt * 9.f);
     level_  += (loud / loudest_ - level_) * ease;
-    treble_ += (std::min(m.treble / loudest_, 1.f) - treble_) * ease;
-    const bool hit = m.beat > last_beat_ + 0.15f;
-    last_beat_ = m.beat;
-    kick_ = std::max(kick_ * std::exp(-dt * 5.f), hit ? m.beat : 0.f);
+    shimmer_ += (std::min(m.shimmer / loudest_, 1.f) - shimmer_) * ease;
+    const bool hit = m.pulse > last_pulse_ + 0.15f;
+    last_pulse_ = m.pulse;
+    surge_ = std::max(surge_ * std::exp(-dt * 5.f), hit ? m.pulse : 0.f);
 
     const float react = std::clamp(p.react, 0.f, 1.f);
     const float steady = 1.f - react;
     const float speed  = kSpeed * p.growth *
-        (0.03f + 0.5f * steady + react * (1.1f * level_ * level_ + 1.6f * kick_));
+        (0.03f + 0.5f * steady + react * (1.1f * level_ * level_ + 1.6f * surge_));
     // Splits per radius grown, relative to a normal tip's spacing.
     const float bushy = p.branching *
-        (0.35f * steady + react * (0.15f + 0.9f * treble_ + 0.4f * level_ + 2.5f * kick_));
+        (0.35f * steady + react * (0.15f + 0.9f * shimmer_ + 0.4f * level_ + 2.5f * surge_));
 
     const float forget = std::exp(-dt / std::max(p.history, 0.1f));
     for (float& c : crowd_) c *= forget;
     while (!nodes_.empty() && time_ - nodes_.front().born > p.history * 0.7) nodes_.pop_front();
 
-    // Keep something growing, and let beats push out new shoots from old wood.
+    // Keep something growing, and let hits push out new shoots from old wood.
     const int wanted = 3 + int(9.f * level_ * react + 4.f * steady);
     for (int i = int(tips_.size()); i < wanted; ++i) sprout(p, uniform() < 0.35f);
     if (hit) {
-        const int shoots = int(std::round(p.branching * react * m.beat * 3.f));
+        const int shoots = int(std::round(p.branching * react * m.pulse * 3.f));
         for (int i = 0; i < shoots; ++i) sprout(p, uniform() < 0.25f);
-        const float chance = std::min(0.5f, 0.12f * p.branching * react * m.beat);
+        const float chance = std::min(0.5f, 0.12f * p.branching * react * m.pulse);
         for (size_t i = 0, n = tips_.size(); i < n; ++i)
             if (uniform() < chance) split(i);
     }
@@ -166,7 +166,7 @@ void BranchGrower::step(float dt, const Params& p, const Music& m) {
 
     // Fine threads strung between neighbouring branches, mostly by highs and hits.
     if (nodes_.size() > 20) {
-        const float rate = (4.f * steady + react * (50.f * treble_ + 140.f * kick_)) * dt;
+        const float rate = (4.f * steady + react * (50.f * shimmer_ + 140.f * surge_)) * dt;
         int count = int(rate) + (uniform() < rate - std::floor(rate) ? 1 : 0);
         while (count-- > 0) {
             const Node& a = nodes_[size_t(uniform() * float(nodes_.size()))];

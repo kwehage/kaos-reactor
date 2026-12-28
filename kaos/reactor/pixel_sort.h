@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kaos/reactor/depth_input.h"
 #include "kaos/reactor/effect_params.h"
 
 #include <QRectF>
@@ -20,8 +21,8 @@ namespace kaos::reactor {
 
 // Pixel sorting: along every row (or column), runs of pixels whose brightness, hue or
 // saturation lies in a range are sorted by it, so they streak into smooth ramps while
-// the rest of the picture stays put. The bass and beats widen the range and lengthen
-// the runs; every beat breaks them up anew. Needs compute shaders; without them the
+// the rest of the picture stays put. The Swell and Pulse inputs widen the range and lengthen
+// the runs; every Break hit breaks them up anew. Needs compute shaders; without them the
 // picture passes through unsorted.
 class PixelSort {
 public:
@@ -30,10 +31,11 @@ public:
         QRhiTexture* background;   // shows through where `scene` is transparent
         QRectF       region;       // part of `scene` that is the picture (uv)
         QSize        size;
+        DepthInput   depth;        // for the Depth key
     };
     struct Music {
-        float bass{0.f}, beat{0.f};   // envelopes, 0-1
-        int   beat_count{0};
+        float swell{0.f}, pulse{0.f};   // 0-1: a level and a hit envelope
+        int   breaks{0};             // Break hits so far
     };
 
     void render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
@@ -53,13 +55,15 @@ private:
         float range[4];
         float lines[4];
         float look[4];
+        float depth_xf[4];
+        float depth_xf2[4];
     };
-    static_assert(sizeof(Ubo) == 64);
+    static_assert(sizeof(Ubo) == 96);
 
     void init_frame(const Frame& frame, const QSize& work);
 
     QRhi*                       rhi_{nullptr};
-    quint64                     scene_id_{0}, background_id_{0};
+    quint64                     scene_id_{0}, background_id_{0}, depth_id_{0};
     QSize                       size_{}, work_size_{};
     QRhiSampler*                sampler_{nullptr};
     QRhiSampler*                nearest_{nullptr};

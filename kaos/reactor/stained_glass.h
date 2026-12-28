@@ -28,7 +28,7 @@ namespace kaos::reactor {
 // looks up the pane its light crossed and the smoke that shadows it.
 class StainedGlass {
 public:
-    struct Audio { float rms, bass, mid, treble, beat_env; };
+    struct Audio { float loudness, swell, shimmer, pulse; };   // levels and a hit envelope
 
     struct Frame {
         QRhiTexture* scene;      // the 2D frame so far
@@ -72,7 +72,7 @@ private:
     QRhi*  rhi_{nullptr};
     bool   needs_reset_{true};
     float  time_{0.f};
-    float  rms_{0.f}, bass_{0.f}, high_{0.f};   // smoothed audio
+    float  loud_{0.f}, swell_{0.f}, shimmer_{0.f};   // smoothed audio
     int    frame_index_{0};
 
     // Smoke

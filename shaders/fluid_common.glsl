@@ -17,7 +17,7 @@ layout(std140, binding = 0) uniform ParticleComputeUBO {
     vec4  color_b;
     vec4  timing;
     vec4  speed;        // z=dt, w=elapsed
-    vec4  audio;        // x=rms, y=bass, z=beat, w=treble
+    vec4  audio;        // x=loudness, y=swell, z=pulse, w=shimmer
     vec4  field;        // x=gravity scale
     vec4  camera_pos;
     uvec4 ctrl;         // z=mode, w=max_particles

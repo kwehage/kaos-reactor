@@ -78,6 +78,12 @@ void ReorderableEffectList::add_panel(QWidget* panel, int effect_index) {
     }
 }
 
+QWidget* ReorderableEffectList::panel_for(int effect_index) const {
+    QWidget* w = wrapper_for(effect_index);
+    if (!w || !w->layout() || w->layout()->count() == 0) return nullptr;
+    return w->layout()->itemAt(0)->widget();
+}
+
 std::vector<int> ReorderableEffectList::order() const {
     std::vector<int> result;
     for (int i = 0; i < layout_->count(); i++) {

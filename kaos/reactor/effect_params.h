@@ -1,6 +1,9 @@
 #pragma once
 
+#include "kaos/reactor/audio_pick.h"
+
 #include <cstddef>
+#include <iterator>
 
 namespace kaos::reactor {
 
@@ -51,12 +54,14 @@ enum EffectIndex : int {
     FX_LUT,
     FX_MASK_GLOW,
     FX_SLICES,
+    FX_DEPTH_FOG,
+    FX_DEPTH_PARALLAX,
     FX_COUNT
 };
 
 // Slots in EffectUBO::effect_order (the count plus one per effect) and in the
 // per-effect compositing arrays.
-inline constexpr int kMaxEffectOrder = 48;
+inline constexpr int kMaxEffectOrder = 52;
 inline constexpr int kMaskCount      = 3;
 inline constexpr int kGradientStops  = 8;
 
@@ -98,7 +103,7 @@ struct MaskParams {
     float noise{0.4f};       // portal: how far the noise deforms the edge
     float noise_scale{0.4f}; // portal: size of the noise lobes (high = finer)
     float speed{0.3f};       // portal: how fast the noise flows
-    float react{0.5f};       // how much the bass swells the shape and beats pulse it
+    float react{0.5f};       // how much the music swells the shape and pulses it (Swell, Pulse)
     float luma_lo{0.55f};    // luminance key range
     float luma_hi{1.f};
     float glow{0.6f};        // Mask Glow: halo strength
@@ -121,7 +126,7 @@ struct LayerParams {
     float rotate{0.f};      // degrees
     float spin{0.f};        // degrees per second
     float opacity{1.f};
-    float react{0.f};       // how much the bass and beats pulse its opacity and size
+    float react{0.f};       // how much the music pulses its opacity and size (Swell, Pulse)
     float blend{0.f};       // BlendMode
     float mask{0.f};        // 0 none, 1..kMaskCount
     float mask_invert{0.f};
@@ -130,6 +135,28 @@ struct LayerParams {
     float angle{0.f};       // runtime: rotate + integrated spin, radians
     float fade{1.f};        // runtime: the clip's fade in and out
 };
+
+// Slots of EffectParams::audio_picks: one row per effect (indexed by effect id for the
+// image.frag effects), then the masks, layers and the effects that run on their own.
+inline constexpr int kAudioMask0      = kMaxEffectOrder;                 // 3 masks
+inline constexpr int kAudioLayer0     = kAudioMask0 + kMaskCount;        // 2 layers
+inline constexpr int kAudioShaderRows = kAudioLayer0 + kOverlayLayers;   // rows in EffectUBO
+inline constexpr int kAudioDatamosh   = kAudioShaderRows;
+inline constexpr int kAudioPixelSort  = kAudioDatamosh + 1;
+inline constexpr int kAudioSlitScan   = kAudioDatamosh + 2;
+inline constexpr int kAudioGlass      = kAudioDatamosh + 3;
+inline constexpr int kAudioWatercolor = kAudioDatamosh + 4;
+inline constexpr int kAudioHud        = kAudioDatamosh + 5;
+inline constexpr int kAudioSplats     = kAudioDatamosh + 6;
+inline constexpr int kAudioScene      = kAudioDatamosh + 7;   // 3D effects and camera shake
+inline constexpr int kAudioShuffle    = kAudioDatamosh + 8;   // media shuffle
+inline constexpr int kAudioSpin       = kAudioDatamosh + 9;   // the pace of every spin and flow
+inline constexpr int kAudioParticles  = kAudioDatamosh + 10;  // defaults of each particle system
+inline constexpr int kAudioDof        = kAudioDatamosh + 11;  // Depth of Field
+inline constexpr int kAudioRows       = kAudioDatamosh + 12;
+static_assert(kAudioRows <= 80, "audio rows");
+static_assert(FX_COUNT <= kMaxEffectOrder, "effect ids must fit the shader audio rows");
+
 
 // These occupy a slot in the effect order but are separate stages, not part of
 // image.frag: the order is split around them (see PreviewWidget::finish_scene).
@@ -140,8 +167,21 @@ inline constexpr int FX_WATERCOLOR    = 1002;
 inline constexpr int FX_DATAMOSH      = 1003;
 inline constexpr int FX_PIXEL_SORT    = 1004;
 inline constexpr int FX_SLIT_SCAN     = 1005;
+inline constexpr int FX_DEPTH_OF_FIELD = 1006;
 inline constexpr int kStageEffects[]  = {FX_WATERCOLOR, FX_DATAMOSH, FX_PIXEL_SORT, FX_SLIT_SCAN,
-                                         FX_STAINED_GLASS, FX_AMP_SHAKE};
+                                         FX_STAINED_GLASS, FX_AMP_SHAKE, FX_DEPTH_OF_FIELD};
+inline constexpr int kStageCount      = int(std::size(kStageEffects));
+
+// Rows of the per-effect compositing (EffectParams::fx_mask, ...): the image.frag
+// effects by id, then the stage effects in kStageEffects order, then the 3D scene.
+inline constexpr int kCompScene = kMaxEffectOrder + kStageCount;
+inline constexpr int kCompRows  = kCompScene + 1;
+inline constexpr int CompRow(int fx) {
+    if (fx >= 0 && fx < kMaxEffectOrder) return fx;
+    for (int i = 0; i < kStageCount; ++i)
+        if (kStageEffects[i] == fx) return kMaxEffectOrder + i;
+    return -1;
+}
 
 inline constexpr bool is_uv_warp(int fx) {
     return fx == FX_WAVE || fx == FX_DISPLACEMENT || fx == FX_PERLIN ||
@@ -149,14 +189,14 @@ inline constexpr bool is_uv_warp(int fx) {
            fx == FX_KALEIDOSCOPE || fx == FX_PIXELATE || fx == FX_ZOOM ||
            fx == FX_TWIST || fx == FX_SHATTER || fx == FX_MIRROR ||
            fx == FX_TUNNEL || fx == FX_JULIA || fx == FX_BURNING_SHIP ||
-           fx == FX_NEWTON || fx == FX_SLICES;
+           fx == FX_NEWTON || fx == FX_SLICES || fx == FX_DEPTH_PARALLAX;
 }
 
 inline constexpr int kDefaultWarpOrder[] = {
     FX_JULIA, FX_BURNING_SHIP, FX_NEWTON,
     FX_BARREL, FX_ZOOM, FX_WAVE, FX_DISPLACEMENT, FX_PERLIN, FX_RIPPLE, FX_POLAR,
     FX_TWIST, FX_SHATTER, FX_MIRROR, FX_TUNNEL,
-    FX_PIXELATE, FX_KALEIDOSCOPE, FX_SLICES,
+    FX_PIXELATE, FX_KALEIDOSCOPE, FX_SLICES, FX_DEPTH_PARALLAX,
 };
 
 inline constexpr int kDefaultColorOrder[] = {
@@ -165,11 +205,13 @@ inline constexpr int kDefaultColorOrder[] = {
     FX_INVERT, FX_GREYSCALE,
     FX_DUOTONE, FX_CHANNEL_SWAP, FX_GLOW, FX_EDGE_GLOW, FX_EMBOSS,
     FX_MORPH, FX_VORONOI, FX_SCANLINES, FX_VIGNETTE, FX_FILM_GRAIN,
-    FX_GRADIENT_MAP, FX_LUT, FX_MASK_GLOW,
+    FX_GRADIENT_MAP, FX_LUT, FX_MASK_GLOW, FX_DEPTH_FOG,
     FX_TRAILS,
 };
 
 struct EffectParams {
+    EffectParams();   // the audio picks from kAudioRoles (audio_bands.cc)
+
     float zoom_intensity{0.0f};
     float wave_intensity{0.0f};
     float hue_shift_intensity{0.0f};
@@ -261,9 +303,7 @@ struct EffectParams {
     float tv_intensity{0.0f};
     float tv_feedback{0.0f};
     float tv_reactivity{0.75f};  // 0 = constant interference → 1 = clean when silent, worst when loud
-    float tv_beat{0.7f};         // 0 = beats ignored → 1 = heavy reception loss on every beat
-    float beat_env{0.f};      // runtime: 1 on a beat, decays; set per frame by App
-    float splat_scatter_env{0.f};  // runtime: slower beat envelope for the splat scatter
+    float tv_hit{0.7f};          // 0 = hits ignored → 1 = heavy reception loss on every hit
 
     float hypno_intensity{0.0f};
     float hypno_feedback{0.0f};
@@ -272,12 +312,10 @@ struct EffectParams {
     float hypno_twist{0.5f};     // 0 loose → 1 tightly wound
     float hypno_speed{0.4f};     // CPU-only: [-1,1] spin rate (sign = direction)
     float hypno_phase{0.f};      // runtime: integrated spin in turns, mod 4
-    float hypno_pulse{0.7f};     // 0 = no beat pulse → 1 = big expanding throb per beat
-    float hypno_decay{0.12f};    // CPU-only: beat pulse decay time constant, seconds
-    float hypno_beat_env{0.f};   // runtime: beat envelope using hypno_decay
+    float hypno_pulse{0.7f};     // 0 = no pulse → 1 = big expanding throb per hit
+    float hypno_decay{0.12f};    // CPU-only: pulse decay time constant, seconds
 
-    float tv_decay{0.12f};       // CPU-only: Bad TV beat-hit decay time constant, seconds
-    float tv_beat_env{0.f};      // runtime: beat envelope using tv_decay
+    float tv_decay{0.12f};       // CPU-only: Bad TV hit decay time constant, seconds
 
     float rings_intensity{0.0f};
     float rings_feedback{0.0f};
@@ -289,7 +327,6 @@ struct EffectParams {
     float rings_phase{0.f};      // runtime: integrated orbit in turns (unwrapped)
     float rings_pulse{0.6f};
     float rings_decay{0.15f};    // CPU-only: pulse decay time constant, seconds
-    float rings_beat_env{0.f};   // runtime: beat envelope using rings_decay
     float rings_seed{0.f};       // re-rolls the per-ring random axes
 
     float checker_intensity{0.0f};
@@ -304,7 +341,6 @@ struct EffectParams {
     float checker_phase{0.f};      // runtime: integrated travel (unwrapped)
     float checker_pulse{0.7f};
     float checker_decay{0.12f};    // CPU-only: pulse decay time constant, seconds
-    float checker_beat_env{0.f};   // runtime: beat envelope using checker_decay
 
     float melt_intensity{0.0f};
     float melt_feedback{0.0f};
@@ -351,13 +387,13 @@ struct EffectParams {
     float shake_ripple{0.35f};      // 0 whole picture moves as one -> 1 many bends
     float shake_blur{0.25f};
     float shake_angle{30.f};        // degrees, 0 = sideways, 90 = up and down
-    float shake_resonance{0.5f};    // 0 follows all bass -> 1 rings on certain notes
+    float shake_resonance{0.5f};    // 0 follows all the low end -> 1 rings on certain notes
 
     // Watercolor stage (see watercolor.h; not part of EffectUBO).
     float paint_brush{0.35f};
     float paint_wetness{0.7f};
     float paint_follow{0.35f};      // how fast the paint catches up with the picture
-    float paint_blooms{0.5f};       // colour carried by the drops on the beat
+    float paint_blooms{0.5f};       // colour carried by the drops on each pulse
     float paint_edges{0.4f};
     float paint_paper{0.15f};
     float paint_pigment{1.f};
@@ -366,9 +402,7 @@ struct EffectParams {
 
     // Datamosh stage (see datamosh.h; not part of EffectUBO).
     float mosh_mode{0.f};           // 0 I-frame drop, 1 P-frame hold, 2 both
-    float mosh_trigger{0.f};        // 0 beats, 1 onsets, 2 beats and onsets, 3 media cuts only,
-                                    // 4 hits, 5 kicks, 6 chugs
-    float mosh_accent{0.f};         // what lurches the vectors: 0 beats, 1 kicks, 2 chugs, 3 kicks and chugs
+    // What triggers a mosh, lurches the vectors and so on: the Datamosh audio picks.
     float mosh_style{0.f};          // 0 melt, 1 pull, 2 bloom wipe, 3 block reveal, 4 glitch cut, 5 random
     float mosh_cuts{1.f};           // 1 = cuts between media items are moshed transitions
     float mosh_chance{0.7f};        // share of triggers that drop / hold
@@ -382,34 +416,25 @@ struct EffectParams {
     float mosh_reveal{0.5f};        // share of the episode spent bringing the picture back
     float mosh_sustain{0.3f};       // loud passages hold the mosh
     float mosh_react{0.6f};
-    float mosh_length_mode{1.f};    // 0 Hold seconds, 1 a number of beats
-    float mosh_beats{4.f};          // beats a mosh lasts (beat length mode)
-    float mosh_bar{1.f};            // 1 = the clean keyframe waits for the next bar
-    float mosh_kick{0.7f};          // each beat lurches the vectors
-    float mosh_snare{0.5f};         // onsets jitter the blocks and flash the residual
-    float mosh_beat_id{-1.f};       // runtime: analysis frame of the last beat
-    float mosh_onset_id{-1.f};      // runtime: analysis frame of the last onset
+    float mosh_length_mode{1.f};    // 0 Hold seconds, 1 a number of Tempo hits
+    float mosh_hits{4.f};           // Tempo hits a mosh lasts (hit length mode)
+    float mosh_bar{1.f};            // 1 = the clean keyframe waits for the next bar (4 hits)
+    float mosh_surge{0.7f};         // Motion Surge: each hit lurches the vectors
+    float mosh_jitter{0.5f};        // Block Jitter: hits jitter the blocks and flash the residual
     float mosh_frame{0.f};          // runtime: analysis frame now
     float mosh_fps{60.f};           // runtime: analysis frames per second
-    float mosh_beat_count{0.f};     // runtime: beats up to now
-    float mosh_beat_period{0.5f};   // runtime: seconds between the last two beats
-    float mosh_onset_strength{0.f}; // runtime: spectral flux of the last onset
-    float mosh_kick_id{-1.f};       // runtime: analysis frames of the last kick, chug and hit
-    float mosh_chug_id{-1.f};
-    float mosh_hit_id{-1.f};
-    float mosh_kick_strength{0.f};
-    float mosh_chug_strength{0.f};
 
     // Masks and per-effect compositing. fx_mask: 0 = no mask, 1..kMaskCount =
     // that mask; the effect is then applied only inside it (outside with
     // fx_mask_invert), blended over the picture with fx_blend (BlendMode) at
-    // fx_opacity. Indexed by effect id.
+    // fx_opacity. Indexed by CompRow(effect id): the stage effects and the 3D scene
+    // have rows after the image.frag effects.
     MaskParams masks[kMaskCount]{};
     float mask_view{0.f};   // 1..kMaskCount: show that mask over the picture (for setting it up); kMaskCount + 1: all of them
-    float fx_mask[kMaxEffectOrder]{};
-    float fx_mask_invert[kMaxEffectOrder]{};
-    float fx_blend[kMaxEffectOrder]{};
-    float fx_opacity[kMaxEffectOrder]{};   // 0 = fully applied (stored as 1 - opacity)
+    float fx_mask[kCompRows]{};
+    float fx_mask_invert[kCompRows]{};
+    float fx_blend[kCompRows]{};
+    float fx_opacity[kCompRows]{};   // 0 = fully applied (stored as 1 - opacity)
 
     // Gradient map: luminance (or distance from a mask edge) looked up in a
     // multi-stop gradient. Stops are r, g, b, position.
@@ -420,7 +445,7 @@ struct EffectParams {
     float grad_luma{0.3f};       // with a mask source: how much the picture's luminance adds
     float grad_cycle_speed{0.f}; // how fast the gradient scrolls through the picture
     float grad_cycle{0.f};       // runtime: scroll phase (integrated with the music)
-    float grad_react{0.5f};      // beats push the gradient along, bass heats it
+    float grad_react{0.5f};      // Pulse pushes the gradient along, Heat heats it
     float grad_stop_count{2.f};
     float grad_stops[kGradientStops][4]{{0.f, 0.f, 0.f, 0.f}, {1.f, 1.f, 1.f, 1.f}};
 
@@ -435,13 +460,13 @@ struct EffectParams {
 
     LayerParams layers[kOverlayLayers]{};
 
-    // Strip Offset: the frame cut into strips that slide sideways on the beat.
+    // Strip Offset: the frame cut into strips that slide sideways on each hit.
     float slice_intensity{0.f};
     float slice_feedback{0.f};
     float slice_count{0.3f};       // 4 to 64 strips
     float slice_direction{0.f};    // 0 horizontal strips, 1 vertical
     float slice_react{0.7f};
-    float slice_seed{0.f};         // runtime: the beat count, so strips move anew each beat
+    float slice_seed{0.f};         // runtime: the Step hit count, so strips move anew each hit
 
     // Pixel Sort (a stage effect).
     float sort_amount{1.f};
@@ -461,6 +486,35 @@ struct EffectParams {
     float scan_react{0.5f};
     float scan_waves{0.3f};
 
+    // Depth Fog: fog that thickens with the depth (Model Depth, or the luma stand-in).
+    float fog_intensity{0.f};
+    float fog_feedback{0.f};
+    float fog_density{0.5f};
+    float fog_start{0.3f};         // depth where the fog begins (0 near, 1 far)
+    float fog_end{1.f};            // depth where it is thickest
+    float fog_color[3]{0.72f, 0.76f, 0.82f};
+    float fog_height{0.f};         // 0 even, 1 lying low in the frame
+    float fog_source{0.f};         // 0 Model Depth, 1 Luma Depth
+    float fog_react{0.6f};
+
+    // Depth Parallax (a warp): the picture displaced by depth as a camera moves.
+    float par_intensity{0.f};
+    float par_feedback{0.f};
+    float par_motion{0.f};         // 0 push in, 1 orbit, 2 sway
+    float par_speed{0.3f};         // cycles of the move: up to one every 2 s
+    float par_source{0.f};         // 0 Model Depth, 1 Luma Depth
+    float par_react{0.6f};
+    float par_edges{1.f};          // 0 stretch the edge, 1 zoom in to keep it covered
+    float par_phase{0.f};          // runtime: the move's phase, integrated over time
+
+    // Depth of Field (a stage effect).
+    float dof_focus{0.2f};         // depth in focus (0 near, 1 far)
+    float dof_aperture{0.5f};      // blur: up to 3.5% of the height
+    float dof_bias{0.f};           // -1 blur the near side less ... 1 the far side less
+    float dof_source{0.f};         // 0 Model Depth, 1 Luma Depth
+    float dof_react{0.8f};         // how far the Rack input pulls the focus
+    float dof_rack{0.9f};          // depth the focus racks to on the Rack input
+
     // HUD overlay (drawn over everything; see Hud).
     float hud_opacity{0.85f};
     float hud_size{0.3f};          // text size
@@ -468,21 +522,19 @@ struct EffectParams {
     float hud_y{0.14f};
     float hud_typing{0.4f};        // typing speed
     float hud_flicker{0.3f};
-    float hud_react{0.5f};         // how much beats flash it and hits glitch it
+    float hud_react{0.5f};         // how much Pulse flashes and glitches it
     float hud_grid{0.f};           // 0 = "+" marks in the corners only, up to a dense grid
+
+    // Audio inputs: per row (an effect, mask, layer, ...; see kAudioRoles) the source each
+    // input reacts to, and at run time its value at the playhead (EvaluateAudio).
+    AudioPick  audio_picks[kAudioRows][kAudioSlots];
+    AudioValue audio[kAudioRows][kAudioSlots]{};
+    const AudioValue& a(int row, int slot) const { return audio[row][slot]; }
 };
 
 // Mirror of the GLSL std140 UBO in image.frag — layout must match exactly.
 struct EffectUBO {
-    float rms{0.f};
-    float bass{0.f};
-    float mid{0.f};
-    float treble{0.f};
-    float spectral_centroid{0.f};
-    float spectral_flux{0.f};
     float time{0.f};
-    float beat{0.f};
-    float onset{0.f};
     float zoom_intensity{0.f};
     float wave_intensity{0.f};
     float hue_shift_intensity{0.f};
@@ -588,8 +640,8 @@ struct EffectUBO {
     float voronoi_mode{0.f};
     float voronoi_edge{0.f};
     float voronoi_motion{0.5f};
-    float tv_beat{0.7f};      // Bad TV: extra interference burst per beat
-    float beat_env{0.f};   // decaying envelope since the last beat (CPU-computed)
+    float tv_hit{0.7f};       // Bad TV: extra interference burst per hit
+    float _pad_a{0.f};
     // Invert + greyscale colour effects (8 floats = 2 vec4s, keeps effect_order aligned).
     float invert_intensity{0.f};
     float invert_feedback{0.f};
@@ -603,8 +655,8 @@ struct EffectUBO {
     float hypno_twist{0.5f};
     float hypno_phase{0.f};
     float hypno_pulse{0.7f};
-    float hypno_beat_env{0.f};   // like beat_env but with the Hypnosis panel's own decay
-    float tv_beat_env{0.f};
+    float _pad_b{0.f};
+    float _pad_c{0.f};
     float rings_intensity{0.f};
     float rings_feedback{0.f};
     // Hypno rings (8 floats = 2 vec4s).
@@ -614,7 +666,7 @@ struct EffectUBO {
     float rings_drift{0.3f};
     float rings_phase{0.f};
     float rings_pulse{0.6f};
-    float rings_beat_env{0.f};
+    float _pad_d{0.f};
     float rings_seed{0.f};
     // Checker tunnel (12 floats = 3 vec4s).
     float checker_intensity{0.f};
@@ -627,7 +679,7 @@ struct EffectUBO {
     float checker_fog{0.5f};
     float checker_phase{0.f};
     float checker_pulse{0.7f};
-    float checker_beat_env{0.f};
+    float _pad_e{0.f};
     float source_dim{0.f};  // fade of the source images toward black (0 = none, 1 = black)
     // Pixel melt (8 floats = 2 vec4s).
     float melt_intensity{0.f};
@@ -670,9 +722,23 @@ struct EffectUBO {
     float layer_ext[kOverlayLayers][4]{};
     float slice_cfg[4]{};    // Strip Offset intensity, count, direction, seed
     float slice_cfg2[4]{};   // react, feedback, _, _
-    float depth_cfg[4]{};    // Model Depth map present, _, _, _
+    float depth_cfg[4]{};    // Model Depth map present, frame pass, _, _
+    float depth_xf[4]{};     // depth map framing: aspect ratio, pan x, pan y, zoom
+    float depth_xf2[4]{};    // main pass cinematic zoom, pan x, pan y; viewport ratio
+    float stage_cfg[4]{};    // pass mode: 0 effects, 1 stage composite, 2 Depth of Field
+    float stage_comp[4]{};   // the stage's mask, invert, blend, 1 - opacity
+    float fog_cfg[4]{};      // Depth Fog intensity, density, start, end
+    float fog_cfg2[4]{};     // colour rgb, height falloff
+    float fog_cfg3[4]{};     // source, react, feedback, _
+    float par_cfg[4]{};      // Depth Parallax intensity, motion, phase, source
+    float par_cfg2[4]{};     // react, feedback, edges, _
+    float dof_cfg[4]{};      // Depth of Field focus, aperture, bias, source
+    float dof_cfg2[4]{};     // react, rack target, rack input, _
+    // The first four audio inputs of each shader row (effect id, then the masks and
+    // layers): AudioValue::value of EffectParams::audio.
+    float fx_audio[kAudioShaderRows][4]{};
 };
-static_assert(sizeof(EffectUBO) == 2176, "EffectUBO size must match GLSL std140 layout");
+static_assert(sizeof(EffectUBO) == 2176 - 32 + 16 + 16 * 4 + 16 * 11 + 16 * kAudioShaderRows, "EffectUBO size must match GLSL std140 layout");
 static_assert(1 + FX_COUNT <= kMaxEffectOrder, "effect_order too small for FX_COUNT");
 
 } // namespace kaos::reactor

@@ -18,6 +18,8 @@
 #include "kaos/reactor/stained_glass_params.h"
 
 #include <QFutureWatcher>
+#include <QJsonObject>
+#include <QJsonValue>
 #include <QElapsedTimer>
 #include <QMainWindow>
 #include <QStringList>
@@ -33,13 +35,16 @@
 QT_FORWARD_DECLARE_CLASS(QAudioOutput)
 QT_FORWARD_DECLARE_CLASS(QButtonGroup)
 QT_FORWARD_DECLARE_CLASS(QComboBox)
+QT_FORWARD_DECLARE_CLASS(QDialog)
 QT_FORWARD_DECLARE_CLASS(QDoubleSpinBox)
 QT_FORWARD_DECLARE_CLASS(QFrame)
 QT_FORWARD_DECLARE_CLASS(QLabel)
 QT_FORWARD_DECLARE_CLASS(QLineEdit)
 QT_FORWARD_DECLARE_CLASS(QPlainTextEdit)
 QT_FORWARD_DECLARE_CLASS(QNetworkAccessManager)
+QT_FORWARD_DECLARE_CLASS(QProgressBar)
 QT_FORWARD_DECLARE_CLASS(QProgressDialog)
+QT_FORWARD_DECLARE_CLASS(QRadioButton)
 QT_FORWARD_DECLARE_CLASS(QSpinBox)
 QT_FORWARD_DECLARE_CLASS(QListWidget)
 QT_FORWARD_DECLARE_CLASS(QListWidgetItem)
@@ -52,6 +57,7 @@ QT_FORWARD_DECLARE_CLASS(QSlider)
 QT_FORWARD_DECLARE_CLASS(QTimer)
 QT_FORWARD_DECLARE_CLASS(QVideoFrame)
 QT_FORWARD_DECLARE_CLASS(QVideoSink)
+QT_FORWARD_DECLARE_CLASS(QVBoxLayout)
 QT_FORWARD_DECLARE_CLASS(QWidget)
 
 namespace kaos::reactor {
@@ -112,6 +118,8 @@ private:
     void start_model_depth();
     void choose_onnx_runtime();
     bool model_depth_in_use() const;
+    void depth_users_changed();
+    void show_model_depth(const QString& media_path, bool is_video, double frame_ms);
     // Shows the depth of the picture on screen: `media_path` (empty: none), at the
     // video frame starting at `frame_ms`.
     void update_model_depth(const QString& media_path, bool is_video, double frame_ms);
@@ -292,16 +300,13 @@ private:
     bool   ensure_video_loaded(const QString& path);  // true if the source changed
     void   try_apply_shuffle_seek();  // apply pending random offset once seekable
     float  media_current_t() const;
-    float  beat_envelope(float t_seconds, float decay_s = 0.12f) const;  // 1 at a beat, exp decay
-    enum class MusicEvent { kBeat, kOnset, kKick, kChug, kHit };
-    int    last_event_frame(float t_seconds, MusicEvent kind) const;  // analysis frame of the last one, -1 none
     void   set_mosh_timing(EffectParams& p, float t_seconds) const;
     int    media_library_count() const;
 
     // ── Shuffle mode ────────────────────────────────────────────────────────
     // When enabled, the media timeline is bypassed: the preview randomly jumps
     // to a different staged asset (videos start at a random offset) whenever a
-    // qualifying beat is detected or a timeout elapses. Both sliders are
+    // qualifying hit is detected or a timeout elapses. Both sliders are
     // automatable via the standard auto_3d_entries_ lanes.
     QCheckBox* shuffle_enabled_cb_{nullptr};
     QCheckBox* shuffle_random_cb_{nullptr};
@@ -317,8 +322,8 @@ private:
 
     bool  shuffle_enabled_{false};
     bool  shuffle_random_{true};       // true = random pick; false = sequential (list order)
-    float shuffle_sensitivity_{0.5f};  // [0,1] beat-onset trigger threshold (0 = never)
-    float shuffle_min_time_{0.5f};     // [0,1] hold/timeout: 1 = beats only, 0 = 0.1s
+    float shuffle_sensitivity_{0.5f};  // [0,1] Switch Level threshold (0 = never)
+    float shuffle_min_time_{0.5f};     // [0,1] hold/timeout: 1 = hits only, 0 = 0.1s
     float shuffle_offset_amt_{1.0f};   // [0,1] scales the random video start offset (0 = from start)
 
     int      shuffle_shown_idx_{-1};        // library row currently displayed
@@ -326,7 +331,7 @@ private:
     bool     shuffle_video_needs_seek_{false}; // pending offset seek once a new clip loads
     float    shuffle_last_change_t_{-1e9f}; // seconds; when the current asset was picked
     float    shuffle_prev_t_{-1e9f};        // last t (seek detection)
-    bool     shuffle_prev_beat_{false};     // rising-edge latch for beat trigger
+    bool     shuffle_prev_hot_{false};     // rising-edge latch for the switch trigger
     unsigned shuffle_rng_{0x9e3779b9u};
 
     // Speed + glitch. Each row is an automatable [0,1] slider.
@@ -523,13 +528,28 @@ private:
     QCheckBox* slit_scan_enabled_cb_{nullptr};
     QComboBox* scan_mode_combo_{nullptr};
     QComboBox* scan_order_combo_{nullptr};
+    // Depth effects.
+    QComboBox*   fog_source_combo_{nullptr};
+    QPushButton* fog_color_btn_{nullptr};
+    QComboBox*   par_motion_combo_{nullptr};
+    QComboBox*   par_source_combo_{nullptr};
+    QComboBox*   par_edges_combo_{nullptr};
+    QCheckBox*   dof_enabled_cb_{nullptr};
+    QComboBox*   dof_source_combo_{nullptr};
+    QPushButton* dof_pick_btn_{nullptr};
+    // "Compute Model Depth first", shown while its effect wants Model Depth and the
+    // picture has none.
+    struct DepthNote { QLabel* label; QComboBox* source; int model_index; };
+    void add_depth_note(QVBoxLayout* into, QComboBox* combo, int model_index,
+                        const char* more = nullptr);
+    std::vector<DepthNote> depth_notes_;
+    void refresh_depth_notes();
+    void set_fog_color(const QColor& c);
     QComboBox* slice_dir_combo_{nullptr};
     QComboBox* mosh_mode_combo_{nullptr};
-    QComboBox* mosh_trigger_combo_{nullptr};
-    QComboBox* mosh_style_combo_{nullptr};
+    QComboBox* mosh_return_combo_{nullptr};   // Snap, then the reveal styles
     QCheckBox* mosh_cuts_cb_{nullptr};
     QComboBox* mosh_length_combo_{nullptr};
-    QComboBox* mosh_accent_combo_{nullptr};
 
     // Masks, per-effect compositing, Gradient Map, LUT, Mask Glow.
     QCheckBox* masks_cb_{nullptr};
@@ -553,7 +573,13 @@ private:
     QImage                        depth_still_;
     QFutureWatcher<void>*         depth_watcher_{nullptr};
     std::atomic<bool>             depth_cancel_{false};
-    QProgressDialog*              depth_progress_{nullptr};
+    // The Model Depth dialog: what runs and how far it is, then a summary.
+    QDialog*                      depth_dialog_{nullptr};
+    QLabel*                       depth_text_{nullptr};
+    QProgressBar*                 depth_bar_{nullptr};
+    QPushButton*                  depth_cancel_btn_{nullptr};
+    QPushButton*                  depth_close_btn_{nullptr};
+    void                          ensure_depth_dialog();
     QNetworkAccessManager*        depth_net_{nullptr};
     QCheckBox* layer_cb_[kOverlayLayers]{};
     QComboBox* layer_blend_combo_[kOverlayLayers]{};
@@ -567,14 +593,44 @@ private:
     QComboBox* grad_source_combo_{nullptr};
     QComboBox* glow_mask_combo_{nullptr};
     QLabel*    lut_label_{nullptr};
-    QString    lut_path_;
+    QString    lut_path_;            // the .cube file shown, if the table came from one
+    // The table the LUT effect uses, and with a reference picture the full match it
+    // came from (Match 100%), the picture, and a small copy of it for the thumbnail.
+    std::vector<float> lut_table_;
+    int                lut_size_{0};
+    std::vector<float> lut_match_full_;
+    QString            lut_ref_path_;
+    QImage             lut_ref_image_;
+    float              lut_match_amount_{1.f};
+    QLabel*      lut_ref_thumb_{nullptr};
+    QLabel*      lut_preview_{nullptr};
+    QSlider*     lut_match_slider_{nullptr};
+    QPushButton* lut_rematch_btn_{nullptr};
+    QPushButton* lut_save_btn_{nullptr};
+    void build_lut_panel(QVBoxLayout* rows_l, QWidget* drop_target);
+    // A reference picture (or video: frames across it) to match the media to.
+    void set_lut_reference(const QString& path, bool is_video);
+    // Builds the table from the reference and the media frame showing now.
+    void rematch_lut();
+    // Pushes the table (the full match mixed by Match) and redraws the previews.
+    void apply_lut_match();
+    void clear_lut();
+    void save_lut_cube();
+    QImage current_media_frame();
+    QJsonObject lut_to_json() const;
+    void        lut_from_json(const QJsonObject& o);
     struct FxCompWidgets {
         QComboBox* mask{nullptr};
         QCheckBox* invert{nullptr};
         QComboBox* blend{nullptr};   // none for warps
         QSlider*   opacity{nullptr};
     };
-    FxCompWidgets fx_comp_widgets_[FX_COUNT]{};
+    FxCompWidgets fx_comp_widgets_[kCompRows]{};   // by CompRow
+    void add_comp_row(QVBoxLayout* into, QCheckBox* header, int row, bool warp,
+                      const char* slider_style);
+    void comp_to_json(int row, QJsonObject& o) const;
+    void comp_from_json(int row, const QJsonObject& o);
+    static const char* const kStageSetupKeys[kStageCount];
     void load_lut(const QString& path);
     // Overlay layers: their lanes, what each shows at a time, and the per-frame
     // state (fade, spin) that goes with the effect parameters.
@@ -591,9 +647,6 @@ private:
     static QStringList GradientPresetNames();
     static QString     GradientPresetStops(int preset);   // empty for Custom
     static void        ParseGradientStops(const QString& text, EffectParams& p);
-    // Reads a .cube 3D LUT: size^3 RGBA texels, red fastest. False on a bad file.
-    static bool        ReadCubeLut(const QString& path, std::vector<float>& rgba, int& size,
-                                   QString& error);
     QCheckBox* mosh_bar_cb_{nullptr};
     int        shuffle_cut_count_{0};   // shuffle jumps so far: each is a cut for Datamosh
     QComboBox* glass_type_combo_{nullptr};
@@ -628,9 +681,11 @@ private:
         std::vector<ControlPoint> pts;
     };
     mutable SpinCache          hypno_spin_, rings_spin_, checker_spin_, melt_spin_, bleed_spin_;
+    mutable SpinCache          par_spin_;   // Depth Parallax: the camera move
     mutable SpinCache          grad_spin_, mask_spin_[kMaskCount], layer_spin_[kOverlayLayers];
     mutable std::vector<float> spin_base_;   // music_rate per analysis frame
     mutable float              spin_base_dur_{-1.f};
+    mutable AudioPick          spin_picks_[2]{};   // the Spin picks spin_base_ was made with
     float spin_at(float t_seconds, SpinCache& c) const;  // turns, unwrapped
     QCheckBox* cinematic_checkbox_{nullptr};
     QCheckBox* cinematic_reverse_checkbox_{nullptr};
@@ -670,9 +725,52 @@ private:
     bool          env_active_{false};
 
     void build_ptl_body(int idx);
+
+    // ── Audio bands and the audio inputs of every effect (app_audio.cc) ──
+    // The input rows of `row` (kAudioRoles) into `rows`: Source | Signal | Amount each.
+    // `pick` gives the pick to edit (default: effect_params_.audio_picks[row][slot]),
+    // `changed` runs after an edit; inputs registered (pick unset) are reset and loaded
+    // with the project.
+    // The audio pickers of `row`; with `only_slots`, only those (in that order) and no header.
+    void add_audio_inputs(QVBoxLayout* rows, int row,
+                          std::function<AudioPick*(int slot)> pick = {},
+                          std::function<void()> changed = {}, std::vector<int> only_slots = {});
+    void sync_audio_inputs();                   // widgets from effect_params_.audio_picks
+    void build_audio_bands_section(QVBoxLayout* bl);
+    void sync_audio_bands();                    // widgets from band_settings_
+    void reanalyze_audio();                     // after the bands changed
+    void on_reanalysis_done();
+    QJsonObject audio_to_json() const;          // band settings and picks
+    void        audio_from_json(const QJsonObject& o);   // missing keys: defaults
+    static QJsonObject PickToJson(const AudioPick& p);
+    static AudioPick   PickFromJson(const QJsonValue& v, const AudioPick& fallback);
+    struct AudioInputUi {
+        int        row, slot;
+        QComboBox* source;
+        QComboBox* signal;
+        QSlider*   amount;   // nullptr for triggers
+    };
+    std::vector<AudioInputUi> audio_input_uis_;
+    AudioBandSettings         band_settings_;
+    struct BandUi {
+        QSpinBox*       edges[kSpectrumBands + 1]{};
+        QSpinBox*       gap[kAudioSourceCount]{};
+        QSpinBox*       sensitivity[kAudioSourceCount]{};
+    } band_ui_;
+    QTimer*                        band_timer_{nullptr};      // re-analysis after edits settle
+    QFutureWatcher<AudioAnalysis>* band_watcher_{nullptr};
+    bool                           band_pending_{false};      // edited again while analysing
     void push_particle_effects();
     void apply_shading();
     void show_preferences();
+    // A 72 px row label: 11 px text, or 10 px when that would not fit, wrapped onto two
+    // lines when even that is too wide.
+    static void FitRowLabel(QLabel* label);
+    void build_preferences();
+    QDialog*      prefs_dialog_{nullptr};
+    QRadioButton* prefs_raster_rb_{nullptr};
+    QRadioButton* prefs_rt_rb_{nullptr};
+    QLabel*       prefs_project_label_{nullptr};
 
     ShadingMode shading_mode_{ShadingMode::Raytraced};
     bool        world_view_active_{false};

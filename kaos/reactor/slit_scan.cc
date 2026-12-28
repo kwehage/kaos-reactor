@@ -26,7 +26,7 @@ template <class T> static void DropScan(T*& p) {
 void SlitScan::start_over() {
     fresh_ = true;
     time_  = 0.f;
-    bass_  = 0.f;
+    swell_ = 0.f;
 }
 
 void SlitScan::release_frame_resources() {
@@ -97,12 +97,17 @@ void SlitScan::init_frame(const Frame& frame, const QSize& work) {
         out_bindings_->setBindings({B::sampledTexture(0, FS, out_tex_, sampler_),
                                     B::sampledTexture(1, FS, out_tex_, sampler_)});
         out_bindings_->create();
-        out_srb_ = rhi_->newShaderResourceBindings();
-        out_srb_->setBindings({B::uniformBuffer(0, FS, ubo_),
-                               B::sampledTexture(1, FS, hist_, sampler_)});
-        out_srb_->create();
-        out_pipe_ = pipeline("slit_scan_out.frag.qsb", out_srb_, out_rp_);
     }
+    // The output pass reads the depth map too, which can change on its own.
+    DropScan(out_pipe_);
+    DropScan(out_srb_);
+    depth_id_ = frame.depth.map->globalResourceId();
+    out_srb_ = rhi_->newShaderResourceBindings();
+    out_srb_->setBindings({B::uniformBuffer(0, FS, ubo_),
+                           B::sampledTexture(1, FS, hist_, sampler_),
+                           B::sampledTexture(2, FS, frame.depth.map, sampler_)});
+    out_srb_->create();
+    out_pipe_ = pipeline("slit_scan_out.frag.qsb", out_srb_, out_rp_);
 
     DropScan(import_pipe_);
     DropScan(import_srb_);
@@ -133,21 +138,22 @@ void SlitScan::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     const QSize work(std::max(1, int(std::lround(double(width_px) * scale))),
                      std::max(1, int(std::lround(double(height_px) * scale))));
     if (size_ != frame.size || work_size_ != work || scene_id_ != frame.scene->globalResourceId() ||
-        background_id_ != frame.background->globalResourceId())
+        background_id_ != frame.background->globalResourceId() ||
+        depth_id_ != frame.depth.map->globalResourceId())
         init_frame(frame, work);
 
     const bool advance = frame.dt > 0.f || fresh_;
     if (frame.dt > 0.f) {
         frame_dt_ += (std::clamp(frame.dt, 1.f / 240.f, 0.25f) - frame_dt_) * 0.1f;
         time_ += frame.dt;
-        bass_ += (music.bass - bass_) * (1.f - std::exp(-frame.dt * 8.f));
+        swell_ += (music.swell - swell_) * (1.f - std::exp(-frame.dt * 8.f));
     }
     if (advance && !fresh_) head_ = (head_ + 1) % kSlices;
 
     // How far back the far end reaches, in slices.
     const float react  = std::clamp(p.scan_react, 0.f, 1.f);
     const float delay  = std::clamp(p.scan_delay, 0.f, 1.f) * kMaxDelay
-                       * (1.f + react * (1.2f * bass_ + 0.8f * music.beat));
+                       * (1.f + react * (1.2f * swell_ + 0.8f * music.pulse));
     const float slices = std::clamp(delay / frame_dt_, 0.f, float(kSlices - 1) - 0.001f);
 
     Ubo u{};
@@ -163,10 +169,13 @@ void SlitScan::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     u.shape[1] = p.scan_reverse;
     u.shape[2] = width_px / std::max(1.f, height_px);
     u.shape[3] = time_;
-    u.music[0] = bass_;
-    u.music[1] = music.beat;
+    u.music[0] = swell_;
+    u.music[1] = music.pulse;
     u.music[2] = 1.f + 8.f * std::clamp(p.scan_waves, 0.f, 1.f);
     u.music[3] = rhi_->isYUpInNDC() ? 1.f : 0.f;
+    std::copy_n(frame.depth.xf, 4, u.depth_xf);
+    std::copy_n(frame.depth.xf2, 4, u.depth_xf2);
+    u.depth_cfg[0] = frame.depth.present ? 1.f : 0.f;
 
     auto* batch = rhi_->nextResourceUpdateBatch();
     batch->updateDynamicBuffer(ubo_, 0, sizeof(Ubo), &u);

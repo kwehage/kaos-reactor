@@ -25,7 +25,7 @@ namespace kaos::reactor {
 //   P-frame hold  one P-frame is repeated, so its vectors smear the picture further on
 //                 every frame ("bloom").
 //
-// Beats and onsets drop an I-frame or hold a P-frame; a cut between media items is
+// Hits of the picked sources drop an I-frame or hold a P-frame; a cut between media items is
 // moshed as a transition, the new picture arriving block by block. A clean keyframe
 // ends every episode.
 class Datamosh {
@@ -40,15 +40,18 @@ public:
     // Events are frame numbers of the analysis (or of the media cut), so realtime and
     // export trigger on exactly the same ones; -1 = none yet.
     struct Music {
-        float rms{0.f}, bass{0.f};
-        int   beat{-1}, onset{-1}, cut{-1};
-        int   frame{0};            // analysis frame now
+        float loudness{0.f}, push{0.f};   // levels, 0-1
+        int   trigger{-1}, trigger2{-1}, cut{-1};
+        int   frame{0};             // analysis frame now
         float fps{60.f};
-        int   beat_count{0};       // beats so far; every fourth starts a bar
-        float beat_period{0.5f};   // seconds
-        float onset_strength{0.f};
-        int   kick{-1}, chug{-1}, hit{-1};
-        float kick_strength{0.f}, chug_strength{0.f};
+        int   tempo{-1};            // the last Tempo hit
+        int   tempo_count{0};       // Tempo hits so far; every fourth starts a bar
+        float tempo_period{0.5f};   // seconds between the last two
+        int   surge{-1};            // Motion Surge hit
+        float surge_strength{0.f}, surge_period{0.5f};
+        int   slam{-1};             // Slam accent
+        int   jitter{-1};           // Block Jitter hit
+        float jitter_strength{0.f};
     };
     // What the last frame did, for tests.
     struct Debug {
@@ -96,8 +99,8 @@ private:
         bool  transition{false};
         float t{0.f};          // 0 -> 1 over the episode
         float duration{1.f};   // seconds
-        int   beats{0};        // > 0: lasts this many beats instead
-        int   start_beat{0};   // beat count when it started
+        int   hits{0};         // > 0: lasts this many Tempo hits instead
+        int   start_hit{0};    // Tempo hit count when it started
         float gain{1.f};
         int   block{16};
         float seed{0.f};
@@ -147,7 +150,7 @@ private:
     bool    armed_{false};   // events seen once, so enabling mid-song doesn't fire
     Music   last_{};
     Episode ep_{};
-    float   time_{0.f}, bass_{0.f}, rms_{0.f};
+    float   time_{0.f}, push_{0.f}, loud_{0.f};
     Debug   debug_{};
 };
 

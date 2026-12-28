@@ -42,7 +42,7 @@ void main() {
     vel.x += shear * sin(ky + tp)          * dt;
     vel.z += shear * sin(ky + tp + 1.5708) * dt;
 
-    // Beat splash: brief upward kick.
+    // Pulse splash: brief upward hit.
     vel.y += cu.audio.z * cu.fluid1.y;
 
     pred[i] = vec4(pos + vel * dt, 0.0);

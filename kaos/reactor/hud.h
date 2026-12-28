@@ -30,14 +30,15 @@ struct HudSetup {
 };
 
 struct HudMusic {
-    float rms{0.f}, bass{0.f}, mid{0.f}, treble{0.f}, beat{0.f};
-    int   beat_count{0};
+    float levels[kSpectrumBands + 1]{};   // the bands, Lows to Highs, then Full
+    float pulse{0.f};                     // the Pulse input's hit envelope
+    int   count{0};                       // Count hits so far
 };
 
 // A heads-up display over the picture: monospace text that types itself out (the
 // panel's text, kaos-reactor's own C++ source, or an invented script),
 // readouts of the time and the music, "+" marks, rules and frame corners, with
-// flicker that the beats strengthen. Drawn with QPainter in Liberation Mono (bundled,
+// flicker that the Pulse hits strengthen. Drawn with QPainter in Liberation Mono (bundled,
 // SIL Open Font License). Everything follows from the song time, so the preview and
 // exports agree.
 class Hud {
@@ -57,7 +58,7 @@ private:
                       bool glitching, const QColor& ink, const QColor& dim, float* cursor_x,
                       float* cursor_y);
     // How many characters of an endless stream are typed at song time t: the
-    // typing speed, plus a burst on every beat that Music (hud_react) sets.
+    // typing speed, plus a burst on every Count hit that Music (hud_react) sets.
     static double StreamTyped(const EffectParams& p, const HudMusic& music, double t);
 
     static QString FontFamily();

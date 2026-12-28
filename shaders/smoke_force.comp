@@ -52,11 +52,11 @@ void main() {
     u   += dt * g.phys.z * stir(pos, g.step_.y) * smoothstep(0.0, 0.25, den.r);
     u.x += (g.phys.w - u.x) * (1.0 - exp(-0.8 * dt)) * step(1e-4, abs(g.phys.w));
 
-    // A beat shoves the gas near the floor upward.
+    // A pulse shoves the gas near the floor upward.
     float fy = (pos.y + 0.5) / 0.14;
     u.y += dt * g.emit.w * exp(-fy * fy) * smoothstep(0.0, 0.3, den.r);
 
-    // Air drag, growing with speed so strong heat or beats can't blow the smoke away.
+    // Air drag, growing with speed so strong heat or pulses can't blow the smoke away.
     u /= 1.0 + dt * (0.25 + 1.6 * length(u));
     if (any(isnan(u)) || any(isinf(u))) u = vec3(0.0);   // a bad cell must not spread
     if (c.y == 0) u.y = max(u.y, 0.0);

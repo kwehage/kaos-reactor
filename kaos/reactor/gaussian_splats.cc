@@ -327,13 +327,13 @@ void GaussianSplats::prepare(QRhi* rhi, QRhiCommandBuffer* cb, QRhiRenderPassDes
         ubo.viewport[3] = far_plane;
 
         const SplatEffectParams& fx = o.fx;
-        const float loud = std::clamp(0.2f + 1.2f * audio_.rms, 0.f, 1.2f);
-        ubo.react0[0] = 1.f + fx.scale_pulse * (0.35f * audio_.bass + 0.5f * audio_.beat_env);
+        const float loud = std::clamp(0.2f + 1.2f * audio_.loudness, 0.f, 1.2f);
+        ubo.react0[0] = 1.f + fx.scale_pulse * (0.35f * audio_.swell + 0.5f * audio_.pulse);
         ubo.react0[1] = fx.opacity * (1.f + fx.opacity_react * (loud - 1.f));
         ubo.react0[2] = fx.breathing;
-        ubo.react0[3] = fx.scatter * audio_.scatter_env;
-        ubo.react1[0] = fx.color_shift * (audio_.centroid - 0.3f) * pi;
-        ubo.react1[1] = 1.f + fx.color_shift * 0.6f * audio_.beat_env;
+        ubo.react0[3] = fx.scatter * audio_.scatter;
+        ubo.react1[0] = fx.color_shift * (audio_.colour - 0.3f) * pi;
+        ubo.react1[1] = 1.f + fx.color_shift * 0.6f * audio_.pulse;
         ubo.react1[2] = c.extent;
         std::copy(bands_, bands_ + kBands, ubo.bands);
 

@@ -27,11 +27,12 @@ vec3 hsv(vec3 c) {
     return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + 1e-10)), d / (q.x + 1e-10), q.x);
 }
 
-float key_of(vec3 c) {
+float key_of(vec4 c) {
     int k = int(s.range.z + 0.5);
-    if (k == 1) return hsv(c).x;
-    if (k == 2) return hsv(c).y;
-    return dot(c, vec3(0.299, 0.587, 0.114));
+    if (k == 3) return c.a;   // Model Depth (pixel_sort_import.frag)
+    if (k == 1) return hsv(c.rgb).x;
+    if (k == 2) return hsv(c.rgb).y;
+    return dot(c.rgb, vec3(0.299, 0.587, 0.114));
 }
 
 ivec2 texel(uint line, uint x) {
@@ -50,11 +51,11 @@ void main() {
         uint flag = 1u;
         float k = 0.0;
         if (i < n) {
-            k = key_of(texelFetch(u_src, texel(line, i), 0).rgb);
+            k = key_of(texelFetch(u_src, texel(line, i), 0));
             bool in_range = k >= s.range.x && k <= s.range.y;
             bool prev_in  = false;
             if (i > 0u) {
-                float kp = key_of(texelFetch(u_src, texel(line, i - 1u), 0).rgb);
+                float kp = key_of(texelFetch(u_src, texel(line, i - 1u), 0));
                 prev_in = kp >= s.range.x && kp <= s.range.y;
             }
             float r = float(hash(i * 7919u + line * 104729u + uint(s.look.y)) & 0xffffu) / 65535.0;

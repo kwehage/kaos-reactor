@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 layout(location = 0) in  vec2 frag_uv;
 layout(location = 0) out vec4 out_color;
@@ -14,15 +15,7 @@ layout(binding = 7) uniform sampler2D u_layer1;
 layout(binding = 8) uniform sampler2D u_depth;    // Model Depth of the picture (white far)
 
 layout(std140, binding = 1) uniform UBO {
-    float rms;
-    float bass;
-    float mid;
-    float treble;
-    float spectral_centroid;
-    float spectral_flux;
     float time;
-    float beat;
-    float onset;
     float zoom_intensity;
     float wave_intensity;
     float hue_shift_intensity;
@@ -120,8 +113,8 @@ layout(std140, binding = 1) uniform UBO {
     float voronoi_mode;
     float voronoi_edge;
     float voronoi_motion;
-    float tv_beat;
-    float beat_env;
+    float tv_hit;
+    float _pad_a;
     float invert_intensity;
     float invert_feedback;
     float greyscale_intensity;
@@ -134,8 +127,8 @@ layout(std140, binding = 1) uniform UBO {
     float hypno_twist;
     float hypno_phase;
     float hypno_pulse;
-    float hypno_beat_env;
-    float tv_beat_env;
+    float _pad_b;
+    float _pad_c;
     float rings_intensity;
     float rings_feedback;
     float rings_overlay;
@@ -144,7 +137,7 @@ layout(std140, binding = 1) uniform UBO {
     float rings_drift;
     float rings_phase;
     float rings_pulse;
-    float rings_beat_env;
+    float _pad_d;
     float rings_seed;
     float checker_intensity;
     float checker_feedback;
@@ -156,7 +149,7 @@ layout(std140, binding = 1) uniform UBO {
     float checker_fog;
     float checker_phase;
     float checker_pulse;
-    float checker_beat_env;
+    float _pad_e;
     float source_dim;
     float melt_intensity;
     float melt_feedback;
@@ -174,8 +167,8 @@ layout(std140, binding = 1) uniform UBO {
     float bleed_ink;
     float bleed_phase;
     float _bleed_pad;
-    vec4 effect_order[12];
-    vec4 fx_comp[48];     // per effect id: mask slot (0 none), invert, blend mode, 1 - opacity
+    vec4 effect_order[13];
+    vec4 fx_comp[52];     // per effect id: mask slot (0 none), invert, blend mode, 1 - opacity
     vec4 masks[15];       // 5 per mask, see EffectUBO
     vec4 grad_stops[8];   // r, g, b, position
     vec4 grad_cfg;        // intensity, source, stop count, phase
@@ -187,7 +180,21 @@ layout(std140, binding = 1) uniform UBO {
     vec4 layer_ext[2];    // aspect ratio, fit, present, react
     vec4 slice_cfg;       // Strip Offset intensity, count, direction, seed
     vec4 slice_cfg2;      // react, feedback
-    vec4 depth_cfg;       // Model Depth map present
+    vec4 depth_cfg;       // Model Depth map present, frame pass (uv is the frame position)
+    vec4 depth_xf;        // how the depth map is framed: aspect ratio, pan x, pan y, zoom
+    vec4 depth_xf2;       // cinematic zoom, pan x, pan y of the main pass; its viewport ratio
+    vec4 stage_cfg;       // pass mode: 0 effects, 1 composite a stage, 2 Depth of Field, 3 Luma Depth
+    vec4 stage_comp;      // the stage's mask, invert, blend mode, 1 - opacity
+    vec4 fog_cfg;         // Depth Fog intensity, density, start, end
+    vec4 fog_cfg2;        // fog colour rgb, height falloff
+    vec4 fog_cfg3;        // depth source (0 model, 1 luma), react, feedback, _
+    vec4 par_cfg;         // Depth Parallax intensity, motion, phase, depth source
+    vec4 par_cfg2;        // react, feedback, edges (0 stretch, 1 zoom in), _
+    vec4 dof_cfg;         // Depth of Field focus, aperture, near/far bias, depth source
+    vec4 dof_cfg2;        // react, rack focus target, its audio input, _
+    // Audio inputs per effect id, then per mask and layer (EffectParams::audio; their
+    // sources are picked in each effect's panel).
+    vec4 fx_audio[57];
 } u;
 
 const int FX_WAVE         = 0;
@@ -236,9 +243,15 @@ const int FX_GRADIENT_MAP = 42;
 const int FX_LUT          = 43;
 const int FX_MASK_GLOW    = 44;
 const int FX_SLICES       = 45;
-const int FX_COUNT        = 46;
+const int FX_DEPTH_FOG    = 46;
+const int FX_DEPTH_PARALLAX = 47;
+const int FX_COUNT        = 48;
+// Audio input `slot` of effect `fx` (see kAudioRoles).
+#define FXA(fx, slot) u.fx_audio[fx][slot]
 
 const int MASK_COUNT  = 3;
+const int MASK_AUDIO  = 52;   // fx_audio rows of the masks (kAudioMask0), then the layers
+const int LAYER_AUDIO = 55;
 const int MASK_OFF    = 0;
 const int MASK_PORTAL = 1;
 const int MASK_CIRCLE = 2;
@@ -295,7 +308,8 @@ float g_layer_w[2] = float[2](0.0, 0.0);
 // and filling the frame (or showing all of itself, for fit). Transparent outside.
 vec4 sample_layer(int i, vec2 uv) {
     vec4  x  = u.layer_xf[i], e = u.layer_ext[i];
-    float z  = max(x.z, 0.01) * (1.0 + e.w * (0.12 * u.beat_env + 0.06 * u.bass));
+    vec4  au = u.fx_audio[LAYER_AUDIO + i];
+    float z  = max(x.z, 0.01) * (1.0 + e.w * (0.12 * au.y + 0.06 * au.x));
     // In frame coordinates from the top left on every backend; the layer's
     // image is uploaded unflipped, so its first row is at t.y = 0.
     vec2  p  = vec2(uv.x, u.y_up > 0.5 ? 1.0 - uv.y : uv.y);
@@ -420,12 +434,13 @@ bool mask_is_field(int shape) {
 }
 
 // Signed distance (negative inside, in frame heights) to the edge of an analytic
-// mask shape. The bass swells the shape and beats pulse it, by the mask's React.
+// mask shape. Its Swell and Pulse inputs swell and pulse it, by the mask's React.
 float mask_sd(int m, vec2 p) {
     vec4  a = u.masks[m * 5], b = u.masks[m * 5 + 1], c = u.masks[m * 5 + 2];
     int   shape = int(a.x + 0.5);
     float react = c.y;
-    float swell = 1.0 + react * (0.35 * u.bass + 0.25 * u.beat_env);
+    vec4  au    = u.fx_audio[MASK_AUDIO + m];
+    float swell = 1.0 + react * (0.35 * au.x + 0.25 * au.y);
     vec2  q = (p - a.yz) * vec2(u.viewport_ar, 1.0);
     float r = a.w * swell;
     if (shape == MASK_PORTAL) {
@@ -434,7 +449,7 @@ float mask_sd(int m, vec2 p) {
         float ang = atan(q.y, q.x);
         vec2  dir = vec2(cos(ang), sin(ang));
         float sc  = 1.0 + 6.0 * b.w;
-        float amt = b.z * (1.0 + react * u.rms);
+        float amt = b.z * (1.0 + react * au.z);
         float n1  = fbm2(dir * sc + vec2(c.x, -0.7 * c.x)) - 0.47;
         float n2  = mask_noise(q * sc * 0.8 / max(r, 0.05) + vec2(-0.6 * c.x, c.x)) - 0.5;
         // Fade the deformation out towards the centre, where the angular noise would
@@ -485,8 +500,36 @@ float luma_depth(int m, vec2 uv, float extra) {
         wsum += w;
     }
     float l  = sum / wsum;
-    float lo = c.z - 0.12 * c.y * u.beat_env, hi = max(c.w, lo + 1e-3);
+    float lo = c.z - 0.12 * c.y * u.fx_audio[MASK_AUDIO + m].y, hi = max(c.w, lo + 1e-3);
     return smoothstep(lo, hi, l);
+}
+
+// The Model Depth map at uv (0 near, 1 far), framed like the picture. In the main
+// pass uv is after the cinematic move; in a frame pass (a stage, or the effects
+// after one) it is the frame position, so the main pass's move is applied first.
+#include "depth_frame.glsl"
+float depth_map(vec2 uv) {
+    return texture(u_depth, depth_frame_uv(uv, u.depth_xf, u.depth_xf2, u.depth_cfg.y > 0.5)).r;
+}
+
+// Brightness smoothed over a wide area, as a stand-in for depth (bright far).
+float luma_depth_at(vec2 uv) {
+    vec2  a = vec2(0.06 / u.viewport_ar, 0.06);
+    float sum = luma_of(src_sample(uv).rgb), wsum = 1.0;
+    for (int i = 0; i < 12; ++i) {
+        float ang = float(i) * 2.39996;
+        float rad = sqrt((float(i) + 0.5) / 12.0);
+        sum  += luma_of(src_sample(uv + a * rad * vec2(cos(ang), sin(ang))).rgb);
+        wsum += 1.0;
+    }
+    return sum / wsum;
+}
+
+// The depth an effect uses (0 near, 1 far): the model's (source 0) or the luma
+// stand-in (1). False when the model's is asked for and there is none.
+bool have_depth(float source) { return source > 0.5 || u.depth_cfg.x > 0.5; }
+float effect_depth(float source, vec2 uv) {
+    return source > 0.5 ? luma_depth_at(uv) : depth_map(uv);
 }
 
 // Depth from the model (0 near, 1 far), framed like the picture, mapped from
@@ -494,9 +537,9 @@ float luma_depth(int m, vec2 uv, float extra) {
 float model_depth(int m, vec2 uv, float extra) {
     if (u.depth_cfg.x < 0.5) return 0.0;
     vec4  b = u.masks[m * 5 + 1], c = u.masks[m * 5 + 2];
-    float d = sample_positioned(u_depth, uv, u.image_ar, u.pan_x, u.pan_y, u.zoom_scale).r;
+    float d = depth_map(uv);
     float soft = max(b.y, 1e-3) + extra;
-    float lo = c.z - 0.12 * c.y * u.beat_env, hi = max(c.w, lo + 1e-3);
+    float lo = c.z - 0.12 * c.y * u.fx_audio[MASK_AUDIO + m].y, hi = max(c.w, lo + 1e-3);
     return smoothstep(lo - soft, hi + soft, d);
 }
 
@@ -508,7 +551,7 @@ float mask_cover(int m, vec2 p, vec3 col, vec2 uv, float extra) {
     if (shape == MASK_LUMA) {
         if (col.x < 0.0) col = src_sample(uv).rgb;
         float l  = luma_of(col);
-        float lo = c.z - 0.15 * c.y * u.beat_env, hi = c.w;   // beats open the key
+        float lo = c.z - 0.15 * c.y * u.fx_audio[MASK_AUDIO + m].y, hi = c.w;   // Pulse opens the key
         float k  = smoothstep(lo - soft, lo + soft, l);
         if (hi < 0.999) k *= 1.0 - smoothstep(hi - soft, hi + soft, l);
         return k;
@@ -549,9 +592,9 @@ bool fx_has_comp(int fx) {
     return c.x > 0.5 || c.z > 0.5 || c.w > 0.0;
 }
 
-// How much of effect fx is applied here: its opacity, times its mask's coverage.
-float fx_weight(int fx, vec2 p, vec3 col, vec2 uv) {
-    vec4  c = u.fx_comp[fx];
+// How much of an effect with compositing c (mask, invert, blend, 1 - opacity) is
+// applied here: its opacity, times its mask's coverage.
+float comp_weight(vec4 c, vec2 p, vec3 col, vec2 uv) {
     float w = 1.0 - c.w;
     int   m = int(c.x + 0.5);
     if (m >= 1 && m <= MASK_COUNT && mask_shape(m - 1) != MASK_OFF) {
@@ -561,9 +604,15 @@ float fx_weight(int fx, vec2 p, vec3 col, vec2 uv) {
     return w;
 }
 
+float fx_weight(int fx, vec2 p, vec3 col, vec2 uv) { return comp_weight(u.fx_comp[fx], p, col, uv); }
+
+vec3 comp_apply(vec4 c, vec3 pre, vec3 post, vec2 p, vec2 uv) {
+    vec3 b = blend_mode(pre, post, int(c.z + 0.5));
+    return mix(pre, b, comp_weight(c, p, pre, uv));
+}
+
 vec3 fx_composite(int fx, vec3 pre, vec3 post, vec2 p, vec2 uv) {
-    vec3 b = blend_mode(pre, post, int(u.fx_comp[fx].z + 0.5));
-    return mix(pre, b, fx_weight(fx, p, pre, uv));
+    return comp_apply(u.fx_comp[fx], pre, post, p, uv);
 }
 
 vec3 grad_lookup(float t) {
@@ -578,20 +627,21 @@ vec3 grad_lookup(float t) {
 }
 
 // Gradient map: luminance, or the distance from a mask's edge (hot at the edge),
-// looked up in the gradient. Beats push the gradient along; the bass heats it.
+// looked up in the gradient. Its Pulse input pushes the gradient along; Heat heats it.
 vec3 apply_gradient_map(vec3 color, vec2 p, vec2 uv) {
     float l     = luma_of(color);
     float t     = l;
     int   src   = int(u.grad_cfg.y + 0.5);
     float react = u.grad_cfg2.z;
     if (src >= 1 && src <= MASK_COUNT && mask_shape(src - 1) != MASK_OFF) {
-        float spread = max(u.grad_cfg2.x * (1.0 + 0.6 * react * u.bass), 1e-3);
+        float spread = max(u.grad_cfg2.x * (1.0 + 0.6 * react * FXA(FX_GRADIENT_MAP, 0)), 1e-3);
         float e = (mask_shape(src - 1) == MASK_DEPTH || mask_shape(src - 1) == MASK_MODEL_DEPTH)
                 ? pow(mask_cover(src - 1, p, color, uv, 0.0), 1.0 / spread)   // colour by depth
                 : clamp(1.0 - abs(mask_dist(src - 1, p, color, uv)) / spread, 0.0, 1.0);
         t = mix(e, e * (0.35 + 1.3 * l), u.grad_cfg2.y);
     }
-    t = t * (1.0 + 0.3 * react * u.bass) + u.grad_cfg.w + 0.12 * react * u.beat_env;
+    t = t * (1.0 + 0.3 * react * FXA(FX_GRADIENT_MAP, 0)) + u.grad_cfg.w
+      + 0.12 * react * FXA(FX_GRADIENT_MAP, 1);
     t = 1.0 - abs(1.0 - mod(t, 2.0));   // scrolls back and forth, never wraps abruptly
     return mix(color, grad_lookup(t), u.grad_cfg.x);
 }
@@ -608,14 +658,15 @@ vec3 apply_lut(vec3 c) {
 
 // Mask Glow: an additive halo around a mask's edge with a chromatic, iridescent
 // fringe: each colour channel sees the edge slightly shifted, and the hue drifts
-// around the rim. Beats flare it.
+// around the rim. Its Pulse flares it.
 vec3 apply_mask_glow(vec3 color, vec2 p, vec2 uv) {
     int m = int(u.glow_cfg.y + 0.5) - 1;
     if (m < 0 || m >= MASK_COUNT || mask_shape(m) == MASK_OFF) return color;
     vec4  a = u.masks[m * 5], d = u.masks[m * 5 + 3], e = u.masks[m * 5 + 4];
     float react = u.masks[m * 5 + 2].y;
-    float amt   = 0.7 * u.glow_cfg.x * d.x * (1.0 + react * (0.9 * u.beat_env + 0.5 * u.bass));
-    float reach = max(d.y * 0.2, 1e-3) * (1.0 + 0.5 * react * u.bass);
+    float amt   = 0.7 * u.glow_cfg.x * d.x
+                * (1.0 + react * (0.9 * FXA(FX_MASK_GLOW, 0) + 0.5 * FXA(FX_MASK_GLOW, 1)));
+    float reach = max(d.y * 0.2, 1e-3) * (1.0 + 0.5 * react * FXA(FX_MASK_GLOW, 1));
     float fr    = d.z;
     vec3  base  = hsv_to_rgb(vec3(e.x, e.y, 1.0));
     vec3  glow;
@@ -644,36 +695,36 @@ vec3 apply_mask_glow(vec3 color, vec2 p, vec2 uv) {
 // ── UV effects ────────────────────────────────────────────────────────────────
 
 vec2 pixelate_uv(vec2 uv) {
-    float drive = u.pixelate_intensity * (0.5 + u.bass * 0.5);
+    float drive = u.pixelate_intensity * (0.5 + FXA(FX_PIXELATE, 0) * 0.5);
     float cells = mix(300.0, 15.0, drive);
     return (floor(uv * cells) + 0.5) / cells;
 }
 
 vec2 zoom_pulse(vec2 uv) {
     vec2  c = uv - 0.5;
-    float z = 1.0 + u.rms  * u.zoom_intensity * 0.25
-                  + u.beat * u.zoom_intensity * 0.06;
+    float z = 1.0 + FXA(FX_ZOOM, 0) * u.zoom_intensity * 0.25
+                  + FXA(FX_ZOOM, 1) * u.zoom_intensity * 0.06;
     return c / z + 0.5;
 }
 
 vec2 wave_warp(vec2 uv) {
     // base_amp keeps the effect visible at any audio level so the slider is
     // clearly audible; audio multiplies on top for reactivity.
-    float amp = u.wave_intensity * (0.025 + u.bass * 0.07);
+    float amp = u.wave_intensity * (0.025 + FXA(FX_WAVE, 0) * 0.07);
     uv.x += sin(uv.y * 8.0 * u.warp_scale + u.time * 2.0)  * amp;
-    uv.y += sin(uv.x * 8.0 * u.warp_scale + u.time * 1.3)  * amp * (0.5 + u.mid * 0.5);
+    uv.y += sin(uv.x * 8.0 * u.warp_scale + u.time * 1.3)  * amp * (0.5 + FXA(FX_WAVE, 1) * 0.5);
     return uv;
 }
 
 vec2 displacement_warp(vec2 uv) {
-    float amp = u.displacement_intensity * (0.3 + u.bass * 0.7);
+    float amp = u.displacement_intensity * (0.3 + FXA(FX_DISPLACEMENT, 0) * 0.7);
     float dx = sin(uv.y * 12.0 * u.warp_scale + u.time * 1.5) * amp * 0.04;
     float dy = cos(uv.x * 12.0 * u.warp_scale + u.time * 0.9) * amp * 0.04;
     return uv + vec2(dx, dy);
 }
 
 vec2 perlin_warp(vec2 uv) {
-    float amp = u.perlin_intensity * (0.3 + u.mid * 0.7);
+    float amp = u.perlin_intensity * (0.3 + FXA(FX_PERLIN, 0) * 0.7);
     vec2  t   = vec2(u.time * 0.15);
     float nx  = value_noise(uv * 3.0 * u.warp_scale + t)                    * 2.0 - 1.0;
     float ny  = value_noise(uv * 3.0 * u.warp_scale + t + vec2(5.2, 1.3))   * 2.0 - 1.0;
@@ -683,14 +734,14 @@ vec2 perlin_warp(vec2 uv) {
 vec2 barrel_warp(vec2 uv) {
     vec2  c  = uv - 0.5;
     float r2 = dot(c, c);
-    float k  = u.barrel_intensity * (0.3 + u.bass * 0.7) * 3.0;
+    float k  = u.barrel_intensity * (0.3 + FXA(FX_BARREL, 0) * 0.7) * 3.0;
     return uv + c * r2 * k;
 }
 
 vec2 ripple_warp(vec2 uv) {
     vec2  d    = uv - 0.5;
     float dist = length(d);
-    float amp  = u.ripple_intensity * (0.3 + u.bass * 0.7) * 0.03;
+    float amp  = u.ripple_intensity * (0.3 + FXA(FX_RIPPLE, 0) * 0.7) * 0.03;
     if (dist > 0.001)
         uv += normalize(d) * sin(dist * 20.0 - u.time * 3.0) * amp;
     return uv;
@@ -700,7 +751,7 @@ vec2 polar_warp(vec2 uv) {
     vec2  c   = uv - 0.5;
     float r   = length(c);
     float a   = atan(c.y, c.x);
-    float amp = u.polar_intensity * (0.3 + u.mid * 0.7) * 0.2;
+    float amp = u.polar_intensity * (0.3 + FXA(FX_POLAR, 0) * 0.7) * 0.2;
     r += amp * sin(a * 3.0 + u.time * 1.5);
     return vec2(cos(a), sin(a)) * r + 0.5;
 }
@@ -719,7 +770,7 @@ vec2 kaleidoscope_uv(vec2 uv) {
 
 // Chromatic aberration: blends between u_image and u_feedback per-channel.
 vec4 apply_chromatic(vec2 uv, vec2 uv_fb) {
-    float amount = u.chromatic_intensity * (0.3 + u.treble * 0.5 + u.onset * 0.2);
+    float amount = u.chromatic_intensity * (0.3 + FXA(FX_CHROMATIC, 0) * 0.5 + FXA(FX_CHROMATIC, 1) * 0.2);
     vec2  dir    = (uv - 0.5) * amount * 0.03;
     float fb     = u.chromatic_feedback;
     float r, g, b, a;
@@ -744,26 +795,26 @@ vec4 apply_chromatic(vec2 uv, vec2 uv_fb) {
 // ── Colour effects ────────────────────────────────────────────────────────────
 
 vec3 apply_saturation(vec3 color) {
-    float boost = u.saturation_intensity * (0.5 + u.rms * 0.5);
+    float boost = u.saturation_intensity * (0.5 + FXA(FX_SATURATION, 0) * 0.5);
     vec3  hsv   = rgb_to_hsv(color);
     hsv.y = clamp(hsv.y * (1.0 + boost * 2.0), 0.0, 1.0);
     return hsv_to_rgb(hsv);
 }
 
 vec3 apply_brightness(vec3 color) {
-    float boost = u.brightness_intensity * (0.4 + u.rms * 0.4 + u.beat * 0.2);
+    float boost = u.brightness_intensity * (0.4 + FXA(FX_BRIGHTNESS, 0) * 0.4 + FXA(FX_BRIGHTNESS, 1) * 0.2);
     return clamp(color * (1.0 + boost), 0.0, 1.0);
 }
 
 vec3 apply_vignette(vec3 color, vec2 uv) {
     float dist     = length(uv - 0.5) * 1.8;
-    float strength = u.vignette_intensity * (0.5 + u.rms * 0.5);
+    float strength = u.vignette_intensity * (0.5 + FXA(FX_VIGNETTE, 0) * 0.5);
     float v        = 1.0 - smoothstep(0.3, 1.2, dist * strength);
     return color * v;
 }
 
 vec3 apply_film_grain(vec3 color, vec2 uv) {
-    float strength = u.film_grain_intensity * (0.3 + u.spectral_flux * 0.7);
+    float strength = u.film_grain_intensity * (0.3 + FXA(FX_FILM_GRAIN, 0) * 0.7);
     float t        = floor(u.time * 60.0);
     float grain    = fract(sin(dot(uv + t * 0.001, vec2(127.1, 311.7))) * 43758.5453);
     grain = (grain * 2.0 - 1.0) * strength * 0.12;
@@ -771,12 +822,12 @@ vec3 apply_film_grain(vec3 color, vec2 uv) {
 }
 
 vec3 apply_posterize(vec3 color) {
-    float levels = ceil(mix(8.0, 2.0, u.posterize_intensity * (0.4 + u.spectral_flux * 0.6)));
+    float levels = ceil(mix(8.0, 2.0, u.posterize_intensity * (0.4 + FXA(FX_POSTERIZE, 0) * 0.6)));
     return floor(color * levels) / max(levels - 1.0, 1.0);
 }
 
 vec3 apply_solarize(vec3 color) {
-    float thresh = 1.0 - u.solarize_intensity * (0.4 + u.rms * 0.6);
+    float thresh = 1.0 - u.solarize_intensity * (0.4 + FXA(FX_SOLARIZE, 0) * 0.6);
     float luma   = dot(color, vec3(0.299, 0.587, 0.114));
     return mix(color, 1.0 - color, step(thresh, luma));
 }
@@ -794,7 +845,7 @@ vec3 apply_greyscale(vec3 color) {
 
 vec3 apply_duotone(vec3 color) {
     float luma  = dot(color, vec3(0.299, 0.587, 0.114));
-    float hue_a = mod(u.spectral_centroid * 0.5 + u.time * 0.02 * u.duotone_intensity, 1.0);
+    float hue_a = mod(FXA(FX_DUOTONE, 0) * 0.5 + u.time * 0.02 * u.duotone_intensity, 1.0);
     float hue_b = mod(hue_a + 0.5, 1.0);
     vec3 dark   = hsv_to_rgb(vec3(hue_a, 0.9, 0.15));
     vec3 light  = hsv_to_rgb(vec3(hue_b, 0.6, 1.0));
@@ -802,13 +853,14 @@ vec3 apply_duotone(vec3 color) {
 }
 
 vec3 apply_channel_swap(vec3 color) {
-    float t = u.channel_swap_intensity * clamp(u.beat * 0.6 + u.onset * 0.3 + u.rms * 0.1, 0.0, 1.0);
+    float t = u.channel_swap_intensity * clamp(FXA(FX_CHANNEL_SWAP, 0) * 0.6 + FXA(FX_CHANNEL_SWAP, 1) * 0.3
+                                         + FXA(FX_CHANNEL_SWAP, 2) * 0.1, 0.0, 1.0);
     return mix(color, color.brg, t);
 }
 
 // Emboss: blends neighbor samples between u_image and u_feedback.
 vec3 apply_emboss(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
-    float strength = u.emboss_intensity * (0.4 + u.treble * 0.6);
+    float strength = u.emboss_intensity * (0.4 + FXA(FX_EMBOSS, 0) * 0.6);
     float angle    = u.time * 0.3;
     vec2  dir      = vec2(cos(angle), sin(angle)) * 0.003;
     float fb       = u.emboss_feedback;
@@ -829,15 +881,15 @@ vec3 apply_emboss(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
 vec3 apply_scanlines(vec3 color, vec2 uv) {
     float density = (100.0 + u.scanline_intensity * 150.0) * 3.14159;
     float line    = pow(sin(uv.y * density), 2.0);
-    float depth   = u.scanline_intensity * (0.3 + u.bass * 0.5);
+    float depth   = u.scanline_intensity * (0.3 + FXA(FX_SCANLINES, 0) * 0.5);
     return color * (1.0 - depth * (1.0 - line));
 }
 
 // Morph (dilate/erode): blends neighbor samples between u_image and u_feedback.
 vec3 apply_morph(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
-    // loud (high rms+bass) → dilate (max of neighbourhood, bright areas grow)
-    // quiet (low rms+bass) → erode  (min of neighbourhood, bright areas shrink)
-    float drive = u.rms * 0.6 + u.bass * 0.4;
+    // loud → dilate (max of neighbourhood, bright areas grow)
+    // quiet → erode  (min of neighbourhood, bright areas shrink)
+    float drive = FXA(FX_MORPH, 0) * 0.6 + FXA(FX_MORPH, 1) * 0.4;
     float r = u.morph_intensity * 0.015;
     float d = r * 0.707;
     float fb = u.morph_feedback;
@@ -869,8 +921,8 @@ vec3 apply_morph(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
 
 // Edge glow: blends corner samples between u_image and u_feedback.
 vec3 apply_edge_glow(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
-    // Bass and beat drive the kernel radius so edges physically expand on hits.
-    float drive    = u.bass * 0.6 + u.beat * 0.3 + u.onset * 0.1;
+    // The music drives the kernel radius so edges physically expand on hits.
+    float drive    = FXA(FX_EDGE_GLOW, 0) * 0.6 + FXA(FX_EDGE_GLOW, 1) * 0.3 + FXA(FX_EDGE_GLOW, 2) * 0.1;
     float r        = 0.002 + drive * u.edge_glow_intensity * 0.025;
     float strength = u.edge_glow_intensity * drive;
     float fb       = u.edge_glow_feedback;
@@ -898,13 +950,13 @@ vec3 apply_edge_glow(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
 
 vec3 hue_shift(vec3 rgb) {
     vec3 hsv  = rgb_to_hsv(rgb);
-    hsv.x     = fract(hsv.x + u.spectral_centroid * u.hue_shift_intensity * 0.5);
+    hsv.x     = fract(hsv.x + FXA(FX_HUE_SHIFT, 0) * u.hue_shift_intensity * 0.5);
     return hsv_to_rgb(hsv);
 }
 
 // Glow: blends neighbor samples between u_image and u_feedback.
 vec3 apply_glow(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
-    float strength = u.glow_intensity * (0.4 + u.rms * 0.6);
+    float strength = u.glow_intensity * (0.4 + FXA(FX_GLOW, 0) * 0.6);
     float r        = 0.008 * strength;
     float fb       = u.glow_feedback;
     vec3  s        = vec3(0.0);
@@ -929,7 +981,7 @@ vec3 apply_glow(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
 
 // Glitch: blends channel samples between u_image and u_feedback.
 vec4 apply_glitch(vec2 uv, vec2 uv_fb) {
-    float intensity = u.glitch_intensity * (0.3 + u.beat * 0.4 + u.onset * 0.3);
+    float intensity = u.glitch_intensity * (0.3 + FXA(FX_GLITCH, 0) * 0.4 + FXA(FX_GLITCH, 1) * 0.3);
 
     float t        = floor(u.time * 12.0) / 12.0;
     float row      = floor(uv.y * 24.0);
@@ -965,34 +1017,35 @@ vec2 twist_warp(vec2 uv) {
     vec2  c     = uv - 0.5;
     float r     = length(c);
     float a     = atan(c.y, c.x);
-    // Rotation per unit of radius; peaks sharply on beat.
-    float twist = u.twist_intensity * (0.5 + u.rms * 0.5 + u.beat * 0.4) * 3.14159;
+    // Rotation per unit of radius; peaks sharply on pulse.
+    float twist = u.twist_intensity * (0.5 + FXA(FX_TWIST, 0) * 0.5 + FXA(FX_TWIST, 1) * 0.4) * 3.14159;
     float warped_a = a + twist * r;
     return clamp(vec2(cos(warped_a), sin(warped_a)) * r + 0.5, 0.0, 1.0);
 }
 
 vec2 shatter_warp(vec2 uv) {
     // Divide screen into a grid; each cell drifts in a random direction,
-    // with amplitude spiking on beats and onsets.
+    // with amplitude spiking on pulses and change hits.
     float grid    = 4.0 + u.shatter_intensity * 12.0;
     vec2  cell_id = floor(uv * grid);
     float h       = hash21(cell_id);
-    float amp     = u.shatter_intensity * (u.rms * 0.06 + u.beat * 0.10 + u.onset * 0.05);
+    float amp     = u.shatter_intensity * (FXA(FX_SHATTER, 0) * 0.06 + FXA(FX_SHATTER, 1) * 0.10
+                                         + FXA(FX_SHATTER, 2) * 0.05);
     vec2  disp    = vec2(cos(h * 6.28318 + u.time * 0.4),
                          sin(h * 6.28318 + u.time * 0.4)) * amp;
     return clamp(uv + disp, 0.0, 1.0);
 }
 
 vec2 slice_warp(vec2 uv) {
-    // Cuts the frame into strips; on each beat some of them jump sideways (wrapping
-    // round), by more with louder bass.
+    // Cuts the frame into strips; on each pulse some of them jump sideways (wrapping
+    // round), by more with louder swell.
     float n     = 4.0 + floor(u.slice_cfg.y * 60.0);
     bool  vert  = u.slice_cfg.z > 0.5;
     float id    = floor((vert ? uv.x : uv.y) * n);
     float seed  = u.slice_cfg.w;
     float h     = hash21(vec2(id, seed * 1.37 + 3.1)) - 0.5;
     float moves = step(0.45, hash21(vec2(id + 17.0, seed * 0.71 + 9.2)));
-    float drive = u.slice_cfg.x * (0.25 + u.slice_cfg2.x * (1.2 * u.beat_env + 0.6 * u.bass));
+    float drive = u.slice_cfg.x * (0.25 + u.slice_cfg2.x * (1.2 * FXA(FX_SLICES, 0) + 0.6 * FXA(FX_SLICES, 1)));
     float off   = h * 0.35 * drive * moves;
     if (vert) uv.y = fract(uv.y + off);
     else      uv.x = fract(uv.x + off);
@@ -1001,9 +1054,9 @@ vec2 slice_warp(vec2 uv) {
 
 vec2 mirror_warp(vec2 uv) {
     // Reflect UV across an axis that rotates with spectral centroid.
-    // Blend strength spikes on beats, creating stroboscopic mirror flashes.
-    float drive     = u.mirror_intensity * (0.2 + u.beat * 0.5 + u.onset * 0.3);
-    float axis_ang  = u.spectral_centroid * 3.14159 + u.time * u.mirror_intensity * 0.15;
+    // Blend strength spikes on pulses, creating stroboscopic mirror flashes.
+    float drive     = u.mirror_intensity * (0.2 + FXA(FX_MIRROR, 0) * 0.5 + FXA(FX_MIRROR, 1) * 0.3);
+    float axis_ang  = FXA(FX_MIRROR, 2) * 3.14159 + u.time * u.mirror_intensity * 0.15;
     vec2  c         = uv - 0.5;
     vec2  ax        = vec2(cos(axis_ang), sin(axis_ang));
     vec2  reflected = c - 2.0 * dot(c, ax) * ax;
@@ -1011,11 +1064,11 @@ vec2 mirror_warp(vec2 uv) {
 }
 
 vec2 tunnel_warp(vec2 uv) {
-    // Zoom and rotate toward the center; zoom driven by RMS+beat,
+    // Zoom and rotate toward the center; zoom driven by Loudness+pulse,
     // spin angle driven by spectral centroid.
     vec2  c    = uv - 0.5;
-    float zoom = 1.0 + u.tunnel_intensity * (0.4 + u.rms * 1.2 + u.beat * 0.4);
-    float spin = u.tunnel_intensity * u.spectral_centroid * 1.5;
+    float zoom = 1.0 + u.tunnel_intensity * (0.4 + FXA(FX_TUNNEL, 0) * 1.2 + FXA(FX_TUNNEL, 1) * 0.4);
+    float spin = u.tunnel_intensity * FXA(FX_TUNNEL, 2) * 1.5;
     float cs   = cos(spin), sn = sin(spin);
     vec2  rot  = vec2(c.x * cs - c.y * sn, c.x * sn + c.y * cs);
     return clamp(rot / zoom + 0.5, 0.0, 1.0);
@@ -1028,7 +1081,7 @@ vec2 julia_warp_uv(vec2 uv) {
     float range = mix(0.5, 8.0, u.julia_scale);
     vec2 z = (uv - 0.5) * vec2(u.viewport_ar, 1.0) * range;
 
-    float orbit = u.rms * 0.04;
+    float orbit = FXA(FX_JULIA, 0) * 0.04;
     vec2  c     = vec2(u.julia_cx + cos(u.time * 0.6) * orbit,
                        u.julia_cy + sin(u.time * 0.6) * orbit);
 
@@ -1053,7 +1106,7 @@ vec2 burning_ship_warp_uv(vec2 uv) {
     const int MAX_ITER = 64;
     float range = mix(0.5, 8.0, u.burning_ship_scale);
     vec2 c = (uv - 0.5) * vec2(u.viewport_ar, 1.0) * range - vec2(0.5, 0.0);
-    c /= 1.0 + u.rms * 0.1;
+    c /= 1.0 + FXA(FX_BURNING_SHIP, 0) * 0.1;
 
     vec2 z    = vec2(0.0);
     int  iter = MAX_ITER;
@@ -1174,8 +1227,8 @@ vec3 graded_tap(vec2 uv, int before) {
 
 // Hypnosis spiral: the image swirls back and forth around the centre while
 // Archimedean spiral bands rotate over it. hypno_phase (turns, mod 4) is
-// integrated on the CPU from loudness + beats, so the spin speeds up with the
-// music; beats also breathe the image inward and flash the centre.
+// integrated on the CPU from loudness + pulses, so the spin speeds up with the
+// music; pulses also breathe the image inward and flash the centre.
 vec3 apply_hypno(vec3 color, vec2 uv, int idx) {
     const float TAU = 6.2831853;
     float k = u.hypno_intensity;
@@ -1186,11 +1239,11 @@ vec3 apply_hypno(vec3 color, vec2 uv, int idx) {
     float falloff = 1.0 - smoothstep(0.0, 0.9, r);
     float swirl   = k * (0.8 + 2.4 * u.hypno_twist) * falloff * falloff
                   * sin(TAU * u.hypno_phase * 0.25);
-    // Beat pulse: env is 1 on the beat and decays, so everything below snaps
+    // Pulse: env is 1 on the hit and decays, so everything below snaps
     // out on the hit and relaxes back.
-    float env     = u.hypno_beat_env;
+    float env     = FXA(FX_HYPNO, 0);
     float pulse   = u.hypno_pulse * env;
-    float breathe = 1.0 - k * (env * 0.12 + pulse * 0.22 + u.bass * 0.04);
+    float breathe = 1.0 - k * (env * 0.12 + pulse * 0.22 + FXA(FX_HYPNO, 1) * 0.04);
     float ang = a + swirl;
     vec2  q   = vec2(cos(ang), sin(ang)) * (r * breathe) / vec2(u.viewport_ar, 1.0) + 0.5;
     vec3  img = graded_tap(clamp(q, 0.0, 1.0), idx);
@@ -1203,7 +1256,7 @@ vec3 apply_hypno(vec3 color, vec2 uv, int idx) {
     vec3  sig = mix(img, img * mix(0.06 - 0.05 * pulse, 1.35 + 0.6 * pulse, band), contrast);
     sig += k * (env * 0.3 + pulse * 0.35) * (1.0 - smoothstep(0.0, 0.22 + 0.15 * pulse, r));
 
-    // Shockwave ring that travels outward as the beat envelope decays.
+    // Shockwave ring that travels outward as the pulse envelope decays.
     float ring_r = (1.0 - env) * 0.9;
     float ring   = exp(-pow((r - ring_r) / 0.035, 2.0)) * pulse;
     sig += k * ring * 0.6;
@@ -1219,7 +1272,7 @@ vec3 apply_rings(vec3 color, vec2 uv, int idx) {
     const float TAU = 6.2831853;
     float k     = u.rings_intensity;
     vec2  p     = (uv - 0.5) * vec2(u.viewport_ar, 1.0);
-    float pulse = u.rings_pulse * u.rings_beat_env;
+    float pulse = u.rings_pulse * FXA(FX_RINGS, 0);
     float t     = u.time;
     float seed  = u.rings_seed;
 
@@ -1263,13 +1316,13 @@ vec3 apply_rings(vec3 color, vec2 uv, int idx) {
 // Checkerboard tunnel: polar checks mapped through 1/r so they recede to a
 // vanishing point and stream toward the viewer as checker_phase (integrated on
 // the CPU like hypno_phase) advances. The image is zoom-warped into the tunnel;
-// beats bulge the walls toward the viewer, throb the contrast and send a bright
+// pulses bulge the walls toward the viewer, throb the contrast and send a bright
 // ring rushing outward.
 vec3 apply_checker(vec3 color, vec2 uv, int idx) {
     const float TAU = 6.2831853;
     const float PI  = 3.14159265;
     float k     = u.checker_intensity;
-    float env   = u.checker_beat_env;
+    float env   = FXA(FX_CHECKER, 0);
     float pulse = u.checker_pulse * env;
     float t     = u.time;
 
@@ -1280,7 +1333,7 @@ vec3 apply_checker(vec3 color, vec2 uv, int idx) {
     float r = max(length(d), 1e-4);
     float a = atan(d.y, d.x);
 
-    float bulge = 1.0 + pulse * 0.35 + u.bass * 0.08;
+    float bulge = 1.0 + pulse * 0.35 + FXA(FX_CHECKER, 1) * 0.08;
     float z     = mix(0.25, 2.5, u.checker_depth) / (r * bulge) + 2.0 * u.checker_phase;
     float segs  = 2.0 * floor(u.checker_segments * 0.5 + 0.5);
     float ua    = segs * (a / TAU) + u.checker_twist * z * 2.0;
@@ -1424,18 +1477,19 @@ vec3 apply_bleed(vec3 color, vec2 uv, int idx) {
 // chroma loss, snow, rolling interference bar, signal dropouts — scales with it.
 // Taps go through graded_tap() so earlier pointwise colour effects survive.
 vec3 apply_tv(vec3 color, vec2 uv, int idx) {
-    float energy = clamp(u.rms * 0.7 + u.bass * 0.35 + u.onset * 0.35, 0.0, 1.5);
-    // Beats add a sharp burst on top that decays over ~a quarter second.
-    float hit    = u.tv_intensity * u.tv_beat * u.tv_beat_env;
+    float flick  = FXA(FX_TV, 2);
+    float energy = clamp(FXA(FX_TV, 0) * 0.7 + FXA(FX_TV, 1) * 0.35 + flick * 0.35, 0.0, 1.5);
+    // Hits add a sharp burst on top that decays over ~a quarter second.
+    float hit    = u.tv_intensity * u.tv_hit * FXA(FX_TV, 3);
     float bad    = u.tv_intensity * mix(1.0, energy, u.tv_reactivity) + hit * 1.3;
     if (bad <= 0.001) return color;
 
     float t  = u.time;
     float tf = floor(t * 30.0);
 
-    // Beats knock the vertical hold: the frame slips/rolls for the hit.
+    // Hits knock the vertical hold: the frame slips/rolls for the hit.
     float vjit = (hash21(vec2(tf, 3.1)) - 0.5) * 0.03 * bad * bad
-               + u.onset * bad * 0.06 * (hash21(vec2(tf, 5.7)) - 0.5)
+               + flick * bad * 0.06 * (hash21(vec2(tf, 5.7)) - 0.5)
                + hit * hit * 0.25 * (hash21(vec2(tf, 8.3)) - 0.5);
 
     float line   = floor(uv.y * 240.0);
@@ -1460,7 +1514,7 @@ vec3 apply_tv(vec3 color, vec2 uv, int idx) {
     vec2  g    = floor(uv * vec2(u.viewport_ar * 360.0, 360.0));
     float snow = hash21(g + vec2(tf * 17.0, tf * 31.0));
     float drop = step(hash21(vec2(tf, 91.7)),
-                      bad * bad * 0.06 + u.onset * bad * 0.12 + hit * hit * 0.5);
+                      bad * bad * 0.06 + flick * bad * 0.12 + hit * hit * 0.5);
     float snow_amt = max(clamp(bad * 0.4 + band * bad * 0.3, 0.0, 0.95), drop * 0.9);
     sig = mix(sig, vec3(snow), snow_amt);
 
@@ -1477,7 +1531,8 @@ vec3 apply_tv(vec3 color, vec2 uv, int idx) {
 float layer_weight(int i, vec2 p) {
     vec4 c = u.layer_cfg[i], e = u.layer_ext[i];
     if (e.z < 0.5 || c.x <= 0.0) return 0.0;
-    float w = c.x * mix(1.0, clamp(0.35 + 0.9 * u.bass + 0.5 * u.beat_env, 0.0, 1.0), e.w);
+    vec4  au = u.fx_audio[LAYER_AUDIO + i];
+    float w = c.x * mix(1.0, clamp(0.35 + 0.9 * au.x + 0.5 * au.y, 0.0, 1.0), e.w);
     int m = int(abs(c.z) + 0.5) - 1;
     if (m >= 0 && m < MASK_COUNT && mask_shape(m) != MASK_OFF) {
         // The luma key looks at the main picture under the layer.
@@ -1489,7 +1544,215 @@ float layer_weight(int i, vec2 p) {
     return w;
 }
 
+// ── Depth effects ─────────────────────────────────────────────────────────────
+
+// Depth Fog: fog of a colour that thickens with distance between Start and End,
+// optionally lying lower in the frame. Audio: 0 thickens it (level), 1 rolls it
+// in nearer on each hit.
+vec3 apply_depth_fog(vec3 c, vec2 uv) {
+    if (!have_depth(u.fog_cfg3.x)) return c;
+    float react = u.fog_cfg3.y;
+    float d     = effect_depth(u.fog_cfg3.x, uv);
+    float start = u.fog_cfg.z - 0.35 * react * FXA(FX_DEPTH_FOG, 1);
+    float end   = max(u.fog_cfg.w, start + 1e-3);
+    float t     = clamp((d - start) / (end - start), 0.0, 1.0);
+    float dens  = u.fog_cfg.y * 6.0 * (1.0 + 1.5 * react * FXA(FX_DEPTH_FOG, 0));
+    float f     = 1.0 - exp(-dens * t * t);
+    // Height falloff: thick at the bottom of the frame, thin at the top.
+    float y     = mask_pos().y;
+    f *= mix(1.0, smoothstep(-0.1, 1.0, y), u.fog_cfg2.w);
+    return mix(c, u.fog_cfg2.rgb, clamp(f * u.fog_cfg.x, 0.0, 1.0));
+}
+
+// Depth Parallax: the picture as a surface at its depths, seen by a camera that
+// pushes in, orbits or sways; near parts move most. Each output position marches
+// along the line of source points that could land on it, from the nearest depth
+// to the farthest, and takes the first surface that reaches it: near things cover
+// what is behind them, and a revealed gap shows the surface behind it stretched,
+// never black.
+vec2 parallax_source(vec2 q, vec2 shift, float push, float n) {
+    const vec2 c = vec2(0.5);
+    return c + (q - c - shift * n) / (1.0 + 2.0 * push * n);
+}
+// The nearness the parallax moves by: Model Depth with its soft edges snapped to
+// the near or the far side, so an edge does not stretch into a rubber sheet when
+// the move uncovers what is behind it.
+float parallax_nearness(vec2 s) {
+    s = clamp(s, 0.0, 1.0);
+    if (u.par_cfg.w > 0.5) return 1.0 - luma_depth_at(s);
+    // The model's edges are soft over a few texels: look 3 texels around.
+    vec2  o  = 3.0 / vec2(textureSize(u_depth, 0));
+    float d  = depth_map(s), lo = d, hi = d;
+    for (int i = 0; i < 8; ++i) {
+        float ang = float(i) * 0.785398;
+        float t   = depth_map(s + o * vec2(cos(ang), sin(ang)));
+        lo = min(lo, t);
+        hi = max(hi, t);
+    }
+    if (hi - lo > 0.12) d = d > 0.5 * (lo + hi) ? hi : lo;
+    return 1.0 - d;
+}
+// A far surface right beside a near thing's edge still holds that edge's fringe
+// (the picture's edge falls a texel or two outside the model's). Where the move
+// uncovers it, the fringe would stay behind as a thin line along the gap, so such
+// a point is read a few texels farther from the edge, as the gap fill is; never
+// farther than the move spreads things apart, so the still picture is unchanged.
+// True when no point 1.5 texels around p is nearer than depth d by an edge's jump.
+bool parallax_edge_clear(vec2 p, float d, vec2 texel) {
+    for (int i = 0; i < 8; ++i) {
+        vec2 dir = vec2(cos(float(i) * 0.785398), sin(float(i) * 0.785398));
+        if (d - depth_map(clamp(p + texel * 1.5 * dir, 0.0, 1.0)) > 0.12) return false;
+    }
+    return d - depth_map(clamp(p, 0.0, 1.0)) <= 0.12;
+}
+vec2 parallax_clear_edge(vec2 s, float spread) {
+    const float CLEAR = 6.0;   // texels, as the gap fill keeps clear of the edge
+    if (spread < 0.25) return s;
+    vec2  texel = 1.0 / vec2(textureSize(u_depth, 0));
+    float d     = depth_map(clamp(s, 0.0, 1.0));
+    for (int ring = 1; ring <= 4; ++ring) {
+        float r      = 1.5 * float(ring);
+        vec2  toward = vec2(0.0);
+        for (int i = 0; i < 8; ++i) {
+            vec2  dir = vec2(cos(float(i) * 0.785398), sin(float(i) * 0.785398));
+            float t   = depth_map(clamp(s + texel * r * dir, 0.0, 1.0));
+            if (d - t > 0.12) toward += dir * (d - t);
+        }
+        if (dot(toward, toward) > 0.0) {
+            // In a narrow gap (sky between branches) the full push would cross to
+            // the fringe on its far side: take the longest push that lands clear.
+            vec2 away = -normalize(toward) * texel;
+            for (float clear = min(CLEAR + 1.5 - r, spread); clear >= 1.0; clear *= 0.5)
+                if (parallax_edge_clear(s + away * clear, d, texel)) return s + away * clear;
+            return s;
+        }
+    }
+    return s;
+}
+vec2 depth_parallax_uv(vec2 uv) {
+    if (!have_depth(u.par_cfg.w)) return uv;
+    float amt   = u.par_cfg.x * 0.08 * (1.0 + 1.5 * u.par_cfg2.x * FXA(FX_DEPTH_PARALLAX, 0));
+    float ph    = u.par_cfg.z;
+    int   mode  = int(u.par_cfg.y + 0.5);
+    float push  = 0.0;
+    vec2  shift = vec2(0.0);
+    if (mode == 0)      push  = 0.5 - 0.5 * cos(ph);                     // push in and back
+    else if (mode == 1) shift = vec2(cos(ph), 0.6 * sin(ph));            // orbit
+    else                shift = vec2(sin(ph), 0.0);                      // sway
+    push += u.par_cfg2.x * FXA(FX_DEPTH_PARALLAX, 1);                    // a lunge on the hit
+    shift *= amt * vec2(1.0 / u.viewport_ar, 1.0);
+    push  *= amt;
+    // Zoom in a little so the moved frame keeps its edges covered.
+    vec2 q = u.par_cfg2.z > 0.5 ? (uv - 0.5) / (1.0 + 1.2 * amt) + 0.5 : uv;
+    // March the nearness n of the source point from 1 (nearest) down: the surface is
+    // met where nearness(s(n)) - n crosses zero smoothly. Where it jumps across (the
+    // edge of something near), the line passes behind that thing, so the march goes
+    // on; if nothing further is met, the far side of the jump fills the gap.
+    const int   N    = 20;
+    const float step = 1.0 / float(N);
+    float n_prev = 1.0;
+    float g_prev = parallax_nearness(parallax_source(q, shift, push, 1.0)) - 1.0;
+    if (g_prev >= 0.0) return clamp(parallax_source(q, shift, push, 1.0), 0.0, 1.0);
+    float hi = -1.0, lo = 0.0, behind = -1.0;
+    for (int i = 1; i <= N; ++i) {
+        float n = 1.0 - float(i) * step;
+        float g = parallax_nearness(parallax_source(q, shift, push, n)) - n;
+        if (g >= 0.0 && g_prev < 0.0) {
+            if (g - g_prev < 2.0 * step) { hi = n_prev; lo = n; break; }
+            if (behind < 0.0) behind = n_prev;   // the far side of a near thing's edge
+        }
+        n_prev = n;
+        g_prev = g;
+    }
+    if (hi < 0.0) {
+        // Uncovered: what lies just behind the near thing's edge, a few texels clear of
+        // it so the edge itself does not smear across the gap.
+        vec2 b0  = parallax_source(q, shift, push, max(behind, 0.0));
+        vec2 b1  = parallax_source(q, shift, push, max(behind - step, 0.0));
+        vec2 dir = b0 - b1;
+        float l  = length(dir);
+        if (l > 1e-6) b0 += dir / l * 6.0 / vec2(textureSize(u_depth, 0));
+        return clamp(b0, 0.0, 1.0);
+    }
+    for (int i = 0; i < 5; ++i) {   // refine the crossing
+        float m = 0.5 * (hi + lo);
+        if (parallax_nearness(parallax_source(q, shift, push, m)) >= m) lo = m; else hi = m;
+    }
+    float hit = lo;
+    vec2  s   = parallax_source(q, shift, push, hit);
+    if (u.par_cfg.w < 0.5) {
+        // How far the move carries near things over far ones here, in texels: the
+        // width of the gaps it can open.
+        vec2  texel  = 1.0 / vec2(textureSize(u_depth, 0));
+        float spread = length((parallax_source(q, shift, push, 1.0)
+                             - parallax_source(q, shift, push, 0.0)) / texel);
+        s = parallax_clear_edge(s, spread);
+    }
+    return clamp(s, 0.0, 1.0);
+}
+
+// Depth of Field: the circle of confusion grows with the distance from the focus
+// depth (the bias weights the near or the far side). A gather blur: each tap
+// counts if its own circle reaches this pixel, and a tap behind this pixel only
+// within this pixel's circle, so a sharp foreground keeps its edges against a
+// blurred background while a blurred foreground spreads over what is behind it.
+float dof_coc(float d, float focus) {
+    float b = clamp(u.dof_cfg.z, -1.0, 1.0);
+    float k = d < focus ? 1.0 - b : 1.0 + b;
+    return clamp(abs(d - focus) * 4.0, 0.0, 1.0) * k;
+}
+vec3 depth_of_field(vec2 uv) {
+    vec3 c0 = src_sample(uv).rgb;
+    if (!have_depth(u.dof_cfg.w)) return c0;
+    float focus = mix(u.dof_cfg.x, u.dof_cfg2.y, clamp(u.dof_cfg2.x * u.dof_cfg2.z, 0.0, 1.0));
+    float rmax  = u.dof_cfg.y * 0.035;                    // largest circle, share of the height
+    if (rmax <= 1e-5) return c0;
+    vec2  px    = vec2(1.0 / u.viewport_ar, 1.0);
+    float d0    = effect_depth(u.dof_cfg.w, uv);
+    float r0    = rmax * dof_coc(d0, focus);
+    float soft  = rmax * 0.08 + 1e-4;
+    float w0    = 1.0 / max(r0 * r0, soft * soft);
+    vec3  sum   = c0 * w0;
+    float wsum  = w0;
+    float rot   = fract(sin(dot(uv, vec2(12.9898, 78.233))) * 43758.5453) * 6.2832;
+    const int N = 64;
+    for (int i = 0; i < N; ++i) {
+        float rad = sqrt((float(i) + 0.5) / float(N)) * rmax;
+        float ang = float(i) * 2.39996 + rot;
+        vec2  tuv = uv + px * rad * vec2(cos(ang), sin(ang));
+        float d   = effect_depth(u.dof_cfg.w, tuv);
+        float r   = rmax * dof_coc(d, focus);
+        float reach = d > d0 ? min(r, r0) : r;
+        float w   = clamp((reach - rad) / soft + 0.5, 0.0, 1.0) / max(reach * reach, soft * soft);
+        sum  += src_sample(tuv).rgb * w;
+        wsum += w;
+    }
+    return sum / wsum;
+}
+
 void main() {
+    // A stage pass: blend a stage's result (u_image) over the picture before it
+    // (u_image_b) through its mask, or run Depth of Field over the picture.
+    if (u.stage_cfg.x > 2.5) {   // the Luma Depth that Depth of Field reads
+        out_color = vec4(vec3(luma_depth_at(frag_uv)), 1.0);
+        return;
+    }
+    if (u.stage_cfg.x > 0.5) {
+        vec2 suv = frag_uv;
+        vec2 p   = mask_pos();
+        vec3 pre = sample_positioned(u_image_b, suv, u.image_ar, 0.0, 0.0, 1.0).rgb;
+        vec3 post;
+        if (u.stage_cfg.x > 1.5) {
+            pre  = src_sample(suv).rgb;
+            post = depth_of_field(suv);
+        } else {
+            post = src_sample(suv).rgb;
+        }
+        vec4 sc = u.stage_comp;
+        bool comp = sc.x > 0.5 || sc.z > 0.5 || sc.w > 0.0;
+        out_color = vec4(comp ? comp_apply(sc, pre, post, p, suv) : post, 1.0);
+        return;
+    }
     vec2 uv = frag_uv;
 
     // Cinematic (global animated) zoom/pan stays here; per-source pan/zoom and
@@ -1579,6 +1842,10 @@ void main() {
         else if (fx == FX_SLICES && u.slice_cfg.x > 0.0) {
             uv = slice_warp(uv); uv_fb = slice_warp(uv_fb);
             warp_fb = max(warp_fb, u.slice_cfg2.y);
+        }
+        else if (fx == FX_DEPTH_PARALLAX && u.par_cfg.x > 0.0) {
+            uv = depth_parallax_uv(uv);
+            warp_fb = max(warp_fb, u.par_cfg2.y);
         }
         else if (fx == FX_KALEIDOSCOPE && u.kaleidoscope_intensity > 0.0) {
             uv = kaleidoscope_uv(uv); uv_fb = kaleidoscope_uv(uv_fb);
@@ -1698,6 +1965,9 @@ void main() {
         else if (fx == FX_MASK_GLOW && u.glow_cfg.x > 0.0) {
             ENSURE_SAMPLED() FB_BLEND(u.glow_cfg.z) color.rgb = apply_mask_glow(color.rgb, mp, uv);
         }
+        else if (fx == FX_DEPTH_FOG && u.fog_cfg.x > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.fog_cfg3.z) color.rgb = apply_depth_fog(color.rgb, uv);
+        }
         else hit = false;
 
         // Masked or blended effect: composite its result over the picture before it.
@@ -1714,7 +1984,7 @@ void main() {
 
     if (u.feedback_intensity > 0.0) {
         vec3  prev  = texture(u_feedback, fb_uv).rgb;
-        float decay = 1.0 - u.feedback_intensity * (0.05 + u.rms * 0.4);
+        float decay = 1.0 - u.feedback_intensity * (0.05 + FXA(FX_TRAILS, 0) * 0.4);
         color.rgb   = mix(color.rgb, prev * decay, u.feedback_intensity * 0.9);
     }
 

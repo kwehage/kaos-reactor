@@ -10,22 +10,24 @@ public:
     struct Config {
         float fps              = 60.f;
         int   fft_size         = 2048;
-        float beat_sensitivity = 1.5f;  // local RMS must exceed this × windowed mean
-        int   beat_history     = 43;    // frames of history for mean (~700 ms at 60 fps)
-        float onset_threshold  = 0.15f; // normalized flux threshold for onset
+        AudioBandSettings bands;
     };
 
     static AudioAnalysis analyze(const AudioFile& file);
     static AudioAnalysis analyze(const AudioFile& file, Config cfg);
+    // Mono samples at `sr` Hz.
+    static AudioAnalysis analyze(const std::vector<float>& samples, int sr, Config cfg);
 
 private:
     static std::vector<float> BandEnvelope(const std::vector<float>& samples, int sr, int hop,
                                            int n_frames, float lo, float hi);
     static std::vector<float> RiseStrength(const std::vector<float>& env);
     static std::vector<int>   PickPulses(const std::vector<float>& rise, const std::vector<float>& env,
-                                         float env_max, int win, int gap);
-    static void DetectTransients(const std::vector<float>& samples, int sr, int hop,
-                                 std::vector<FrameData>& frames);
+                                         float env_max, int win, int gap, float sensitivity);
+    static std::vector<int>   PickAccents(const std::vector<float>& rise, const std::vector<float>& env,
+                                          float env_max, int win, int gap);
+    static void DetectEvents(const std::vector<float>& samples, int sr, int hop,
+                             const AudioBandSettings& bands, std::vector<FrameData>& frames);
 };
 
 } // namespace kaos::reactor

@@ -54,13 +54,13 @@ const QImage& Hud::render(QSize size, const HudSetup& setup, const EffectParams&
     const float W = float(size.width()), H = float(size.height());
     const float react = std::clamp(p.hud_react, 0.f, 1.f);
 
-    // Flicker: a few frames dim or drop out, more of them and harder on the beat.
+    // Flicker: a few frames dim or drop out, more of them and harder on each hit.
     const float r       = Hash(int(tick), 11);
-    const float flicker = std::clamp(p.hud_flicker, 0.f, 1.f) * (0.6f + 0.8f * react * music.beat);
+    const float flicker = std::clamp(p.hud_flicker, 0.f, 1.f) * (0.6f + 0.8f * react * music.pulse);
     float alpha = std::clamp(p.hud_opacity, 0.f, 1.f);
     if (r < 0.12f * flicker)       alpha *= 0.15f;
     else if (r < 0.45f * flicker)  alpha *= 0.65f + 0.3f * Hash(int(tick), 12);
-    alpha *= 1.f + 0.35f * react * music.beat;
+    alpha *= 1.f + 0.35f * react * music.pulse;
     alpha  = std::clamp(alpha, 0.f, 1.f);
     if (alpha <= 0.002f) return image_;
 
@@ -112,7 +112,7 @@ const QImage& Hud::render(QSize size, const HudSetup& setup, const EffectParams&
 
     // A hit shoves a few lines sideways for a moment.
     const int   glitch_tick = int(tick / 3);
-    const bool  glitching   = react > 0.f && music.beat > 0.75f && Hash(glitch_tick, 5) < react;
+    const bool  glitching   = react > 0.f && music.pulse > 0.75f && Hash(glitch_tick, 5) < react;
 
     const float block_top = y - float(fm.ascent());
     float cursor_x = x0, cursor_y = y;
@@ -161,7 +161,7 @@ const QImage& Hud::render(QSize size, const HudSetup& setup, const EffectParams&
                    QPointF(x0 + uw, block_bottom + line_h * 0.5f));
     }
 
-    // Readouts: time code, levels as bars, the beat count.
+    // Readouts: time code, the band levels as bars, the hit count.
     if (setup.readouts) {
         const double ts = std::max(0.0, t);
         const int    mm = int(ts / 60.0), ss = int(std::fmod(ts, 60.0)), ff = int(std::fmod(ts, 1.0) * 30.0);
@@ -169,13 +169,11 @@ const QImage& Hud::render(QSize size, const HudSetup& setup, const EffectParams&
         g.setPen(ink);
         g.drawText(QPointF(x0, ry), QString::asprintf("T   %02d:%02d:%02d", mm, ss, ff));
         ry += line_h;
-        const struct { const char* name; float v; } levels[] = {
-            {"RMS ", music.rms}, {"LOW ", music.bass}, {"MID ", music.mid}, {"HIGH", music.treble}};
         const float cell = float(fm.horizontalAdvance('M'));
-        for (const auto& lv : levels) {
-            const float v = std::clamp(lv.v, 0.f, 1.f);
+        for (int b = 0; b <= kSpectrumBands; ++b) {
+            const float v = std::clamp(music.levels[b], 0.f, 1.f);
             g.setPen(ink);
-            g.drawText(QPointF(x0, ry), QString::asprintf("%s %.2f", lv.name, double(v)));
+            g.drawText(QPointF(x0, ry), QString::asprintf("%s %.2f", AudioSourceMeter(b), double(v)));
             const float bx = x0 + cell * 10.f;
             for (int k = 0; k < 12; ++k) {
                 const QRectF rc(bx + float(k) * cell * 0.7f, ry - float(fm.ascent()) * 0.7f,
@@ -186,7 +184,7 @@ const QImage& Hud::render(QSize size, const HudSetup& setup, const EffectParams&
             ry += line_h;
         }
         g.setPen(ink);
-        g.drawText(QPointF(x0, ry), QString::asprintf("BEAT %04d", music.beat_count));
+        g.drawText(QPointF(x0, ry), QString::asprintf("HITS %04d", music.count));
     }
     return image_;
 }
@@ -196,11 +194,11 @@ const QImage& Hud::render(QSize size, const HudSetup& setup, const EffectParams&
 double Hud::StreamTyped(const EffectParams& p, const HudMusic& music, double t) {
     const double cps   = 4.0 + 60.0 * double(std::clamp(p.hud_typing, 0.f, 1.f));
     const double burst = 60.0 * double(std::clamp(p.hud_react, 0.f, 1.f));
-    // Each beat types `burst` characters more, quickly at first: (count - envelope)
-    // climbs by one over the beat as its envelope falls from 1 to 0.
-    const double beats = std::max(0.0, double(music.beat_count) -
-                                           double(std::clamp(music.beat, 0.f, 1.f)));
-    return cps * std::max(0.0, t) + burst * beats;
+    // Each hit types `burst` characters more, quickly at first: (count - envelope)
+    // climbs by one over the hit as its envelope falls from 1 to 0.
+    const double hits = std::max(0.0, double(music.count) -
+                                          double(std::clamp(music.pulse, 0.f, 1.f)));
+    return cps * std::max(0.0, t) + burst * hits;
 }
 
 // Simple C++ colouring for the code stream: what each character is.

@@ -2,10 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <deque>
 #include <numbers>
 #include <fftw3.h>
-#include <numeric>
 
 namespace kaos::reactor {
 
@@ -47,6 +45,7 @@ std::vector<float> AudioAnalyzer::BandEnvelope(const std::vector<float>& samples
         }
     };
     auto design = [sr](double f, bool high) {
+        f = std::clamp(f, 1.0, 0.45 * sr);
         const double w = 2.0 * std::numbers::pi * f / sr, c = std::cos(w);
         const double alpha = std::sin(w) / std::numbers::sqrt2;   // Q = 1/sqrt(2)
         const double a0 = 1.0 + alpha;
@@ -73,7 +72,7 @@ std::vector<float> AudioAnalyzer::BandEnvelope(const std::vector<float>& samples
     return env;
 }
 
-// Onset strength of an envelope: its rise in log level over two frames.
+// Rise of an envelope: its increase in log level over two frames.
 std::vector<float> AudioAnalyzer::RiseStrength(const std::vector<float>& env) {
     std::vector<float> o(env.size(), 0.f);
     for (size_t f = 2; f < env.size(); ++f)
@@ -81,10 +80,10 @@ std::vector<float> AudioAnalyzer::RiseStrength(const std::vector<float>& env) {
     return o;
 }
 
-// Rhythmic transients: peaks of `rise` that reach `rel` of the strongest one in the
-// surrounding ±`win` frames, at least `gap` frames apart, where the band is not silent.
+// Rhythmic transients: peaks of `rise` that reach `sensitivity` of the strongest one in
+// the surrounding ±`win` frames, at least `gap` frames apart, where the band is not silent.
 std::vector<int> AudioAnalyzer::PickPulses(const std::vector<float>& rise, const std::vector<float>& env,
-                                           float env_max, int win, int gap) {
+                                           float env_max, int win, int gap, float sensitivity) {
     std::vector<int> picks;
     const int n = int(rise.size());
     for (int f = 2; f + 2 < n; ++f) {
@@ -92,7 +91,7 @@ std::vector<int> AudioAnalyzer::PickPulses(const std::vector<float>& rise, const
         for (int k = std::max(0, f - win); k < std::min(n, f + win); ++k) local = std::max(local, rise[size_t(k)]);
         for (int k = f - 2; k <= f + 2; ++k) near = std::max(near, rise[size_t(k)]);
         const float r = rise[size_t(f)];
-        if (r < std::max(0.45f * local, 0.06f) || r < near) continue;
+        if (r < std::max(sensitivity * local, 0.06f) || r < near) continue;
         if (env[size_t(f)] < 0.03f * env_max) continue;
         if (!picks.empty() && f - picks.back() < gap) continue;
         picks.push_back(f);
@@ -100,20 +99,44 @@ std::vector<int> AudioAnalyzer::PickPulses(const std::vector<float>& rise, const
     return picks;
 }
 
-void AudioAnalyzer::DetectTransients(const std::vector<float>& samples, int sr, int hop,
-                                     std::vector<FrameData>& frames) {
+// Accents: rises far above their ±`win` neighbourhood (mean + 1.5 standard deviations,
+// plus a margin), e.g. the band coming back in after a stop, at least `gap` frames apart.
+std::vector<int> AudioAnalyzer::PickAccents(const std::vector<float>& rise, const std::vector<float>& env,
+                                            float env_max, int win, int gap) {
+    std::vector<int> picks;
+    const int n = int(rise.size());
+    int last = -1000000;
+    for (int f = 2; f + 2 < n; ++f) {
+        double sum = 0.0, sq = 0.0;
+        int    m = 0;
+        for (int k = std::max(0, f - win); k < std::min(n, f + win); ++k, ++m) {
+            sum += rise[size_t(k)];
+            sq  += double(rise[size_t(k)]) * rise[size_t(k)];
+        }
+        const double mean = sum / m, sd = std::sqrt(std::max(0.0, sq / m - mean * mean));
+        float near = 0.f;
+        for (int k = f - 2; k <= f + 2; ++k) near = std::max(near, rise[size_t(k)]);
+        if (rise[size_t(f)] >= near && rise[size_t(f)] > mean + 1.5 * sd + 0.8 &&
+            env[size_t(f)] > 0.01f * env_max && f - last >= gap) {
+            picks.push_back(f);
+            last = f;
+        }
+    }
+    return picks;
+}
+
+// Hits and accents of every source, by one detector: the rise of the source's envelope
+// (a band-passed peak follower for the bands and the full spectrum, the level itself for
+// Brightness and Change).
+void AudioAnalyzer::DetectEvents(const std::vector<float>& samples, int sr, int hop,
+                                 const AudioBandSettings& bands, std::vector<FrameData>& frames) {
     const int n = int(frames.size());
     if (n < 8) return;
-    const std::vector<float> low  = BandEnvelope(samples, sr, hop, n, 40.f, 110.f);
-    const std::vector<float> lmid = BandEnvelope(samples, sr, hop, n, 150.f, 700.f);
-    const std::vector<float> kick = RiseStrength(low);
-    const std::vector<float> chug = RiseStrength(lmid);
-    const float low_max  = *std::max_element(low.begin(), low.end());
-    const float lmid_max = *std::max_element(lmid.begin(), lmid.end());
-    const float fps = float(sr) / float(hop);
-    const int   gap = std::max(1, int(std::lround(0.066f * fps)));   // 66 ms
-    const int pulse_win = std::max(4, int(std::lround(0.66f * fps)));
-    // Strengths relative to the 90th percentile of the picked pulses, so a typical kick is
+    const float fps       = float(sr) / float(hop);
+    const int   pulse_win = std::max(4, int(std::lround(0.66f * fps)));
+    const int   accent_win = std::max(2, int(std::lround(0.33f * fps)));
+    const int   accent_gap = std::max(1, int(std::lround(0.25f * fps)));
+    // Strengths relative to the 90th percentile of the picked pulses, so a typical hit is
     // around one half rather than lost under the track's single loudest one.
     auto scale_of = [](const std::vector<float>& rise, const std::vector<int>& picks) {
         if (picks.empty()) return 1.f;
@@ -123,37 +146,48 @@ void AudioAnalyzer::DetectTransients(const std::vector<float>& samples, int sr, 
         std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(k), v.end());
         return std::max(1e-6f, v[k]);
     };
-    const std::vector<int> kicks = PickPulses(kick, low, low_max, pulse_win, gap);
-    const std::vector<int> chugs = PickPulses(chug, lmid, lmid_max, pulse_win, gap);
-    const float kick_scale = scale_of(kick, kicks), chug_scale = scale_of(chug, chugs);
-    for (int f : kicks) {
-        frames[size_t(f)].kick = true;
-        frames[size_t(f)].kick_strength = std::min(1.f, kick[size_t(f)] / kick_scale);
-    }
-    for (int f : chugs) {
-        frames[size_t(f)].chug = true;
-        frames[size_t(f)].chug_strength = std::min(1.f, chug[size_t(f)] / chug_scale);
-    }
-    // Hits: a low-band rise far above its neighbourhood, e.g. the band coming back in
-    // after a stop.
-    const int win = std::max(2, int(std::lround(0.33f * fps)));
-    int last = -1000;
-    for (int f = 2; f + 2 < n; ++f) {
-        double sum = 0.0, sq = 0.0;
-        int    m = 0;
-        for (int k = std::max(0, f - win); k < std::min(n, f + win); ++k, ++m) {
-            sum += kick[size_t(k)];
-            sq  += double(kick[size_t(k)]) * kick[size_t(k)];
+    for (int s = 0; s < kAudioSourceCount; ++s) {
+        std::vector<float> env;
+        if (s < kSpectrumBands)
+            env = BandEnvelope(samples, sr, hop, n, bands.edges[s], bands.edges[s + 1]);
+        else if (s == kSourceFull)
+            env = BandEnvelope(samples, sr, hop, n, bands.edges[0], bands.edges[kSpectrumBands]);
+        else
+            for (const FrameData& fd : frames) env.push_back(fd.level[s]);
+        const std::vector<float> rise = RiseStrength(env);
+        const float env_max = std::max(1e-9f, *std::max_element(env.begin(), env.end()));
+        const int   gap = std::max(1, int(std::lround(std::max(0.f, bands.hit_gap[s]) * fps)));
+        const std::vector<int> hits =
+            PickPulses(rise, env, env_max, pulse_win, gap, std::clamp(bands.hit_sensitivity[s], 0.f, 1.f));
+        const float scale = scale_of(rise, hits);
+        for (int f : hits) {
+            frames[size_t(f)].hit[s]      = true;
+            frames[size_t(f)].strength[s] = std::min(1.f, rise[size_t(f)] / scale);
         }
-        const double mean = sum / m, sd = std::sqrt(std::max(0.0, sq / m - mean * mean));
-        float near = 0.f;
-        for (int k = f - 2; k <= f + 2; ++k) near = std::max(near, kick[size_t(k)]);
-        if (kick[size_t(f)] >= near && kick[size_t(f)] > mean + 1.5 * sd + 0.8 &&
-            low[size_t(f)] > 0.01f * low_max && f - last >= int(0.25f * fps)) {
-            frames[size_t(f)].hit = true;
-            last = f;
+        for (int f : PickAccents(rise, env, env_max, accent_win, accent_gap)) {
+            frames[size_t(f)].accent[s] = true;
+            if (!frames[size_t(f)].hit[s])
+                frames[size_t(f)].strength[s] = std::min(1.f, rise[size_t(f)] / scale);
         }
     }
+}
+
+void AudioAnalysis::index_events() {
+    const size_t n = frames.size();
+    for (int s = 0; s < kAudioSourceCount; ++s)
+        for (int k = 0; k < 2; ++k) {
+            last_event[s][k].assign(n, -1);
+            event_count[s][k].assign(n, 0);
+            int last = -1, count = 0;
+            for (size_t f = 0; f < n; ++f) {
+                if (k == 0 ? frames[f].hit[s] : frames[f].accent[s]) {
+                    last = int(f);
+                    ++count;
+                }
+                last_event[s][k][f]  = last;
+                event_count[s][k][f] = count;
+            }
+        }
 }
 
 AudioAnalysis AudioAnalyzer::analyze(const AudioFile& file) {
@@ -161,17 +195,22 @@ AudioAnalysis AudioAnalyzer::analyze(const AudioFile& file) {
 }
 
 AudioAnalysis AudioAnalyzer::analyze(const AudioFile& file, Config cfg) {
-    const auto& samples  = file.mono_samples();
-    const int   sr       = file.sample_rate();
+    AudioAnalysis out = analyze(file.mono_samples(), file.sample_rate(), cfg);
+    out.duration = static_cast<float>(file.duration());
+    return out;
+}
+
+AudioAnalysis AudioAnalyzer::analyze(const std::vector<float>& samples, int sr, Config cfg) {
     const int   hop      = std::max(1, static_cast<int>(sr / cfg.fps));
     const int   n_frames = static_cast<int>(samples.size()) / hop;
     const int   n_bins   = cfg.fft_size / 2 + 1;
 
     AudioAnalysis out;
     out.fps         = cfg.fps;
-    out.duration    = static_cast<float>(file.duration());
+    out.duration    = sr > 0 ? float(samples.size()) / float(sr) : 0.f;
     out.sample_rate = sr;
     out.fft_size    = cfg.fft_size;
+    out.bands       = cfg.bands;
 
     if (n_frames <= 0)
         return out;
@@ -187,12 +226,13 @@ AudioAnalysis AudioAnalyzer::analyze(const AudioFile& file, Config cfg) {
     const auto hann = make_hann_window(cfg.fft_size);
     const int  half = cfg.fft_size / 2;
 
-    const int bass_lo   = freq_to_bin(20.f,    sr, cfg.fft_size);
-    const int bass_hi   = freq_to_bin(250.f,   sr, cfg.fft_size);
-    const int mid_lo    = freq_to_bin(250.f,   sr, cfg.fft_size);
-    const int mid_hi    = freq_to_bin(4000.f,  sr, cfg.fft_size);
-    const int treble_lo = freq_to_bin(4000.f,  sr, cfg.fft_size);
-    const int treble_hi = freq_to_bin(20000.f, sr, cfg.fft_size);
+    // FFT bins of each band, edge to edge: a bin on an edge belongs to the band above.
+    int band_lo[kSpectrumBands], band_hi[kSpectrumBands];
+    for (int b = 0; b < kSpectrumBands; ++b) {
+        band_lo[b] = freq_to_bin(cfg.bands.edges[b], sr, cfg.fft_size);
+        band_hi[b] = std::max(band_lo[b],
+                              freq_to_bin(cfg.bands.edges[b + 1], sr, cfg.fft_size) - (b + 1 < kSpectrumBands ? 1 : 0));
+    }
 
     std::vector<float> mag(n_bins);
     std::vector<float> prev_mag(n_bins, 0.f);
@@ -218,19 +258,18 @@ AudioAnalysis AudioAnalyzer::analyze(const AudioFile& file, Config cfg) {
         FrameData& fd = out.frames[f];
         fd.spectrum.assign(mag.begin(), mag.end());
 
-        // RMS over hop window
+        // Loudness: RMS over the hop window.
         {
             float sum = 0.f;
             int   n   = 0;
             for (int i = center; i < center + hop && i < static_cast<int>(samples.size()); ++i, ++n)
                 sum += samples[i] * samples[i];
-            fd.rms = n > 0 ? std::sqrt(sum / n) : 0.f;
+            fd.level[kSourceFull] = n > 0 ? std::sqrt(sum / n) : 0.f;
         }
 
         // Band energy (sqrt brings to perceptually linear scale)
-        fd.bass   = std::sqrt(band_energy(mag.data(), bass_lo,   bass_hi));
-        fd.mid    = std::sqrt(band_energy(mag.data(), mid_lo,    mid_hi));
-        fd.treble = std::sqrt(band_energy(mag.data(), treble_lo, treble_hi));
+        for (int b = 0; b < kSpectrumBands; ++b)
+            fd.level[b] = std::sqrt(band_energy(mag.data(), band_lo[b], band_hi[b]));
 
         // Spectral centroid
         {
@@ -240,7 +279,7 @@ AudioAnalysis AudioAnalyzer::analyze(const AudioFile& file, Config cfg) {
                 num += freq * mag[i];
                 den += mag[i];
             }
-            fd.spectral_centroid = den > 1e-8f ? num / den : 0.f;
+            fd.level[kSourceBrightness] = den > 1e-8f ? num / den : 0.f;
         }
 
         // Spectral flux: sum of positive magnitude increases
@@ -250,7 +289,7 @@ AudioAnalysis AudioAnalyzer::analyze(const AudioFile& file, Config cfg) {
                 float d = mag[i] - prev_mag[i];
                 if (d > 0.f) flux += d;
             }
-            fd.spectral_flux = flux;
+            fd.level[kSourceChange] = flux;
         }
         prev_mag = mag;
     }
@@ -259,69 +298,16 @@ AudioAnalysis AudioAnalyzer::analyze(const AudioFile& file, Config cfg) {
     fftwf_free(fft_out);
     fftwf_free(fft_in);
 
-    // ── Pass 2: Normalize scalar features to [0, 1] ───────────────────
-    {
-        float max_rms = 0, max_bass = 0, max_mid = 0, max_treble = 0;
-        float max_cent = 0, max_flux = 0;
-        for (const auto& fd : out.frames) {
-            max_rms    = std::max(max_rms,    fd.rms);
-            max_bass   = std::max(max_bass,   fd.bass);
-            max_mid    = std::max(max_mid,    fd.mid);
-            max_treble = std::max(max_treble, fd.treble);
-            max_cent   = std::max(max_cent,   fd.spectral_centroid);
-            max_flux   = std::max(max_flux,   fd.spectral_flux);
-        }
-        auto div = [](float v, float m) { return m > 1e-8f ? v / m : 0.f; };
-        for (auto& fd : out.frames) {
-            fd.rms               = div(fd.rms,               max_rms);
-            fd.bass              = div(fd.bass,              max_bass);
-            fd.mid               = div(fd.mid,               max_mid);
-            fd.treble            = div(fd.treble,            max_treble);
-            fd.spectral_centroid = div(fd.spectral_centroid, max_cent);
-            fd.spectral_flux     = div(fd.spectral_flux,     max_flux);
-        }
+    // ── Pass 2: Normalize the levels to [0, 1] ─────────────────────────
+    for (int s = 0; s < kAudioSourceCount; ++s) {
+        float peak = 0.f;
+        for (const auto& fd : out.frames) peak = std::max(peak, fd.level[s]);
+        for (auto& fd : out.frames) fd.level[s] = peak > 1e-8f ? fd.level[s] / peak : 0.f;
     }
 
-    // ── Pass 3: Beat detection on normalized RMS ──────────────────────
-    {
-        std::deque<float> history;
-        const int min_gap  = std::max(1, static_cast<int>(cfg.fps * 0.25f));
-        int       last_beat = -min_gap;
-
-        for (int f = 0; f < n_frames; ++f) {
-            float e = out.frames[f].rms;
-            history.push_back(e);
-            if (static_cast<int>(history.size()) > cfg.beat_history)
-                history.pop_front();
-
-            float mean = std::accumulate(history.begin(), history.end(), 0.f)
-                         / static_cast<float>(history.size());
-
-            if (e > 0.1f && e > cfg.beat_sensitivity * mean && (f - last_beat) >= min_gap) {
-                out.frames[f].beat = true;
-                last_beat = f;
-            }
-        }
-    }
-
-    // ── Pass 5: Kicks, chugs and hits ──────────────────────────────────
-    DetectTransients(samples, sr, hop, out.frames);
-
-    // ── Pass 4: Onset detection on normalized spectral flux ───────────
-    {
-        const int min_gap   = std::max(1, static_cast<int>(cfg.fps * 0.05f));
-        int       last_onset = -min_gap;
-
-        for (int f = 0; f < n_frames; ++f) {
-            if (out.frames[f].spectral_flux > cfg.onset_threshold
-                && (f - last_onset) >= min_gap)
-            {
-                out.frames[f].onset = true;
-                last_onset = f;
-            }
-        }
-    }
-
+    // ── Pass 3: Hits and accents of every source ──────────────────────
+    DetectEvents(samples, sr, hop, cfg.bands, out.frames);
+    out.index_events();
     return out;
 }
 

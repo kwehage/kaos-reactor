@@ -12,20 +12,25 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QHBoxLayout>
 #include <QLabel>
+#include <QMediaPlayer>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QProgressBar>
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QSaveFile>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrent>
 
 #include <memory>
@@ -164,11 +169,48 @@ void App::choose_onnx_runtime() {
 bool App::model_depth_in_use() const {
     for (const MaskParams& m : effect_params_.masks)
         if (int(m.shape + 0.5f) == kMaskModelDepth) return true;
-    return false;
+    const auto on = [this](int fx) {
+        return effect_widgets_[fx].enabled_cb && effect_widgets_[fx].enabled_cb->isChecked();
+    };
+    const EffectParams& p = effect_params_;
+    return (on(FX_DEPTH_FOG) && p.fog_source < 0.5f) ||
+           (on(FX_DEPTH_PARALLAX) && p.par_source < 0.5f) ||
+           (dof_enabled_cb_ && dof_enabled_cb_->isChecked() && p.dof_source < 0.5f) ||
+           (pixel_sort_enabled_cb_ && pixel_sort_enabled_cb_->isChecked() && int(p.sort_key + 0.5f) == 3) ||
+           (slit_scan_enabled_cb_ && slit_scan_enabled_cb_->isChecked() && int(p.scan_mode + 0.5f) == 5);
+}
+
+// A depth effect was turned on or off, or changed its source: load or drop the map.
+void App::depth_users_changed() {
+    depth_shown_.clear();
+    update_media_display(media_display_s_, false);
+    refresh_depth_notes();
+}
+
+void App::refresh_depth_notes() {
+    const bool have = !depth_shown_.isEmpty();
+    for (const DepthNote& n : depth_notes_)
+        n.label->setVisible(!have && n.source->currentIndex() == n.model_index);
+}
+
+void App::set_fog_color(const QColor& c) {
+    effect_params_.fog_color[0] = float(c.redF());
+    effect_params_.fog_color[1] = float(c.greenF());
+    effect_params_.fog_color[2] = float(c.blueF());
+    if (fog_color_btn_)
+        fog_color_btn_->setStyleSheet(QString("QPushButton { background: %1; border: 1px solid #555; }")
+                                          .arg(c.name()));
+    if (time_label_) update_time_label(static_cast<int>(media_player_->position()));
 }
 
 void App::update_model_depth(const QString& media_path, bool is_video, double frame_ms) {
     if (!preview_widget_) return;
+    const bool had = !depth_shown_.isEmpty();
+    show_model_depth(media_path, is_video, frame_ms);
+    if (had != !depth_shown_.isEmpty()) refresh_depth_notes();
+}
+
+void App::show_model_depth(const QString& media_path, bool is_video, double frame_ms) {
     if (media_path.isEmpty() || !model_depth_in_use()) {
         if (!depth_shown_.isEmpty()) preview_widget_->set_depth_image(QImage());
         depth_shown_.clear();
@@ -206,7 +248,7 @@ void App::update_model_depth(const QString& media_path, bool is_video, double fr
 // timeline that has none yet, off the interface thread.
 void App::compute_model_depth() {
     if (depth_watcher_ && depth_watcher_->isRunning()) {
-        if (depth_progress_) depth_progress_->show();
+        if (depth_dialog_) depth_dialog_->show();
         return;
     }
     const QString model = DepthModelInfo::CachePath();
@@ -279,52 +321,147 @@ void App::start_model_depth() {
         return;
     }
 
-    if (!depth_progress_) {
-        depth_progress_ = new QProgressDialog(this);
-        depth_progress_->setWindowTitle("Model Depth");
-        depth_progress_->setRange(0, 1000);
-        depth_progress_->setMinimumDuration(0);
-        depth_progress_->setWindowModality(Qt::NonModal);
-        connect(depth_progress_, &QProgressDialog::canceled, this, [this]() { depth_cancel_ = true; });
-    }
-    depth_progress_->setLabelText("Starting the depth model...");
-    depth_progress_->setValue(0);
-    depth_progress_->show();
+    ensure_depth_dialog();
+    const QString model_line = QString("%1 at %2 px (shorter side), %3")
+                                   .arg(DepthModelInfo::Name()).arg(depth_settings_.short_side)
+                                   .arg(QFileInfo(model).fileName());
+    const QString rate_line = depth_settings_.rate > 0
+        ? QString("the model runs %1 times a second; frames between are blended").arg(depth_settings_.rate)
+        : QString("the model runs on every frame");
+    const int already = int(seen.size()) - int(items.size());
+    depth_text_->setText(QString("<b>Starting</b><br>Model: %1<br>%2").arg(model_line.toHtmlEscaped(), rate_line));
+    depth_bar_->setValue(0);
+    depth_cancel_btn_->setVisible(true);
+    depth_cancel_btn_->setEnabled(true);
+    depth_close_btn_->setVisible(false);
+    depth_dialog_->show();
     depth_cancel_ = false;
     if (!depth_watcher_) depth_watcher_ = new QFutureWatcher<void>(this);
     depth_watcher_->disconnect();
-    auto messages = std::make_shared<QStringList>();
-    connect(depth_watcher_, &QFutureWatcher<void>::finished, this, [this, messages]() {
-        depth_progress_->hide();
-        const QString text = messages->join("\n");
-        statusBar()->showMessage(messages->isEmpty() ? QString() : messages->back());
-        auto* box = new QMessageBox(QMessageBox::Information, "Model Depth", text,
-                                    QMessageBox::Ok, this);
-        box->setAttribute(Qt::WA_DeleteOnClose);
-        box->open();
+    struct Done { QString name; DepthPass::Result r; };
+    auto done = std::make_shared<std::vector<Done>>();
+    auto clock = std::make_shared<QElapsedTimer>();
+    clock->start();
+    const int n = int(items.size());
+    connect(depth_watcher_, &QFutureWatcher<void>::finished, this,
+            [this, done, clock, model_line, already, n]() {
+        // The summary, in the same dialog.
+        int clips = 0, frames = 0, runs = 0, w = 0, h = 0;
+        QString device, cache;
+        QStringList failed, kept;
+        bool cancelled = false;
+        for (const Done& d : *done) {
+            if (d.r.ok) {
+                ++clips;
+                frames += d.r.frames;
+                runs   += d.r.model_runs;
+                w = d.r.width;
+                h = d.r.height;
+                kept << d.name;
+            } else if (d.r.cancelled) {
+                cancelled = true;
+            } else {
+                failed << QString("%1: %2").arg(d.name, d.r.message);
+            }
+            if (!d.r.device.isEmpty()) device = d.r.device;
+            cache = QFileInfo(d.r.out_path).absolutePath();
+        }
+        cancelled = cancelled || depth_cancel_;
+        const double secs = double(clock->elapsed()) / 1000.0;
+        QStringList lines;
+        lines << QString("<b>%1</b>").arg(cancelled ? "Cancelled" : failed.isEmpty() ? "Finished" : "Finished with problems");
+        lines << QString("Computed %1 of %2 clip%3, %4 frame%5 (%6 model run%7) in %8 s%9.")
+                     .arg(clips).arg(n).arg(n == 1 ? "" : "s").arg(frames).arg(frames == 1 ? "" : "s")
+                     .arg(runs).arg(runs == 1 ? "" : "s").arg(secs, 0, 'f', 1)
+                     .arg(frames > 0 ? QString(", %1 ms per frame").arg(1000.0 * secs / frames, 0, 'f', 0) : QString());
+        lines << "Model: " + model_line.toHtmlEscaped();
+        if (!device.isEmpty()) lines << "Device: " + device.toHtmlEscaped();
+        if (w > 0) lines << QString("Depth maps: %1 × %2 px").arg(w).arg(h);
+        if (!cache.isEmpty()) lines << "Cached in: " + QDir::toNativeSeparators(cache).toHtmlEscaped();
+        if (already > 0) lines << QString("%1 clip%2 already had depth and %3 skipped.")
+                                      .arg(already).arg(already == 1 ? "" : "s").arg(already == 1 ? "was" : "were");
+        if (cancelled)
+            lines << (kept.isEmpty() ? QString("Nothing was kept: the clip in progress was discarded.")
+                                     : "Kept: " + kept.join(", ").toHtmlEscaped() +
+                                           "; the clip in progress was discarded.");
+        for (const QString& f : failed) lines << "Failed: " + f.toHtmlEscaped();
+        depth_text_->setText(lines.join("<br>"));
+        depth_bar_->setValue(cancelled ? depth_bar_->value() : 1000);
+        depth_cancel_btn_->setVisible(false);
+        depth_close_btn_->setVisible(true);
+        depth_dialog_->show();
+        statusBar()->showMessage(QString("Model Depth: %1 of %2 clips, %3 frames in %4 s")
+                                     .arg(clips).arg(n).arg(frames).arg(secs, 0, 'f', 1));
         depth_shown_.clear();
         update_media_display(media_display_s_, false);
     });
     const DepthSettings settings = depth_settings_;
-    depth_watcher_->setFuture(QtConcurrent::run([this, items, settings, model, messages]() {
-        const int n = int(items.size());
+    depth_watcher_->setFuture(QtConcurrent::run([this, items, settings, model, done, clock, n, model_line]() {
         for (int i = 0; i < n && !depth_cancel_; ++i) {
             const QString name = QFileInfo(items[i].path).fileName();
-            const auto report = [this, i, n, name](double f) {
-                QMetaObject::invokeMethod(this, [this, i, n, name, f]() {
-                    if (!depth_progress_) return;
-                    depth_progress_->setLabelText(QString("Computing the depth of %1 (%2 of %3)...")
-                                                      .arg(name).arg(i + 1).arg(n));
-                    depth_progress_->setValue(int((i + f) / n * 1000.0));
+            const auto report = [this, i, n, name, clock, model_line](const DepthPass::Progress& p) {
+                const double elapsed = double(clock->elapsed()) / 1000.0;
+                QMetaObject::invokeMethod(this, [this, i, n, name, p, elapsed, model_line]() {
+                    if (!depth_dialog_) return;
+                    const double all = (i + p.fraction) / n;
+                    QStringList lines;
+                    lines << QString("<b>%1…</b>").arg(p.stage.toHtmlEscaped());
+                    lines << "Model: " + model_line.toHtmlEscaped();
+                    if (!p.device.isEmpty()) lines << "Runs on: " + p.device.toHtmlEscaped();
+                    if (!p.fallback.isEmpty()) lines << "Not on the GPU: " + p.fallback.toHtmlEscaped();
+                    QString clip = QString("Clip %1 of %2: %3").arg(i + 1).arg(n).arg(name.toHtmlEscaped());
+                    if (p.frame > 0)
+                        clip += p.frames > 0 ? QString(", frame %1 of %2").arg(p.frame).arg(p.frames)
+                                             : QString(", frame %1").arg(p.frame);
+                    lines << clip;
+                    if (p.width > 0) lines << QString("Analysed at %1 × %2 px").arg(p.width).arg(p.height);
+                    QString time = QString("Elapsed %1 s").arg(elapsed, 0, 'f', 0);
+                    if (all > 0.02) time += QString(", about %1 s left").arg(elapsed * (1.0 - all) / all, 0, 'f', 0);
+                    if (p.ms_per_frame > 0.0) time += QString(", %1 ms per frame").arg(p.ms_per_frame, 0, 'f', 0);
+                    lines << time;
+                    depth_text_->setText(lines.join("<br>"));
+                    depth_bar_->setValue(int(all * 1000.0));
                 }, Qt::QueuedConnection);
             };
             const DepthPass::Result r = DepthPass::Run(items[i].path, items[i].video, settings,
                                                        model, &depth_cancel_, report);
-            *messages << (r.ok ? r.message : name + ": " + r.message);
+            QMetaObject::invokeMethod(this, [done, name, r]() { done->push_back({name, r}); },
+                                      Qt::BlockingQueuedConnection);
             if (!r.ok && !r.cancelled && r.provider.isEmpty()) break;   // the model would not open
         }
-        if (messages->isEmpty()) *messages << "cancelled";
     }));
+}
+
+void App::ensure_depth_dialog() {
+    if (depth_dialog_) return;
+    depth_dialog_ = new QDialog(this);
+    depth_dialog_->setWindowTitle("Model Depth");
+    depth_dialog_->setWindowModality(Qt::NonModal);
+    depth_dialog_->setFixedWidth(480);
+    auto* l = new QVBoxLayout(depth_dialog_);
+    depth_text_ = new QLabel();
+    depth_text_->setWordWrap(true);
+    depth_text_->setTextFormat(Qt::RichText);
+    depth_text_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    depth_text_->setMinimumHeight(140);
+    depth_text_->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    l->addWidget(depth_text_, 1);
+    depth_bar_ = new QProgressBar();
+    depth_bar_->setRange(0, 1000);
+    depth_bar_->setTextVisible(false);
+    l->addWidget(depth_bar_);
+    auto* buttons = new QHBoxLayout();
+    buttons->addStretch(1);
+    depth_cancel_btn_ = new QPushButton("Cancel");
+    depth_close_btn_  = new QPushButton("Close");
+    buttons->addWidget(depth_cancel_btn_);
+    buttons->addWidget(depth_close_btn_);
+    l->addLayout(buttons);
+    connect(depth_cancel_btn_, &QPushButton::clicked, this, [this]() {
+        depth_cancel_ = true;
+        depth_cancel_btn_->setEnabled(false);
+    });
+    connect(depth_close_btn_, &QPushButton::clicked, depth_dialog_, &QDialog::hide);
 }
 
 } // namespace kaos::reactor
