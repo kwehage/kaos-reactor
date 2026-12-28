@@ -149,7 +149,7 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           pacboy: >-
             gcc:p
@@ -200,9 +200,9 @@ jobs:
           # Qt DLLs and platform plugins
           windeployqt6 --no-translations $DIST/kaos-reactor.exe
 
-          # MinGW runtime and third-party DLLs (libsndfile, fftw, libstdc++, etc.)
+          # UCRT runtime and third-party DLLs (libsndfile, fftw, libstdc++, etc.)
           ldd build/kaos-reactor.exe \
-            | grep '/mingw64/' \
+            | grep '/ucrt64/' \
             | awk '{ print $3 }' \
             | xargs -I{} cp {} $DIST/
 
@@ -213,9 +213,9 @@ jobs:
             --backend pacman \
             --bundle $DIST \
             --out $DIST \
-            --search /mingw64/bin \
-            --search /mingw64/share/qt6/plugins \
-            --extra-package mingw-w64-x86_64-nlohmann-json \
+            --search /ucrt64/bin \
+            --search /ucrt64/share/qt6/plugins \
+            --extra-package mingw-w64-ucrt-x86_64-nlohmann-json \
             --sources third-party-sources \
             --platform windows-x86_64
 
