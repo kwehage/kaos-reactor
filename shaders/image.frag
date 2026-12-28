@@ -183,7 +183,7 @@ layout(std140, binding = 1) uniform UBO {
     vec4 depth_cfg;       // Model Depth map present, frame pass (uv is the frame position)
     vec4 depth_xf;        // how the depth map is framed: aspect ratio, pan x, pan y, zoom
     vec4 depth_xf2;       // cinematic zoom, pan x, pan y of the main pass; its viewport ratio
-    vec4 stage_cfg;       // pass mode: 0 effects, 1 composite a stage, 2 Depth of Field
+    vec4 stage_cfg;       // pass mode: 0 effects, 1 composite a stage, 2 Depth of Field, 3 Luma Depth
     vec4 stage_comp;      // the stage's mask, invert, blend mode, 1 - opacity
     vec4 fog_cfg;         // Depth Fog intensity, density, start, end
     vec4 fog_cfg2;        // fog colour rgb, height falloff
@@ -1592,6 +1592,43 @@ float parallax_nearness(vec2 s) {
     if (hi - lo > 0.12) d = d > 0.5 * (lo + hi) ? hi : lo;
     return 1.0 - d;
 }
+// A far surface right beside a near thing's edge still holds that edge's fringe
+// (the picture's edge falls a texel or two outside the model's). Where the move
+// uncovers it, the fringe would stay behind as a thin line along the gap, so such
+// a point is read a few texels farther from the edge, as the gap fill is; never
+// farther than the move spreads things apart, so the still picture is unchanged.
+// True when no point 1.5 texels around p is nearer than depth d by an edge's jump.
+bool parallax_edge_clear(vec2 p, float d, vec2 texel) {
+    for (int i = 0; i < 8; ++i) {
+        vec2 dir = vec2(cos(float(i) * 0.785398), sin(float(i) * 0.785398));
+        if (d - depth_map(clamp(p + texel * 1.5 * dir, 0.0, 1.0)) > 0.12) return false;
+    }
+    return d - depth_map(clamp(p, 0.0, 1.0)) <= 0.12;
+}
+vec2 parallax_clear_edge(vec2 s, float spread) {
+    const float CLEAR = 6.0;   // texels, as the gap fill keeps clear of the edge
+    if (spread < 0.25) return s;
+    vec2  texel = 1.0 / vec2(textureSize(u_depth, 0));
+    float d     = depth_map(clamp(s, 0.0, 1.0));
+    for (int ring = 1; ring <= 4; ++ring) {
+        float r      = 1.5 * float(ring);
+        vec2  toward = vec2(0.0);
+        for (int i = 0; i < 8; ++i) {
+            vec2  dir = vec2(cos(float(i) * 0.785398), sin(float(i) * 0.785398));
+            float t   = depth_map(clamp(s + texel * r * dir, 0.0, 1.0));
+            if (d - t > 0.12) toward += dir * (d - t);
+        }
+        if (dot(toward, toward) > 0.0) {
+            // In a narrow gap (sky between branches) the full push would cross to
+            // the fringe on its far side: take the longest push that lands clear.
+            vec2 away = -normalize(toward) * texel;
+            for (float clear = min(CLEAR + 1.5 - r, spread); clear >= 1.0; clear *= 0.5)
+                if (parallax_edge_clear(s + away * clear, d, texel)) return s + away * clear;
+            return s;
+        }
+    }
+    return s;
+}
 vec2 depth_parallax_uv(vec2 uv) {
     if (!have_depth(u.par_cfg.w)) return uv;
     float amt   = u.par_cfg.x * 0.08 * (1.0 + 1.5 * u.par_cfg2.x * FXA(FX_DEPTH_PARALLAX, 0));
@@ -1642,7 +1679,16 @@ vec2 depth_parallax_uv(vec2 uv) {
         if (parallax_nearness(parallax_source(q, shift, push, m)) >= m) lo = m; else hi = m;
     }
     float hit = lo;
-    return clamp(parallax_source(q, shift, push, hit), 0.0, 1.0);
+    vec2  s   = parallax_source(q, shift, push, hit);
+    if (u.par_cfg.w < 0.5) {
+        // How far the move carries near things over far ones here, in texels: the
+        // width of the gaps it can open.
+        vec2  texel  = 1.0 / vec2(textureSize(u_depth, 0));
+        float spread = length((parallax_source(q, shift, push, 1.0)
+                             - parallax_source(q, shift, push, 0.0)) / texel);
+        s = parallax_clear_edge(s, spread);
+    }
+    return clamp(s, 0.0, 1.0);
 }
 
 // Depth of Field: the circle of confusion grows with the distance from the focus
@@ -1687,6 +1733,10 @@ vec3 depth_of_field(vec2 uv) {
 void main() {
     // A stage pass: blend a stage's result (u_image) over the picture before it
     // (u_image_b) through its mask, or run Depth of Field over the picture.
+    if (u.stage_cfg.x > 2.5) {   // the Luma Depth that Depth of Field reads
+        out_color = vec4(vec3(luma_depth_at(frag_uv)), 1.0);
+        return;
+    }
     if (u.stage_cfg.x > 0.5) {
         vec2 suv = frag_uv;
         vec2 p   = mask_pos();

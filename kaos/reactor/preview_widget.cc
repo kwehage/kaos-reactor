@@ -1113,7 +1113,7 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
             cb->resourceUpdate(keep);
         }
         if (chain[i].stage == FX_DEPTH_OF_FIELD) {
-            picture  = draw_stage_pass(cb, after_stage_[slot].pass, 2, row, picture, picture, region);
+            picture  = draw_depth_of_field(cb, after_stage_[slot].pass, row, picture, region);
             bindings = after_stage_[slot].pass.out_bindings;
         } else if (chain[i].stage == FX_STAINED_GLASS) {
             const float dt   = step_seconds(glass_clock_);
@@ -1281,11 +1281,24 @@ void PreviewWidget::StagePass::release() {
     *this = {};
 }
 
+QRhiTexture* PreviewWidget::draw_depth_of_field(QRhiCommandBuffer* cb, StagePass& st, int row,
+                                                QRhiTexture* source, const QRectF& region) {
+    if (stage_params_.dof_source < 0.5f)
+        return draw_stage_pass(cb, st, 2, row, source, source, region);
+    QRhiTexture* luma = draw_stage_pass(cb, luma_depth_, 3, row, source, source, region);
+    return draw_stage_pass(cb, st, 2, row, source, source, region, true, luma);
+}
+
 QRhiTexture* PreviewWidget::draw_stage_pass(QRhiCommandBuffer* cb, StagePass& st, int mode,
                                             int row, QRhiTexture* source, QRhiTexture* pre,
-                                            const QRectF& region, bool cinematic) {
+                                            const QRectF& region, bool cinematic,
+                                            QRhiTexture* depth) {
     using B = QRhiShaderResourceBinding;
-    const QSize size = scene_rt_->pixelSize();
+    const QSize full = scene_rt_->pixelSize();
+    const QSize size = mode == 3 ? QSize(std::max(1, full.width() / 4),
+                                         std::max(1, full.height() / 4))
+                                 : full;
+    QRhiTexture* depth_map = depth ? depth : depth_texture_;
     if (!st.ubo) {
         st.ubo = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, sizeof(EffectUBO));
         st.ubo->create();
@@ -1310,7 +1323,7 @@ QRhiTexture* PreviewWidget::draw_stage_pass(QRhiCommandBuffer* cb, StagePass& st
         st.out_bindings->create();
     }
     if (!st.bindings || st.source_id != source->globalResourceId() ||
-        st.pre_id != pre->globalResourceId()) {
+        st.pre_id != pre->globalResourceId() || st.depth_id != depth_map->globalResourceId()) {
         delete st.bindings;
         st.bindings = rhi_->newShaderResourceBindings();
         st.bindings->setBindings({
@@ -1322,11 +1335,12 @@ QRhiTexture* PreviewWidget::draw_stage_pass(QRhiCommandBuffer* cb, StagePass& st
             B::sampledTexture(5, B::FragmentStage, lut_texture_, sampler_),
             B::sampledTexture(6, B::FragmentStage, layer_texture_[0], sampler_),
             B::sampledTexture(7, B::FragmentStage, layer_texture_[1], sampler_),
-            B::sampledTexture(8, B::FragmentStage, depth_texture_, sampler_),
+            B::sampledTexture(8, B::FragmentStage, depth_map, sampler_),
         });
         st.bindings->create();
         st.source_id = source->globalResourceId();
         st.pre_id    = pre->globalResourceId();
+        st.depth_id  = depth_map->globalResourceId();
     }
 
     EffectUBO ubo = frame_pass_ubo(region);
@@ -1344,6 +1358,17 @@ QRhiTexture* PreviewWidget::draw_stage_pass(QRhiCommandBuffer* cb, StagePass& st
     ubo.stage_comp[2] = on ? p.fx_blend[row] : 0.f;
     ubo.stage_comp[3] = on ? std::clamp(p.fx_opacity[row], 0.f, 1.f) : 0.f;
     ubo.dof_cfg2[2]   = music_is_live() ? music_value(kAudioDof, 0) : 0.f;
+    if (depth) {
+        // Depth of Field reads the Luma Depth drawn for it as its depth map, which
+        // is framed like `source`: the same aspect crop, no pan, zoom or move.
+        ubo.dof_cfg[3]   = 0.f;
+        ubo.depth_cfg[0] = 1.f;
+        ubo.depth_cfg[1] = 0.f;
+        const float xf[4]  = {ubo.image_ar, 0.f, 0.f, 1.f};
+        const float xf2[4] = {1.f, 0.f, 0.f, ubo.viewport_ar};
+        std::copy_n(xf, 4, ubo.depth_xf);
+        std::copy_n(xf2, 4, ubo.depth_xf2);
+    }
 
     const float w = float(size.width()), h = float(size.height());
     auto* batch = rhi_->nextResourceUpdateBatch();
@@ -4461,6 +4486,7 @@ void PreviewWidget::cleanup() {
         after = {};
     }
     scene_comp_.release();
+    luma_depth_.release();
     delete stage_pre_;             stage_pre_              = nullptr;
     delete bg_texture_;            bg_texture_             = nullptr;
     delete scene_texture_;         scene_texture_          = nullptr;

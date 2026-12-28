@@ -297,7 +297,7 @@ private:
     struct StagePass {
         QRhiBuffer*                 ubo{nullptr};
         QRhiShaderResourceBindings* bindings{nullptr};      // image.frag over source, pre
-        quint64                     source_id{0}, pre_id{0};
+        quint64                     source_id{0}, pre_id{0}, depth_id{0};
         QRhiTexture*                out{nullptr};
         QRhiTextureRenderTarget*    rt{nullptr};
         QRhiRenderPassDescriptor*   rp{nullptr};
@@ -314,6 +314,7 @@ private:
     };
     AfterStage after_stage_[std::size(kStageEffects)];
     StagePass  scene_comp_;      // the 3D scene over the picture behind it
+    StagePass  luma_depth_;      // Luma Depth of the picture before Depth of Field
     QRhiTexture* stage_pre_{nullptr};   // the picture before a masked stage
     void draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after, QRhiTexture* source,
                           const std::vector<int>& effects, const QRectF& region);
@@ -321,10 +322,17 @@ private:
     EffectUBO frame_pass_ubo(const QRectF& region) const;
     // Mode 1: blends `source` (a stage's result) over `pre` with compositing row `row`.
     // Mode 2: Depth of Field over `source`, blended over it with that row.
-    // `cinematic` is false when the picture has not had the cinematic move yet.
+    // Mode 3: the Luma Depth of `source`, at a quarter of the size.
+    // `cinematic` is false when the picture has not had the cinematic move yet;
+    // `depth`, when given, is read as the depth map in place of Model Depth.
     QRhiTexture* draw_stage_pass(QRhiCommandBuffer* cb, StagePass& st, int mode, int row,
                                  QRhiTexture* source, QRhiTexture* pre, const QRectF& region,
-                                 bool cinematic = true);
+                                 bool cinematic = true, QRhiTexture* depth = nullptr);
+    // Depth of Field over `source` (mode 2 above). With Luma Depth, the depth is
+    // drawn once at a quarter size first, so the blur's taps read it instead of
+    // each averaging the picture around it.
+    QRhiTexture* draw_depth_of_field(QRhiCommandBuffer* cb, StagePass& st, int row,
+                                     QRhiTexture* source, const QRectF& region);
     bool comp_active(int row) const;
     DepthInput depth_input() const;   // for Pixel Sort and Slit-Scan
 
