@@ -2,14 +2,17 @@
 
 #include "kaos/reactor/depth_model.h"
 #include "kaos/reactor/layer_decoder.h"
+#include "kaos/reactor/onnx_runtime.h"
 
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QImage>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QThread>
 
 #include <algorithm>
 #include <cmath>
@@ -186,23 +189,59 @@ QString DepthPass::CachePath(const QString& media_path, bool is_video, const Dep
            (is_video ? ".mkv" : ".png");
 }
 
+QString DepthPass::DeviceName(const QString& provider) {
+    if (provider == "CPU")
+        return QString("CPU (%1 threads)").arg(std::max(1, QThread::idealThreadCount() - 1));
+    if (provider.isEmpty()) return QString();
+    QString gpu;
+#ifdef __linux__
+    // The NVIDIA driver names its GPUs here; other GPUs go unnamed.
+    for (const QString& dir : QDir("/proc/driver/nvidia/gpus").entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        QFile f("/proc/driver/nvidia/gpus/" + dir + "/information");
+        if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) continue;
+        for (const QString& line : QString::fromUtf8(f.readAll()).split('\n'))
+            if (line.startsWith("Model:")) gpu = line.mid(6).trimmed();
+        if (!gpu.isEmpty()) break;
+    }
+#endif
+    return gpu.isEmpty() ? QString("GPU (%1)").arg(provider) : QString("GPU (%1, %2)").arg(provider, gpu);
+}
+
 DepthPass::Result DepthPass::Run(const QString& media_path, bool is_video, const DepthSettings& s,
                                  const QString& model_path, const std::atomic<bool>* cancel,
-                                 const std::function<void(double)>& progress) {
+                                 const std::function<void(const Progress&)>& progress) {
     Result r;
     QElapsedTimer total;
     total.start();
     const QString out_path = CachePath(media_path, is_video, s);
+    r.out_path = out_path;
     QDir().mkpath(QFileInfo(out_path).absolutePath());
+    Progress pr;
+    const auto report = [&](const QString& stage) {
+        pr.stage = stage;
+        if (progress) progress(pr);
+    };
 
+    report("Loading ONNX Runtime");   // on first use; at once after that
     DepthModel model;
     QString message;
+    if (!OnnxRuntime::Instance().loaded()) {
+        r.message = OnnxRuntime::Instance().load_message();
+        return r;
+    }
+    report("Loading the model");
     if (!model.open(model_path, s.allow_gpu, &message)) {
         r.message = message;
         return r;
     }
     qInfo("%s", qPrintable(message));
     r.provider = model.provider();
+    pr.device  = QString("ONNX Runtime %1 on %2").arg(OnnxRuntime::Instance().version(), DeviceName(r.provider));
+    if (s.allow_gpu && r.provider == "CPU") {
+        const int colon = message.indexOf("): ");
+        pr.fallback = colon >= 0 ? message.mid(colon + 3) : message;
+    }
+    report("Warming up (the first run sets up the device)");
     DepthNormalizer norm(s.smoothing);
     QElapsedTimer model_timer;
     double model_ms = 0.0, run_ms = 0.0;
@@ -223,6 +262,16 @@ DepthPass::Result DepthPass::Run(const QString& media_path, bool is_video, const
         }
         ++r.model_runs;
         if (ok) norm.apply(raw, w, h, &depth);
+        if (r.model_runs == 1) {
+            pr.width  = w;
+            pr.height = h;
+            if (model.provider() != r.provider) {   // the GPU failed at its first run
+                pr.fallback = model.provider() == "CPU" ? r.provider + " failed at its first run" : QString();
+                r.provider  = model.provider();
+                pr.device   = QString("ONNX Runtime %1 on %2").arg(OnnxRuntime::Instance().version(),
+                                                                  DeviceName(r.provider));
+            }
+        }
         return ok;
     };
 
@@ -248,6 +297,7 @@ DepthPass::Result DepthPass::Run(const QString& media_path, bool is_video, const
         }
         r.ok = true;
         r.frames = 1;
+        pr.frame = pr.frames = 1;
     } else {
         LayerDecoder dec;
         if (!dec.open(media_path, 1920)) {
@@ -320,7 +370,15 @@ DepthPass::Result DepthPass::Run(const QString& media_path, bool is_video, const
                 last_ms   = ms;
                 have_last = true;
             }
-            if (progress && dec.duration_ms() > 0.0) progress(std::clamp(ms / dec.duration_ms(), 0.0, 1.0));
+            ++pr.frame;
+            if (dec.duration_ms() > 0.0) {
+                pr.fraction = std::clamp(ms / dec.duration_ms(), 0.0, 1.0);
+                // Frames in the clip, from the spacing of the frames so far.
+                if (pr.frame > 1 && ms > 0.0)
+                    pr.frames = std::max(pr.frame, int(std::lround(dec.duration_ms() / (ms / (pr.frame - 1)))));
+            }
+            pr.ms_per_frame = double(total.nsecsElapsed()) * 1e-6 / pr.frame;
+            report("Computing");
         }
         // The last frame closes the final blend.
         if (r.message.isEmpty() && have_last) {
@@ -341,6 +399,9 @@ DepthPass::Result DepthPass::Run(const QString& media_path, bool is_video, const
     r.run_ms   = r.model_runs > 1 ? run_ms / (r.model_runs - 1) : model.last_run_ms();
     r.total_s  = double(total.nsecsElapsed()) * 1e-9;
     r.provider = model.provider();   // a GPU that failed at the first run fell back
+    r.device   = DeviceName(r.provider);
+    r.width    = w;
+    r.height   = h;
     if (r.ok) {
         r.message = QString("Model Depth of %1: %2 frames, %3 model runs on %4, %5 ms per run "
                             "in ONNX Runtime and %6 ms with resizing (the first %7 ms), %8 s in all")
@@ -349,7 +410,8 @@ DepthPass::Result DepthPass::Run(const QString& media_path, bool is_video, const
                         .arg(r.first_run_ms, 0, 'f', 0).arg(r.total_s, 0, 'f', 1);
         qInfo("%s", qPrintable(r.message));
     }
-    if (progress) progress(1.0);
+    pr.fraction = 1.0;
+    report(r.ok ? "Done" : "Stopped");
     return r;
 }
 

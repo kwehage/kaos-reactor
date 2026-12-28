@@ -42,12 +42,29 @@ public:
         double  first_run_ms{0}; // the first, with the provider's set-up
         double  run_ms{0};       // average time inside ONNX Runtime, after the first
         double  total_s{0};
+        int     width{0}, height{0};   // size of the depth maps
+        QString device;                // provider and device, for people ("CUDA, RTX ...")
+        QString out_path;
+    };
+    // How a run is going, for the progress dialog.
+    struct Progress {
+        double  fraction{0};   // of this clip
+        QString stage;         // "Loading ONNX Runtime", "Loading the model", "Warming up", "Computing"
+        QString device;        // set once the model is open; may change if the GPU falls back
+        QString fallback;      // why the GPU is not used, when it was allowed
+        int     frame{0};      // frames read so far
+        int     frames{0};     // estimated frames in the clip (0 until known)
+        int     width{0}, height{0};   // size the model analyses
+        double  ms_per_frame{0};
     };
     // Computes the depth of `media_path` into CachePath(). `progress` is called
-    // from this thread with the fraction done. Runs on the calling thread.
+    // from this thread as the run goes. Runs on the calling thread.
     static Result Run(const QString& media_path, bool is_video, const DepthSettings& s,
                       const QString& model_path, const std::atomic<bool>* cancel,
-                      const std::function<void(double)>& progress);
+                      const std::function<void(const Progress&)>& progress);
+    // The provider with the device it runs on: "GPU (CUDA, NVIDIA GeForce RTX ...)" or
+    // "CPU (15 threads)".
+    static QString DeviceName(const QString& provider);
 };
 
 } // namespace kaos::reactor

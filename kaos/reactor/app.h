@@ -42,6 +42,7 @@ QT_FORWARD_DECLARE_CLASS(QLabel)
 QT_FORWARD_DECLARE_CLASS(QLineEdit)
 QT_FORWARD_DECLARE_CLASS(QPlainTextEdit)
 QT_FORWARD_DECLARE_CLASS(QNetworkAccessManager)
+QT_FORWARD_DECLARE_CLASS(QProgressBar)
 QT_FORWARD_DECLARE_CLASS(QProgressDialog)
 QT_FORWARD_DECLARE_CLASS(QRadioButton)
 QT_FORWARD_DECLARE_CLASS(QSpinBox)
@@ -553,7 +554,13 @@ private:
     QImage                        depth_still_;
     QFutureWatcher<void>*         depth_watcher_{nullptr};
     std::atomic<bool>             depth_cancel_{false};
-    QProgressDialog*              depth_progress_{nullptr};
+    // The Model Depth dialog: what runs and how far it is, then a summary.
+    QDialog*                      depth_dialog_{nullptr};
+    QLabel*                       depth_text_{nullptr};
+    QProgressBar*                 depth_bar_{nullptr};
+    QPushButton*                  depth_cancel_btn_{nullptr};
+    QPushButton*                  depth_close_btn_{nullptr};
+    void                          ensure_depth_dialog();
     QNetworkAccessManager*        depth_net_{nullptr};
     QCheckBox* layer_cb_[kOverlayLayers]{};
     QComboBox* layer_blend_combo_[kOverlayLayers]{};
