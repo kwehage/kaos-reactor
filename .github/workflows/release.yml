@@ -3,6 +3,15 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # A manual run builds the packages and keeps them as workflow artifacts;
+  # only a tag publishes a release.
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: Platforms to build
+        type: choice
+        options: [all, windows, linux]
+        default: all
 
 permissions:
   contents: write
@@ -10,6 +19,7 @@ permissions:
 jobs:
   # ── Linux → AppImage ─────────────────────────────────────────────────────────
   build-linux:
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.platforms != 'windows')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -112,13 +122,23 @@ jobs:
             AppDir kaos-reactor-${{ github.ref_name }}-linux-x86_64.AppImage
 
       - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
         with:
           files: |
             kaos-reactor-*.AppImage
             kaos-reactor-*-third-party-sources.tar*
 
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          name: kaos-reactor-linux-x86_64
+          path: |
+            kaos-reactor-*.AppImage
+            kaos-reactor-*-third-party-sources.tar*
+
   # ── Windows → zip ────────────────────────────────────────────────────────────
   build-windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms != 'linux'
     runs-on: windows-latest
     defaults:
       run:
@@ -208,7 +228,16 @@ jobs:
           Compress-Archive -Path $dist -DestinationPath "${dist}.zip"
 
       - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
         with:
           files: |
+            kaos-reactor-*.zip
+            kaos-reactor-*-third-party-sources.tar*
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          name: kaos-reactor-windows-x86_64
+          path: |
             kaos-reactor-*.zip
             kaos-reactor-*-third-party-sources.tar*
