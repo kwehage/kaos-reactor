@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ['v*']
+    branches: [kwehage-release-dispatch]   # temporary: test the Windows build before merging
   # A manual run builds the packages and keeps them as workflow artifacts;
   # only a tag publishes a release.
   workflow_dispatch:
