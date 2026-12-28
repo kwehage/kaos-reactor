@@ -26,9 +26,13 @@ link below, or file bug reports and feature requests on the
 
 - [How it works](#how-it-works)
 - [Effects](#effects)
+  - [Audio bands](#audio-bands)
   - [UV warp effects](#uv-warp-effects)
   - [Colour effects](#colour-effects)
   - [Glow, texture, and atmosphere](#glow-texture-and-atmosphere)
+  - [Stained Glass](#stained-glass)
+  - [Amp Shake](#amp-shake)
+  - [Watercolor](#watercolor)
   - [Masks, gradient map and blending](#masks-gradient-map-and-blending)
   - [Layers](#layers)
   - [Datamosh](#datamosh)
@@ -38,9 +42,11 @@ link below, or file bug reports and feature requests on the
   - [Depth effects](#depth-effects)
   - [GPU depth (optional)](#gpu-depth-optional)
   - [HUD](#hud)
+  - [Branches (particle effect)](#branches-particle-effect)
   - [Gaussian Splats](#gaussian-splats)
   - [Cinematic Zoom](#cinematic-zoom)
 - [Export](#export)
+- [Preferences](#preferences)
 - [Prerequisites](#prerequisites)
   - [Arch Linux](#arch-linux)
   - [Ubuntu / Debian (24.04+)](#ubuntu--debian-2404)
@@ -76,9 +82,18 @@ The **Trails** effect is complementary to per-effect feedback: rather than chang
 
 ### Audio bands
 
-**Edit → Preferences → Audio Bands** sets the band edges (**From**, and **Top of Highs**; by default Lows 20–150 Hz, Low-mids 150–500, Mids 500–2000, High-mids 2000–6000, Highs 6000–20000), and per source the **Hit gap** (the shortest time between two hits) and **Hit level** (how strong a rise must be, as a share of the strongest one within two thirds of a second, to count as a hit). The settings belong to the open project and are saved with it; editing them analyses the song again. The **Graphics** tab holds the shading. **Pace** and **Push** set what speeds up every spin and flow (Hypnosis, Hypno Rings, the tunnels, mask flow, gradient cycle, layer spin).
+**Edit → Preferences → Audio Bands** sets the band edges (**From**, and **Top of Highs**; by default Lows 20–150 Hz, Low-mids 150–500, Mids 500–2000, High-mids 2000–6000, Highs 6000–20000), and per source the **Hit gap** (the shortest time between two hits) and **Hit level** (how strong a rise must be, as a share of the strongest one within two thirds of a second, to count as a hit). The settings belong to the open project and are saved with it; editing them analyses the song again. **Pace** and **Push** set what speeds up every spin and flow (Hypnosis, Hypno Rings, the tunnels, mask flow, gradient cycle, layer spin).
+
+What the sources measure:
+
+- **Lows** to **Highs** — the loudness of one band: Lows follows the kick and the bass, Mids the voice and most instruments, Highs the cymbals and the air.
+- **Full** — the loudness of the whole song. Its hits are the strongest moments in any band: in sparse music they fall on the beat, in dense music almost anywhere.
+- **Brightness** — where the sound's weight lies, from dark (bass-heavy) to bright (treble-heavy). Its level rises when the song turns brighter, not louder.
+- **Change** — how much the spectrum differs from the frame before. It spikes on any new sound (a note, a drum hit, a chord change), even a quiet one, so its hits come thick and fast.
 
 Every effect lists its audio inputs under **Audio** in its panel: for each, a **source**, its **Level**, **Hit** or **Accent**, and an amount (0–200%). Hits give a pulse that decays (or a flash on the hit's frame, depending on the input); a Level picked for a pulse makes it follow the level instead. Event inputs (Datamosh's Trigger, Strip Offset's Step, Pixel Sort's Break, the HUD's Count, ...) take hits or accents only, and can be **Off**. The defaults follow what each effect reacted to before the bands: the bass became Lows level, beats Full hits, onsets Change hits, the treble Highs level, the mids Mids level and the loudness Full level.
+
+The tables below name the default audio input of each effect; every one can be changed in the effect's **Audio** rows.
 
 ### UV warp effects
 
@@ -94,7 +109,7 @@ These distort the sampling coordinates before the image is read. The **Warp Scal
 | **Polar Warp** | Converts to polar coordinates and perturbs radius by angle, driven by mids |
 | **Kaleidoscope** | Folds the frame into 6 mirrored segments; rotation speed scales with intensity |
 | **Pixelate** | UV quantization — lows pulses the block size |
-| **Zoom Pulse** | Radial zoom driven by RMS and hit events |
+| **Zoom Pulse** | Radial zoom with the Full level, jumping on Full hits |
 | **Strip Offset** | Cuts the frame into horizontal or vertical strips (**Strips**: 4 to 64); on each hit some jump sideways, further with louder lows (**React**) |
 | **Depth Parallax** | A 2.5D camera move over the depth ([Depth effects](#depth-effects)) |
 
@@ -102,26 +117,26 @@ These distort the sampling coordinates before the image is read. The **Warp Scal
 
 | Effect | What it reacts to |
 |---|---|
-| **Hue Shift** | Rotates image hue based on spectral centroid |
-| **Saturation** | Pumps colour saturation with RMS |
-| **Brightness** | Flashes luminance on hits, scales with RMS |
-| **Posterize** | Quantizes colours to fewer levels on high spectral flux |
-| **Solarize** | Inverts pixels above an RMS-driven brightness threshold (Sabattier effect) |
-| **Duotone** | Remaps the image to two complementary hues derived from spectral centroid — the palette shifts with frequency content |
+| **Hue Shift** | Rotates image hue with Brightness |
+| **Saturation** | Pumps colour saturation with the Full level |
+| **Brightness** | Flashes luminance on Full hits, scales with the Full level |
+| **Posterize** | Quantizes colours to fewer levels as Change rises |
+| **Solarize** | Inverts pixels above a brightness threshold that the Full level lowers (Sabattier effect) |
+| **Duotone** | Remaps the image to two complementary hues turned by Brightness — the palette shifts with frequency content |
 | **Channel Swap** | Rotates R→G→B colour channels on Full and Change hits |
 
 ### Glow, texture, and atmosphere
 
 | Effect | What it reacts to |
 |---|---|
-| **Glow** | Multi-sample bloom driven by RMS |
+| **Glow** | Multi-sample bloom driven by the Full level |
 | **Edge Glow** | Sobel edge detection — edges expand and brighten with lows and hits |
 | **Emboss** | Directional relief highlight driven by highs; angle rotates slowly over time |
 | **Erode / Dilate** | Morphological effect — loud audio dilates (grows) bright regions, quiet audio erodes (shrinks) them |
 | **Scanlines** | Horizontal darkening bands; depth pulses with lows |
-| **Vignette** | Edge darkening that pulses with RMS |
+| **Vignette** | Edge darkening that pulses with the Full level |
 | **Chroma Split** | Radial R/B channel separation driven by highs and Change hits |
-| **Film Grain** | Temporal noise scaled by spectral flux |
+| **Film Grain** | Temporal noise scaled by Change |
 | **Glitch** | Row-shift chromatic aberration on hits and Change hits |
 | **Pixel Melt** | Pixelates the image, then smears random blocks down the screen; smears run faster with loudness and hits |
 | **Edge Bleed** | Edges in the image run down the screen like wet paint; runs flow faster with loudness and hits |
@@ -225,7 +240,7 @@ Time displacement: each part of the picture shows it a different time ago, so an
 Model Depth estimates how far away each part of the picture is with [Depth Anything V2 Small](https://github.com/DepthAnything/Depth-Anything-V2), run through [ONNX Runtime](https://onnxruntime.ai). It is computed once per clip, before playing or exporting, and then read back with the clip, so exports are reproducible.
 
 1. **Depth → Download Depth Model** shows the model's licence (Apache-2.0) and downloads it (99 MB) into `~/.cache/kaos-reactor/models/depth-anything-v2-small.onnx` (on Windows `%LOCALAPPDATA%\kaos-reactor\cache\models\`). The file is the onnx-community export of the official weights, pinned to [revision 4472b73](https://huggingface.co/onnx-community/depth-anything-v2-small/tree/4472b7362082ad9968fee890ca0f1e5aca36b93d), and is checked against its sha256 (`afb6a5c2…1a0df10c`). On a machine without network access, download [`onnx/model.onnx`](https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model.onnx) elsewhere and pick it with **Depth → Use a Downloaded Depth Model**. Only the Small model is accepted: Depth Anything V2 Base, Large and Giant are licensed CC-BY-NC-4.0 (non-commercial) and are refused.
-2. **Depth → Compute Model Depth** computes the depth of every clip on the media timeline that has none yet, in the background, with a progress window and **Cancel**. **Model runs** sets how often the model runs (every frame, or 15, 10 or 5 times a second; the frames between are blended from the depth either side), **Detail** the size the model sees (364, 518 or 756 pixels on the shorter side; 518 is what it was trained at), and **Smoothing** how much each depth map is blended with the one before, which takes out the frame-to-frame flicker of a single-picture model. The settings are saved in the project.
+2. **Depth → Compute Model Depth** computes the depth of every clip on the media timeline that has none yet, in the background. Its window says what runs while it works: the model and the size it sees, the ONNX Runtime version and the device (the GPU by name, or the CPU and its threads, and why not the GPU), each step as it happens (loading ONNX Runtime and the model, warming up), and the clip and frame it is on with the time left; **Cancel** stops it. When it finishes, the same window summarizes what was computed: the clips, frames and model runs, the total time and the time per frame, the model and the device it ran on, the size of the depth maps, the folder they were saved in, and any clip that failed. **Model runs** sets how often the model runs (every frame, or 15, 10 or 5 times a second; the frames between are blended from the depth either side), **Detail** the size the model sees (364, 518 or 756 pixels on the shorter side; 518 is what it was trained at), and **Smoothing** how much each depth map is blended with the one before, which takes out the frame-to-frame flicker of a single-picture model. The settings are saved in the project.
 3. Pick **Model Depth** as a mask's **Shape**, turn on a [depth effect](#depth-effects), or pick **Depth** as Pixel Sort's **Sort By** or Slit-Scan's **Delay By**. Without a computed depth map these say **Compute Model Depth first** in their panel and do nothing (the depth effects can use **Luma Depth**, the picture's smoothed brightness, instead).
 
 The depth of each clip is a lossless grey video (white far) in `~/.cache/kaos-reactor/depth/`, named after the clip, about 3 MB per second of video. Changing the clip file or a setting computes it again.
@@ -242,6 +257,8 @@ The CPU and GPU results differ by less than 0.1 of 255 grey levels.
 ### Depth effects
 
 Each reads the Model Depth map (or, with **Depth: Luma Depth**, the picture's smoothed brightness, bright being far) and has the usual automation lanes, audio inputs and Mask row.
+
+**Luma Depth or Model Depth.** Luma Depth needs no model: it guesses that bright is far, which holds where haze, fog or sky grows with distance, and it is soft, with no edges between near and far. A bright object up close reads as far, and Depth Parallax cannot tell a near thing from what is behind it. Model Depth measures the scene, with sharp edges around objects; use it wherever the depth has been computed, and Luma Depth for a quick look or to key an effect on brightness on purpose.
 
 - **Depth Fog** (Color) — fog of a **Colour** that begins at the **Start** depth and is thickest at **End**, as thick as **Density**; **Low Lying** thins it toward the top of the frame. Audio: **Thicken** (a Lows level by default) and **Roll In** (on each hit the fog comes nearer), by **Music**.
 - **Depth Parallax** (Warps) — the picture is displaced by its depth as a virtual camera moves: **Motion** **Push In** (in and back), **Orbit** or **Sway**, at **Speed**; **Intensity** is the amount. Near things cover what is behind them; the gap they uncover is filled with the surface behind them, stretched, never black. **Edges**: **Zoom In** (the default) zooms just enough to keep the frame's edges covered, **Stretch** stretches the edge pixels. Audio: **Deepen** and **Pulse** (the camera lunges in on each hit), by **Music**.
@@ -372,6 +389,15 @@ Enable the **Cinematic Zoom** checkbox to reveal two controls:
 - **Zoom slider** — controls how much magnification is added by the final frame. 0 = pan only (no zoom), 50 = 1.5× zoom, 100 = 2.0× zoom.
 
 The cinematic transform is applied before the interactive pan/zoom, so the two systems remain fully independent and can be used together.
+
+---
+
+## Preferences
+
+**Edit → Preferences** has two tabs:
+
+- **Graphics** — **Shading** of the 3D scene: **Rasterized** (fast, direct lighting) or **Ray traced** (path tracing with shadows and reflections, slower). This setting belongs to the application.
+- **Audio Bands** — the band edges and hit detection of the open project ([Audio bands](#audio-bands)), saved with the project.
 
 ---
 
