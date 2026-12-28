@@ -3,6 +3,7 @@
 #include "kaos/reactor/audio_pick.h"
 
 #include <cstddef>
+#include <iterator>
 
 namespace kaos::reactor {
 
@@ -53,12 +54,14 @@ enum EffectIndex : int {
     FX_LUT,
     FX_MASK_GLOW,
     FX_SLICES,
+    FX_DEPTH_FOG,
+    FX_DEPTH_PARALLAX,
     FX_COUNT
 };
 
 // Slots in EffectUBO::effect_order (the count plus one per effect) and in the
 // per-effect compositing arrays.
-inline constexpr int kMaxEffectOrder = 48;
+inline constexpr int kMaxEffectOrder = 52;
 inline constexpr int kMaskCount      = 3;
 inline constexpr int kGradientStops  = 8;
 
@@ -149,8 +152,9 @@ inline constexpr int kAudioScene      = kAudioDatamosh + 7;   // 3D effects and 
 inline constexpr int kAudioShuffle    = kAudioDatamosh + 8;   // media shuffle
 inline constexpr int kAudioSpin       = kAudioDatamosh + 9;   // the pace of every spin and flow
 inline constexpr int kAudioParticles  = kAudioDatamosh + 10;  // defaults of each particle system
-inline constexpr int kAudioRows       = kAudioDatamosh + 11;
-static_assert(kAudioRows <= 64, "audio rows");
+inline constexpr int kAudioDof        = kAudioDatamosh + 11;  // Depth of Field
+inline constexpr int kAudioRows       = kAudioDatamosh + 12;
+static_assert(kAudioRows <= 80, "audio rows");
 static_assert(FX_COUNT <= kMaxEffectOrder, "effect ids must fit the shader audio rows");
 
 
@@ -163,8 +167,21 @@ inline constexpr int FX_WATERCOLOR    = 1002;
 inline constexpr int FX_DATAMOSH      = 1003;
 inline constexpr int FX_PIXEL_SORT    = 1004;
 inline constexpr int FX_SLIT_SCAN     = 1005;
+inline constexpr int FX_DEPTH_OF_FIELD = 1006;
 inline constexpr int kStageEffects[]  = {FX_WATERCOLOR, FX_DATAMOSH, FX_PIXEL_SORT, FX_SLIT_SCAN,
-                                         FX_STAINED_GLASS, FX_AMP_SHAKE};
+                                         FX_STAINED_GLASS, FX_AMP_SHAKE, FX_DEPTH_OF_FIELD};
+inline constexpr int kStageCount      = int(std::size(kStageEffects));
+
+// Rows of the per-effect compositing (EffectParams::fx_mask, ...): the image.frag
+// effects by id, then the stage effects in kStageEffects order, then the 3D scene.
+inline constexpr int kCompScene = kMaxEffectOrder + kStageCount;
+inline constexpr int kCompRows  = kCompScene + 1;
+inline constexpr int CompRow(int fx) {
+    if (fx >= 0 && fx < kMaxEffectOrder) return fx;
+    for (int i = 0; i < kStageCount; ++i)
+        if (kStageEffects[i] == fx) return kMaxEffectOrder + i;
+    return -1;
+}
 
 inline constexpr bool is_uv_warp(int fx) {
     return fx == FX_WAVE || fx == FX_DISPLACEMENT || fx == FX_PERLIN ||
@@ -172,14 +189,14 @@ inline constexpr bool is_uv_warp(int fx) {
            fx == FX_KALEIDOSCOPE || fx == FX_PIXELATE || fx == FX_ZOOM ||
            fx == FX_TWIST || fx == FX_SHATTER || fx == FX_MIRROR ||
            fx == FX_TUNNEL || fx == FX_JULIA || fx == FX_BURNING_SHIP ||
-           fx == FX_NEWTON || fx == FX_SLICES;
+           fx == FX_NEWTON || fx == FX_SLICES || fx == FX_DEPTH_PARALLAX;
 }
 
 inline constexpr int kDefaultWarpOrder[] = {
     FX_JULIA, FX_BURNING_SHIP, FX_NEWTON,
     FX_BARREL, FX_ZOOM, FX_WAVE, FX_DISPLACEMENT, FX_PERLIN, FX_RIPPLE, FX_POLAR,
     FX_TWIST, FX_SHATTER, FX_MIRROR, FX_TUNNEL,
-    FX_PIXELATE, FX_KALEIDOSCOPE, FX_SLICES,
+    FX_PIXELATE, FX_KALEIDOSCOPE, FX_SLICES, FX_DEPTH_PARALLAX,
 };
 
 inline constexpr int kDefaultColorOrder[] = {
@@ -188,7 +205,7 @@ inline constexpr int kDefaultColorOrder[] = {
     FX_INVERT, FX_GREYSCALE,
     FX_DUOTONE, FX_CHANNEL_SWAP, FX_GLOW, FX_EDGE_GLOW, FX_EMBOSS,
     FX_MORPH, FX_VORONOI, FX_SCANLINES, FX_VIGNETTE, FX_FILM_GRAIN,
-    FX_GRADIENT_MAP, FX_LUT, FX_MASK_GLOW,
+    FX_GRADIENT_MAP, FX_LUT, FX_MASK_GLOW, FX_DEPTH_FOG,
     FX_TRAILS,
 };
 
@@ -410,13 +427,14 @@ struct EffectParams {
     // Masks and per-effect compositing. fx_mask: 0 = no mask, 1..kMaskCount =
     // that mask; the effect is then applied only inside it (outside with
     // fx_mask_invert), blended over the picture with fx_blend (BlendMode) at
-    // fx_opacity. Indexed by effect id.
+    // fx_opacity. Indexed by CompRow(effect id): the stage effects and the 3D scene
+    // have rows after the image.frag effects.
     MaskParams masks[kMaskCount]{};
     float mask_view{0.f};   // 1..kMaskCount: show that mask over the picture (for setting it up); kMaskCount + 1: all of them
-    float fx_mask[kMaxEffectOrder]{};
-    float fx_mask_invert[kMaxEffectOrder]{};
-    float fx_blend[kMaxEffectOrder]{};
-    float fx_opacity[kMaxEffectOrder]{};   // 0 = fully applied (stored as 1 - opacity)
+    float fx_mask[kCompRows]{};
+    float fx_mask_invert[kCompRows]{};
+    float fx_blend[kCompRows]{};
+    float fx_opacity[kCompRows]{};   // 0 = fully applied (stored as 1 - opacity)
 
     // Gradient map: luminance (or distance from a mask edge) looked up in a
     // multi-stop gradient. Stops are r, g, b, position.
@@ -467,6 +485,35 @@ struct EffectParams {
     float scan_reverse{0.f};
     float scan_react{0.5f};
     float scan_waves{0.3f};
+
+    // Depth Fog: fog that thickens with the depth (Model Depth, or the luma stand-in).
+    float fog_intensity{0.f};
+    float fog_feedback{0.f};
+    float fog_density{0.5f};
+    float fog_start{0.3f};         // depth where the fog begins (0 near, 1 far)
+    float fog_end{1.f};            // depth where it is thickest
+    float fog_color[3]{0.72f, 0.76f, 0.82f};
+    float fog_height{0.f};         // 0 even, 1 lying low in the frame
+    float fog_source{0.f};         // 0 Model Depth, 1 Luma Depth
+    float fog_react{0.6f};
+
+    // Depth Parallax (a warp): the picture displaced by depth as a camera moves.
+    float par_intensity{0.f};
+    float par_feedback{0.f};
+    float par_motion{0.f};         // 0 push in, 1 orbit, 2 sway
+    float par_speed{0.3f};         // cycles of the move: up to one every 2 s
+    float par_source{0.f};         // 0 Model Depth, 1 Luma Depth
+    float par_react{0.6f};
+    float par_edges{1.f};          // 0 stretch the edge, 1 zoom in to keep it covered
+    float par_phase{0.f};          // runtime: the move's phase, integrated over time
+
+    // Depth of Field (a stage effect).
+    float dof_focus{0.2f};         // depth in focus (0 near, 1 far)
+    float dof_aperture{0.5f};      // blur: up to 3.5% of the height
+    float dof_bias{0.f};           // -1 blur the near side less ... 1 the far side less
+    float dof_source{0.f};         // 0 Model Depth, 1 Luma Depth
+    float dof_react{0.8f};         // how far the Rack input pulls the focus
+    float dof_rack{0.9f};          // depth the focus racks to on the Rack input
 
     // HUD overlay (drawn over everything; see Hud).
     float hud_opacity{0.85f};
@@ -675,12 +722,23 @@ struct EffectUBO {
     float layer_ext[kOverlayLayers][4]{};
     float slice_cfg[4]{};    // Strip Offset intensity, count, direction, seed
     float slice_cfg2[4]{};   // react, feedback, _, _
-    float depth_cfg[4]{};    // Model Depth map present, _, _, _
+    float depth_cfg[4]{};    // Model Depth map present, frame pass, _, _
+    float depth_xf[4]{};     // depth map framing: aspect ratio, pan x, pan y, zoom
+    float depth_xf2[4]{};    // main pass cinematic zoom, pan x, pan y; viewport ratio
+    float stage_cfg[4]{};    // pass mode: 0 effects, 1 stage composite, 2 Depth of Field
+    float stage_comp[4]{};   // the stage's mask, invert, blend, 1 - opacity
+    float fog_cfg[4]{};      // Depth Fog intensity, density, start, end
+    float fog_cfg2[4]{};     // colour rgb, height falloff
+    float fog_cfg3[4]{};     // source, react, feedback, _
+    float par_cfg[4]{};      // Depth Parallax intensity, motion, phase, source
+    float par_cfg2[4]{};     // react, feedback, edges, _
+    float dof_cfg[4]{};      // Depth of Field focus, aperture, bias, source
+    float dof_cfg2[4]{};     // react, rack target, rack input, _
     // The first four audio inputs of each shader row (effect id, then the masks and
     // layers): AudioValue::value of EffectParams::audio.
     float fx_audio[kAudioShaderRows][4]{};
 };
-static_assert(sizeof(EffectUBO) == 2176 - 32 + 16 * kAudioShaderRows, "EffectUBO size must match GLSL std140 layout");
+static_assert(sizeof(EffectUBO) == 2176 - 32 + 16 + 16 * 4 + 16 * 11 + 16 * kAudioShaderRows, "EffectUBO size must match GLSL std140 layout");
 static_assert(1 + FX_COUNT <= kMaxEffectOrder, "effect_order too small for FX_COUNT");
 
 } // namespace kaos::reactor

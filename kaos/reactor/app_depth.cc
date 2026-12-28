@@ -19,6 +19,7 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMediaPlayer>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QNetworkAccessManager>
@@ -168,11 +169,48 @@ void App::choose_onnx_runtime() {
 bool App::model_depth_in_use() const {
     for (const MaskParams& m : effect_params_.masks)
         if (int(m.shape + 0.5f) == kMaskModelDepth) return true;
-    return false;
+    const auto on = [this](int fx) {
+        return effect_widgets_[fx].enabled_cb && effect_widgets_[fx].enabled_cb->isChecked();
+    };
+    const EffectParams& p = effect_params_;
+    return (on(FX_DEPTH_FOG) && p.fog_source < 0.5f) ||
+           (on(FX_DEPTH_PARALLAX) && p.par_source < 0.5f) ||
+           (dof_enabled_cb_ && dof_enabled_cb_->isChecked() && p.dof_source < 0.5f) ||
+           (pixel_sort_enabled_cb_ && pixel_sort_enabled_cb_->isChecked() && int(p.sort_key + 0.5f) == 3) ||
+           (slit_scan_enabled_cb_ && slit_scan_enabled_cb_->isChecked() && int(p.scan_mode + 0.5f) == 5);
+}
+
+// A depth effect was turned on or off, or changed its source: load or drop the map.
+void App::depth_users_changed() {
+    depth_shown_.clear();
+    update_media_display(media_display_s_, false);
+    refresh_depth_notes();
+}
+
+void App::refresh_depth_notes() {
+    const bool have = !depth_shown_.isEmpty();
+    for (const DepthNote& n : depth_notes_)
+        n.label->setVisible(!have && n.source->currentIndex() == n.model_index);
+}
+
+void App::set_fog_color(const QColor& c) {
+    effect_params_.fog_color[0] = float(c.redF());
+    effect_params_.fog_color[1] = float(c.greenF());
+    effect_params_.fog_color[2] = float(c.blueF());
+    if (fog_color_btn_)
+        fog_color_btn_->setStyleSheet(QString("QPushButton { background: %1; border: 1px solid #555; }")
+                                          .arg(c.name()));
+    if (time_label_) update_time_label(static_cast<int>(media_player_->position()));
 }
 
 void App::update_model_depth(const QString& media_path, bool is_video, double frame_ms) {
     if (!preview_widget_) return;
+    const bool had = !depth_shown_.isEmpty();
+    show_model_depth(media_path, is_video, frame_ms);
+    if (had != !depth_shown_.isEmpty()) refresh_depth_notes();
+}
+
+void App::show_model_depth(const QString& media_path, bool is_video, double frame_ms) {
     if (media_path.isEmpty() || !model_depth_in_use()) {
         if (!depth_shown_.isEmpty()) preview_widget_->set_depth_image(QImage());
         depth_shown_.clear();
@@ -332,8 +370,9 @@ void App::start_model_depth() {
         const double secs = double(clock->elapsed()) / 1000.0;
         QStringList lines;
         lines << QString("<b>%1</b>").arg(cancelled ? "Cancelled" : failed.isEmpty() ? "Finished" : "Finished with problems");
-        lines << QString("Computed %1 of %2 clips, %3 frames (%4 model runs) in %5 s%6.")
-                     .arg(clips).arg(n).arg(frames).arg(runs).arg(secs, 0, 'f', 1)
+        lines << QString("Computed %1 of %2 clip%3, %4 frame%5 (%6 model run%7) in %8 s%9.")
+                     .arg(clips).arg(n).arg(n == 1 ? "" : "s").arg(frames).arg(frames == 1 ? "" : "s")
+                     .arg(runs).arg(runs == 1 ? "" : "s").arg(secs, 0, 'f', 1)
                      .arg(frames > 0 ? QString(", %1 ms per frame").arg(1000.0 * secs / frames, 0, 'f', 0) : QString());
         lines << "Model: " + model_line.toHtmlEscaped();
         if (!device.isEmpty()) lines << "Device: " + device.toHtmlEscaped();

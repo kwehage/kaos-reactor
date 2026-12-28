@@ -118,6 +118,8 @@ private:
     void start_model_depth();
     void choose_onnx_runtime();
     bool model_depth_in_use() const;
+    void depth_users_changed();
+    void show_model_depth(const QString& media_path, bool is_video, double frame_ms);
     // Shows the depth of the picture on screen: `media_path` (empty: none), at the
     // video frame starting at `frame_ms`.
     void update_model_depth(const QString& media_path, bool is_video, double frame_ms);
@@ -526,6 +528,23 @@ private:
     QCheckBox* slit_scan_enabled_cb_{nullptr};
     QComboBox* scan_mode_combo_{nullptr};
     QComboBox* scan_order_combo_{nullptr};
+    // Depth effects.
+    QComboBox*   fog_source_combo_{nullptr};
+    QPushButton* fog_color_btn_{nullptr};
+    QComboBox*   par_motion_combo_{nullptr};
+    QComboBox*   par_source_combo_{nullptr};
+    QComboBox*   par_edges_combo_{nullptr};
+    QCheckBox*   dof_enabled_cb_{nullptr};
+    QComboBox*   dof_source_combo_{nullptr};
+    QPushButton* dof_pick_btn_{nullptr};
+    // "Compute Model Depth first", shown while its effect wants Model Depth and the
+    // picture has none.
+    struct DepthNote { QLabel* label; QComboBox* source; int model_index; };
+    void add_depth_note(QVBoxLayout* into, QComboBox* combo, int model_index,
+                        const char* more = nullptr);
+    std::vector<DepthNote> depth_notes_;
+    void refresh_depth_notes();
+    void set_fog_color(const QColor& c);
     QComboBox* slice_dir_combo_{nullptr};
     QComboBox* mosh_mode_combo_{nullptr};
     QComboBox* mosh_return_combo_{nullptr};   // Snap, then the reveal styles
@@ -606,7 +625,12 @@ private:
         QComboBox* blend{nullptr};   // none for warps
         QSlider*   opacity{nullptr};
     };
-    FxCompWidgets fx_comp_widgets_[FX_COUNT]{};
+    FxCompWidgets fx_comp_widgets_[kCompRows]{};   // by CompRow
+    void add_comp_row(QVBoxLayout* into, QCheckBox* header, int row, bool warp,
+                      const char* slider_style);
+    void comp_to_json(int row, QJsonObject& o) const;
+    void comp_from_json(int row, const QJsonObject& o);
+    static const char* const kStageSetupKeys[kStageCount];
     void load_lut(const QString& path);
     // Overlay layers: their lanes, what each shows at a time, and the per-frame
     // state (fade, spin) that goes with the effect parameters.
@@ -657,6 +681,7 @@ private:
         std::vector<ControlPoint> pts;
     };
     mutable SpinCache          hypno_spin_, rings_spin_, checker_spin_, melt_spin_, bleed_spin_;
+    mutable SpinCache          par_spin_;   // Depth Parallax: the camera move
     mutable SpinCache          grad_spin_, mask_spin_[kMaskCount], layer_spin_[kOverlayLayers];
     mutable std::vector<float> spin_base_;   // music_rate per analysis frame
     mutable float              spin_base_dur_{-1.f};

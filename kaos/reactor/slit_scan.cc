@@ -97,12 +97,17 @@ void SlitScan::init_frame(const Frame& frame, const QSize& work) {
         out_bindings_->setBindings({B::sampledTexture(0, FS, out_tex_, sampler_),
                                     B::sampledTexture(1, FS, out_tex_, sampler_)});
         out_bindings_->create();
-        out_srb_ = rhi_->newShaderResourceBindings();
-        out_srb_->setBindings({B::uniformBuffer(0, FS, ubo_),
-                               B::sampledTexture(1, FS, hist_, sampler_)});
-        out_srb_->create();
-        out_pipe_ = pipeline("slit_scan_out.frag.qsb", out_srb_, out_rp_);
     }
+    // The output pass reads the depth map too, which can change on its own.
+    DropScan(out_pipe_);
+    DropScan(out_srb_);
+    depth_id_ = frame.depth.map->globalResourceId();
+    out_srb_ = rhi_->newShaderResourceBindings();
+    out_srb_->setBindings({B::uniformBuffer(0, FS, ubo_),
+                           B::sampledTexture(1, FS, hist_, sampler_),
+                           B::sampledTexture(2, FS, frame.depth.map, sampler_)});
+    out_srb_->create();
+    out_pipe_ = pipeline("slit_scan_out.frag.qsb", out_srb_, out_rp_);
 
     DropScan(import_pipe_);
     DropScan(import_srb_);
@@ -133,7 +138,8 @@ void SlitScan::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     const QSize work(std::max(1, int(std::lround(double(width_px) * scale))),
                      std::max(1, int(std::lround(double(height_px) * scale))));
     if (size_ != frame.size || work_size_ != work || scene_id_ != frame.scene->globalResourceId() ||
-        background_id_ != frame.background->globalResourceId())
+        background_id_ != frame.background->globalResourceId() ||
+        depth_id_ != frame.depth.map->globalResourceId())
         init_frame(frame, work);
 
     const bool advance = frame.dt > 0.f || fresh_;
@@ -167,6 +173,9 @@ void SlitScan::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     u.music[1] = music.pulse;
     u.music[2] = 1.f + 8.f * std::clamp(p.scan_waves, 0.f, 1.f);
     u.music[3] = rhi_->isYUpInNDC() ? 1.f : 0.f;
+    std::copy_n(frame.depth.xf, 4, u.depth_xf);
+    std::copy_n(frame.depth.xf2, 4, u.depth_xf2);
+    u.depth_cfg[0] = frame.depth.present ? 1.f : 0.f;
 
     auto* batch = rhi_->nextResourceUpdateBatch();
     batch->updateDynamicBuffer(ubo_, 0, sizeof(Ubo), &u);

@@ -93,6 +93,7 @@ vert_qsb = custom_target('image_vert_qsb',
 frag_qsb = custom_target('image_frag_qsb',
   input   : 'shaders/image.frag',
   output  : 'image.frag.qsb',
+  depend_files : files('shaders/depth_frame.glsl'),
   command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
 )
 
@@ -270,7 +271,8 @@ foreach _name : ['pixel_sort_import', 'pixel_sort_out', 'slit_scan_import', 'sli
   pixel_sort_targets += custom_target(_name + '_qsb',
     input   : 'shaders' / (_name + '.frag'),
     output  : _name + '.frag.qsb',
-    depend_files : files('shaders/pixel_sort_common.glsl', 'shaders/slit_scan_common.glsl'),
+    depend_files : files('shaders/pixel_sort_common.glsl', 'shaders/slit_scan_common.glsl',
+                         'shaders/depth_frame.glsl'),
     command : [qsb, '--glsl', '300 es,330', '-o', '@OUTPUT@', '@INPUT@'],
   )
 endforeach
@@ -350,7 +352,7 @@ reactor_h = [
   'color_auto_lane_widget.h', 'datamosh.h', 'depth_model.h', 'depth_pass.h',
   'effect_3d_params.h', 'effect_params.h', 'environment_params.h', 'gaussian_splats.h',
   'hud.h', 'hud_text.h', 'image_offset_widget.h', 'layer_decoder.h',
-  'media_timeline_widget.h', 'onnx_runtime.h', 'particle_params.h', 'pixel_sort.h',
+  'media_timeline_widget.h', 'depth_input.h', 'onnx_runtime.h', 'particle_params.h', 'pixel_sort.h',
   'preview_widget.h', 'reorderable_effect_list.h', 'scene_3d.h', 'scene_loader.h',
   'shake_track.h', 'slit_scan.h', 'splat_cloud.h', 'splat_params.h', 'stained_glass.h',
   'stained_glass_params.h', 'video_encoder.h', 'watercolor.h', 'waveform_widget.h',

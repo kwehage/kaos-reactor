@@ -12,6 +12,7 @@ class ReorderableEffectList : public QWidget {
 public:
     explicit ReorderableEffectList(QWidget* parent = nullptr);
     void add_panel(QWidget* panel, int effect_index);
+    QWidget* panel_for(int effect_index) const;   // as given to add_panel (null: none)
     std::vector<int> order() const;
     void set_order(const std::vector<int>& new_order);
 

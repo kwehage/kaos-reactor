@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 layout(location = 0) in  vec2 frag_uv;
 layout(location = 0) out vec4 out_color;
@@ -166,8 +167,8 @@ layout(std140, binding = 1) uniform UBO {
     float bleed_ink;
     float bleed_phase;
     float _bleed_pad;
-    vec4 effect_order[12];
-    vec4 fx_comp[48];     // per effect id: mask slot (0 none), invert, blend mode, 1 - opacity
+    vec4 effect_order[13];
+    vec4 fx_comp[52];     // per effect id: mask slot (0 none), invert, blend mode, 1 - opacity
     vec4 masks[15];       // 5 per mask, see EffectUBO
     vec4 grad_stops[8];   // r, g, b, position
     vec4 grad_cfg;        // intensity, source, stop count, phase
@@ -179,10 +180,21 @@ layout(std140, binding = 1) uniform UBO {
     vec4 layer_ext[2];    // aspect ratio, fit, present, react
     vec4 slice_cfg;       // Strip Offset intensity, count, direction, seed
     vec4 slice_cfg2;      // react, feedback
-    vec4 depth_cfg;       // Model Depth map present
+    vec4 depth_cfg;       // Model Depth map present, frame pass (uv is the frame position)
+    vec4 depth_xf;        // how the depth map is framed: aspect ratio, pan x, pan y, zoom
+    vec4 depth_xf2;       // cinematic zoom, pan x, pan y of the main pass; its viewport ratio
+    vec4 stage_cfg;       // pass mode: 0 effects, 1 composite a stage, 2 Depth of Field
+    vec4 stage_comp;      // the stage's mask, invert, blend mode, 1 - opacity
+    vec4 fog_cfg;         // Depth Fog intensity, density, start, end
+    vec4 fog_cfg2;        // fog colour rgb, height falloff
+    vec4 fog_cfg3;        // depth source (0 model, 1 luma), react, feedback, _
+    vec4 par_cfg;         // Depth Parallax intensity, motion, phase, depth source
+    vec4 par_cfg2;        // react, feedback, edges (0 stretch, 1 zoom in), _
+    vec4 dof_cfg;         // Depth of Field focus, aperture, near/far bias, depth source
+    vec4 dof_cfg2;        // react, rack focus target, its audio input, _
     // Audio inputs per effect id, then per mask and layer (EffectParams::audio; their
     // sources are picked in each effect's panel).
-    vec4 fx_audio[53];
+    vec4 fx_audio[57];
 } u;
 
 const int FX_WAVE         = 0;
@@ -231,13 +243,15 @@ const int FX_GRADIENT_MAP = 42;
 const int FX_LUT          = 43;
 const int FX_MASK_GLOW    = 44;
 const int FX_SLICES       = 45;
-const int FX_COUNT        = 46;
+const int FX_DEPTH_FOG    = 46;
+const int FX_DEPTH_PARALLAX = 47;
+const int FX_COUNT        = 48;
 // Audio input `slot` of effect `fx` (see kAudioRoles).
 #define FXA(fx, slot) u.fx_audio[fx][slot]
 
 const int MASK_COUNT  = 3;
-const int MASK_AUDIO  = 48;   // fx_audio rows of the masks (kAudioMask0), then the layers
-const int LAYER_AUDIO = 51;
+const int MASK_AUDIO  = 52;   // fx_audio rows of the masks (kAudioMask0), then the layers
+const int LAYER_AUDIO = 55;
 const int MASK_OFF    = 0;
 const int MASK_PORTAL = 1;
 const int MASK_CIRCLE = 2;
@@ -490,12 +504,40 @@ float luma_depth(int m, vec2 uv, float extra) {
     return smoothstep(lo, hi, l);
 }
 
+// The Model Depth map at uv (0 near, 1 far), framed like the picture. In the main
+// pass uv is after the cinematic move; in a frame pass (a stage, or the effects
+// after one) it is the frame position, so the main pass's move is applied first.
+#include "depth_frame.glsl"
+float depth_map(vec2 uv) {
+    return texture(u_depth, depth_frame_uv(uv, u.depth_xf, u.depth_xf2, u.depth_cfg.y > 0.5)).r;
+}
+
+// Brightness smoothed over a wide area, as a stand-in for depth (bright far).
+float luma_depth_at(vec2 uv) {
+    vec2  a = vec2(0.06 / u.viewport_ar, 0.06);
+    float sum = luma_of(src_sample(uv).rgb), wsum = 1.0;
+    for (int i = 0; i < 12; ++i) {
+        float ang = float(i) * 2.39996;
+        float rad = sqrt((float(i) + 0.5) / 12.0);
+        sum  += luma_of(src_sample(uv + a * rad * vec2(cos(ang), sin(ang))).rgb);
+        wsum += 1.0;
+    }
+    return sum / wsum;
+}
+
+// The depth an effect uses (0 near, 1 far): the model's (source 0) or the luma
+// stand-in (1). False when the model's is asked for and there is none.
+bool have_depth(float source) { return source > 0.5 || u.depth_cfg.x > 0.5; }
+float effect_depth(float source, vec2 uv) {
+    return source > 0.5 ? luma_depth_at(uv) : depth_map(uv);
+}
+
 // Depth from the model (0 near, 1 far), framed like the picture, mapped from
 // Luma Low (near) to Luma High (far). Without a depth map, everything is near.
 float model_depth(int m, vec2 uv, float extra) {
     if (u.depth_cfg.x < 0.5) return 0.0;
     vec4  b = u.masks[m * 5 + 1], c = u.masks[m * 5 + 2];
-    float d = sample_positioned(u_depth, uv, u.image_ar, u.pan_x, u.pan_y, u.zoom_scale).r;
+    float d = depth_map(uv);
     float soft = max(b.y, 1e-3) + extra;
     float lo = c.z - 0.12 * c.y * u.fx_audio[MASK_AUDIO + m].y, hi = max(c.w, lo + 1e-3);
     return smoothstep(lo - soft, hi + soft, d);
@@ -550,9 +592,9 @@ bool fx_has_comp(int fx) {
     return c.x > 0.5 || c.z > 0.5 || c.w > 0.0;
 }
 
-// How much of effect fx is applied here: its opacity, times its mask's coverage.
-float fx_weight(int fx, vec2 p, vec3 col, vec2 uv) {
-    vec4  c = u.fx_comp[fx];
+// How much of an effect with compositing c (mask, invert, blend, 1 - opacity) is
+// applied here: its opacity, times its mask's coverage.
+float comp_weight(vec4 c, vec2 p, vec3 col, vec2 uv) {
     float w = 1.0 - c.w;
     int   m = int(c.x + 0.5);
     if (m >= 1 && m <= MASK_COUNT && mask_shape(m - 1) != MASK_OFF) {
@@ -562,9 +604,15 @@ float fx_weight(int fx, vec2 p, vec3 col, vec2 uv) {
     return w;
 }
 
+float fx_weight(int fx, vec2 p, vec3 col, vec2 uv) { return comp_weight(u.fx_comp[fx], p, col, uv); }
+
+vec3 comp_apply(vec4 c, vec3 pre, vec3 post, vec2 p, vec2 uv) {
+    vec3 b = blend_mode(pre, post, int(c.z + 0.5));
+    return mix(pre, b, comp_weight(c, p, pre, uv));
+}
+
 vec3 fx_composite(int fx, vec3 pre, vec3 post, vec2 p, vec2 uv) {
-    vec3 b = blend_mode(pre, post, int(u.fx_comp[fx].z + 0.5));
-    return mix(pre, b, fx_weight(fx, p, pre, uv));
+    return comp_apply(u.fx_comp[fx], pre, post, p, uv);
 }
 
 vec3 grad_lookup(float t) {
@@ -1496,7 +1544,165 @@ float layer_weight(int i, vec2 p) {
     return w;
 }
 
+// ── Depth effects ─────────────────────────────────────────────────────────────
+
+// Depth Fog: fog of a colour that thickens with distance between Start and End,
+// optionally lying lower in the frame. Audio: 0 thickens it (level), 1 rolls it
+// in nearer on each hit.
+vec3 apply_depth_fog(vec3 c, vec2 uv) {
+    if (!have_depth(u.fog_cfg3.x)) return c;
+    float react = u.fog_cfg3.y;
+    float d     = effect_depth(u.fog_cfg3.x, uv);
+    float start = u.fog_cfg.z - 0.35 * react * FXA(FX_DEPTH_FOG, 1);
+    float end   = max(u.fog_cfg.w, start + 1e-3);
+    float t     = clamp((d - start) / (end - start), 0.0, 1.0);
+    float dens  = u.fog_cfg.y * 6.0 * (1.0 + 1.5 * react * FXA(FX_DEPTH_FOG, 0));
+    float f     = 1.0 - exp(-dens * t * t);
+    // Height falloff: thick at the bottom of the frame, thin at the top.
+    float y     = mask_pos().y;
+    f *= mix(1.0, smoothstep(-0.1, 1.0, y), u.fog_cfg2.w);
+    return mix(c, u.fog_cfg2.rgb, clamp(f * u.fog_cfg.x, 0.0, 1.0));
+}
+
+// Depth Parallax: the picture as a surface at its depths, seen by a camera that
+// pushes in, orbits or sways; near parts move most. Each output position marches
+// along the line of source points that could land on it, from the nearest depth
+// to the farthest, and takes the first surface that reaches it: near things cover
+// what is behind them, and a revealed gap shows the surface behind it stretched,
+// never black.
+vec2 parallax_source(vec2 q, vec2 shift, float push, float n) {
+    const vec2 c = vec2(0.5);
+    return c + (q - c - shift * n) / (1.0 + 2.0 * push * n);
+}
+// The nearness the parallax moves by: Model Depth with its soft edges snapped to
+// the near or the far side, so an edge does not stretch into a rubber sheet when
+// the move uncovers what is behind it.
+float parallax_nearness(vec2 s) {
+    s = clamp(s, 0.0, 1.0);
+    if (u.par_cfg.w > 0.5) return 1.0 - luma_depth_at(s);
+    // The model's edges are soft over a few texels: look 3 texels around.
+    vec2  o  = 3.0 / vec2(textureSize(u_depth, 0));
+    float d  = depth_map(s), lo = d, hi = d;
+    for (int i = 0; i < 8; ++i) {
+        float ang = float(i) * 0.785398;
+        float t   = depth_map(s + o * vec2(cos(ang), sin(ang)));
+        lo = min(lo, t);
+        hi = max(hi, t);
+    }
+    if (hi - lo > 0.12) d = d > 0.5 * (lo + hi) ? hi : lo;
+    return 1.0 - d;
+}
+vec2 depth_parallax_uv(vec2 uv) {
+    if (!have_depth(u.par_cfg.w)) return uv;
+    float amt   = u.par_cfg.x * 0.08 * (1.0 + 1.5 * u.par_cfg2.x * FXA(FX_DEPTH_PARALLAX, 0));
+    float ph    = u.par_cfg.z;
+    int   mode  = int(u.par_cfg.y + 0.5);
+    float push  = 0.0;
+    vec2  shift = vec2(0.0);
+    if (mode == 0)      push  = 0.5 - 0.5 * cos(ph);                     // push in and back
+    else if (mode == 1) shift = vec2(cos(ph), 0.6 * sin(ph));            // orbit
+    else                shift = vec2(sin(ph), 0.0);                      // sway
+    push += u.par_cfg2.x * FXA(FX_DEPTH_PARALLAX, 1);                    // a lunge on the hit
+    shift *= amt * vec2(1.0 / u.viewport_ar, 1.0);
+    push  *= amt;
+    // Zoom in a little so the moved frame keeps its edges covered.
+    vec2 q = u.par_cfg2.z > 0.5 ? (uv - 0.5) / (1.0 + 1.2 * amt) + 0.5 : uv;
+    // March the nearness n of the source point from 1 (nearest) down: the surface is
+    // met where nearness(s(n)) - n crosses zero smoothly. Where it jumps across (the
+    // edge of something near), the line passes behind that thing, so the march goes
+    // on; if nothing further is met, the far side of the jump fills the gap.
+    const int   N    = 20;
+    const float step = 1.0 / float(N);
+    float n_prev = 1.0;
+    float g_prev = parallax_nearness(parallax_source(q, shift, push, 1.0)) - 1.0;
+    if (g_prev >= 0.0) return clamp(parallax_source(q, shift, push, 1.0), 0.0, 1.0);
+    float hi = -1.0, lo = 0.0, behind = -1.0;
+    for (int i = 1; i <= N; ++i) {
+        float n = 1.0 - float(i) * step;
+        float g = parallax_nearness(parallax_source(q, shift, push, n)) - n;
+        if (g >= 0.0 && g_prev < 0.0) {
+            if (g - g_prev < 2.0 * step) { hi = n_prev; lo = n; break; }
+            if (behind < 0.0) behind = n_prev;   // the far side of a near thing's edge
+        }
+        n_prev = n;
+        g_prev = g;
+    }
+    if (hi < 0.0) {
+        // Uncovered: what lies just behind the near thing's edge, a few texels clear of
+        // it so the edge itself does not smear across the gap.
+        vec2 b0  = parallax_source(q, shift, push, max(behind, 0.0));
+        vec2 b1  = parallax_source(q, shift, push, max(behind - step, 0.0));
+        vec2 dir = b0 - b1;
+        float l  = length(dir);
+        if (l > 1e-6) b0 += dir / l * 6.0 / vec2(textureSize(u_depth, 0));
+        return clamp(b0, 0.0, 1.0);
+    }
+    for (int i = 0; i < 5; ++i) {   // refine the crossing
+        float m = 0.5 * (hi + lo);
+        if (parallax_nearness(parallax_source(q, shift, push, m)) >= m) lo = m; else hi = m;
+    }
+    float hit = lo;
+    return clamp(parallax_source(q, shift, push, hit), 0.0, 1.0);
+}
+
+// Depth of Field: the circle of confusion grows with the distance from the focus
+// depth (the bias weights the near or the far side). A gather blur: each tap
+// counts if its own circle reaches this pixel, and a tap behind this pixel only
+// within this pixel's circle, so a sharp foreground keeps its edges against a
+// blurred background while a blurred foreground spreads over what is behind it.
+float dof_coc(float d, float focus) {
+    float b = clamp(u.dof_cfg.z, -1.0, 1.0);
+    float k = d < focus ? 1.0 - b : 1.0 + b;
+    return clamp(abs(d - focus) * 4.0, 0.0, 1.0) * k;
+}
+vec3 depth_of_field(vec2 uv) {
+    vec3 c0 = src_sample(uv).rgb;
+    if (!have_depth(u.dof_cfg.w)) return c0;
+    float focus = mix(u.dof_cfg.x, u.dof_cfg2.y, clamp(u.dof_cfg2.x * u.dof_cfg2.z, 0.0, 1.0));
+    float rmax  = u.dof_cfg.y * 0.035;                    // largest circle, share of the height
+    if (rmax <= 1e-5) return c0;
+    vec2  px    = vec2(1.0 / u.viewport_ar, 1.0);
+    float d0    = effect_depth(u.dof_cfg.w, uv);
+    float r0    = rmax * dof_coc(d0, focus);
+    float soft  = rmax * 0.08 + 1e-4;
+    float w0    = 1.0 / max(r0 * r0, soft * soft);
+    vec3  sum   = c0 * w0;
+    float wsum  = w0;
+    float rot   = fract(sin(dot(uv, vec2(12.9898, 78.233))) * 43758.5453) * 6.2832;
+    const int N = 64;
+    for (int i = 0; i < N; ++i) {
+        float rad = sqrt((float(i) + 0.5) / float(N)) * rmax;
+        float ang = float(i) * 2.39996 + rot;
+        vec2  tuv = uv + px * rad * vec2(cos(ang), sin(ang));
+        float d   = effect_depth(u.dof_cfg.w, tuv);
+        float r   = rmax * dof_coc(d, focus);
+        float reach = d > d0 ? min(r, r0) : r;
+        float w   = clamp((reach - rad) / soft + 0.5, 0.0, 1.0) / max(reach * reach, soft * soft);
+        sum  += src_sample(tuv).rgb * w;
+        wsum += w;
+    }
+    return sum / wsum;
+}
+
 void main() {
+    // A stage pass: blend a stage's result (u_image) over the picture before it
+    // (u_image_b) through its mask, or run Depth of Field over the picture.
+    if (u.stage_cfg.x > 0.5) {
+        vec2 suv = frag_uv;
+        vec2 p   = mask_pos();
+        vec3 pre = sample_positioned(u_image_b, suv, u.image_ar, 0.0, 0.0, 1.0).rgb;
+        vec3 post;
+        if (u.stage_cfg.x > 1.5) {
+            pre  = src_sample(suv).rgb;
+            post = depth_of_field(suv);
+        } else {
+            post = src_sample(suv).rgb;
+        }
+        vec4 sc = u.stage_comp;
+        bool comp = sc.x > 0.5 || sc.z > 0.5 || sc.w > 0.0;
+        out_color = vec4(comp ? comp_apply(sc, pre, post, p, suv) : post, 1.0);
+        return;
+    }
     vec2 uv = frag_uv;
 
     // Cinematic (global animated) zoom/pan stays here; per-source pan/zoom and
@@ -1586,6 +1792,10 @@ void main() {
         else if (fx == FX_SLICES && u.slice_cfg.x > 0.0) {
             uv = slice_warp(uv); uv_fb = slice_warp(uv_fb);
             warp_fb = max(warp_fb, u.slice_cfg2.y);
+        }
+        else if (fx == FX_DEPTH_PARALLAX && u.par_cfg.x > 0.0) {
+            uv = depth_parallax_uv(uv);
+            warp_fb = max(warp_fb, u.par_cfg2.y);
         }
         else if (fx == FX_KALEIDOSCOPE && u.kaleidoscope_intensity > 0.0) {
             uv = kaleidoscope_uv(uv); uv_fb = kaleidoscope_uv(uv_fb);
@@ -1704,6 +1914,9 @@ void main() {
         }
         else if (fx == FX_MASK_GLOW && u.glow_cfg.x > 0.0) {
             ENSURE_SAMPLED() FB_BLEND(u.glow_cfg.z) color.rgb = apply_mask_glow(color.rgb, mp, uv);
+        }
+        else if (fx == FX_DEPTH_FOG && u.fog_cfg.x > 0.0) {
+            ENSURE_SAMPLED() FB_BLEND(u.fog_cfg3.z) color.rgb = apply_depth_fog(color.rgb, uv);
         }
         else hit = false;
 

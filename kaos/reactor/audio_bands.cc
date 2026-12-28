@@ -112,6 +112,10 @@ const AudioRoleSpec kAudioRoles[] = {
     {FX_GRADIENT_MAP, 1, "pulse", "gradient_map", "Pulse", F, HT, kEnv, V, "Pushes the gradient along on each hit."},
     {FX_MASK_GLOW, 0, "pulse", "mask_glow", "Pulse", F, HT, kEnv, V, "The halo flares on each hit."},
     {FX_MASK_GLOW, 1, "swell", "mask_glow", "Swell", L, LV, kEnv, V, "The halo grows."},
+    {FX_DEPTH_FOG, 0, "thicken", "depth_fog", "Thicken", L, LV, kEnv, V, "Thickens the fog."},
+    {FX_DEPTH_FOG, 1, "roll_in", "depth_fog", "Roll In", F, HT, kEnv, V, "The fog rolls in nearer on each hit."},
+    {FX_DEPTH_PARALLAX, 0, "deepen", "depth_parallax", "Deepen", L, LV, kEnv, V, "Deepens the parallax."},
+    {FX_DEPTH_PARALLAX, 1, "pulse", "depth_parallax", "Pulse", F, HT, kEnv, V, "The camera lunges in on each hit."},
     // ── Masks and layers ──
     {kAudioMask0 + 0, 0, "swell", "mask1", "Swell", L, LV, kEnv, V, "Swells the shape (with React)."},
     {kAudioMask0 + 0, 1, "pulse", "mask1", "Pulse", F, HT, kEnv, V, "Pulses the shape and opens the key (with React)."},
@@ -148,6 +152,7 @@ const AudioRoleSpec kAudioRoles[] = {
     {kAudioPixelSort, 2, "break", "pixel_sort", "Break", F, HT, kEnv, T, "Each of these hits breaks the runs anew."},
     {kAudioSlitScan, 0, "swell", "slit_scan", "Swell", L, LV, kEnv, V, "Deepens the delay."},
     {kAudioSlitScan, 1, "pulse", "slit_scan", "Pulse", F, HT, kEnv, V, "Deepens the delay on each hit."},
+    {kAudioDof, 0, "rack", "depth_of_field", "Rack", F, HT, kEnv, V, "Pulls the focus to Rack To on each hit."},
     {kAudioGlass, 0, "loudness", "stained_glass", "Loudness", F, LV, kEnv, V, "Lamp brightness and how fast the smoke rises."},
     {kAudioGlass, 1, "swell", "stained_glass", "Swell", L, LV, kEnv, V, "Lamp brightness and how much smoke pours in."},
     {kAudioGlass, 2, "shimmer", "stained_glass", "Shimmer", HM, LV, kEnv, V, "Turbulence of the smoke."},

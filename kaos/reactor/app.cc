@@ -388,6 +388,111 @@ void App::apply_shading() {
 // Edit > Preferences: Graphics (the application's shading), and Audio Bands (settings
 // of the open project, applied as they are edited). The dialog is built once, with the
 // panels, since the band settings live in it.
+// The Mask / Invert and Blend / Opacity rows of compositing row `row` (CompRow): the
+// same for every effect, the stage effects and the 3D scene. Shown while `header` is
+// checked (always, without one). Warps have no blend mode.
+void App::add_comp_row(QVBoxLayout* into, QCheckBox* header, int row, bool warp,
+                       const char* slider_style) {
+    auto* w = new QWidget();
+    w->setVisible(!header || header->isChecked());
+    auto* l = new QVBoxLayout(w);
+    l->setContentsMargins(8, 0, 4, 4);
+    l->setSpacing(4);
+    auto* line = new QHBoxLayout();
+    auto* label = new QLabel("Mask");
+    label->setFixedWidth(72);
+    label->setStyleSheet("color: #aaa; font-size: 11px;");
+    auto* mask = new QComboBox();
+    mask->addItems({"None", "Mask 1", "Mask 2", "Mask 3"});
+    mask->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+    mask->setToolTip("Applies the effect only inside this mask (see Masks). A Model Depth "
+                     "mask applies it by depth, e.g. only to the background.");
+    auto* invert = new QCheckBox("Invert");
+    invert->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
+    invert->setToolTip("Applies the effect outside the mask instead.");
+    line->addWidget(label);
+    line->addWidget(mask, 1);
+    line->addWidget(invert);
+    l->addLayout(line);
+    QComboBox* blend = nullptr;
+    auto* line2 = new QHBoxLayout();
+    auto* bl = new QLabel(warp ? "Opacity" : "Blend");
+    bl->setFixedWidth(72);
+    bl->setStyleSheet("color: #aaa; font-size: 11px;");
+    line2->addWidget(bl);
+    if (!warp) {
+        blend = new QComboBox();
+        blend->addItems(BlendModeNames());
+        blend->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
+        blend->setToolTip("How the effect's result is blended over the picture before it.");
+        line2->addWidget(blend, 1);
+    }
+    auto* opacity = new QSlider(Qt::Horizontal);
+    opacity->setRange(0, 100);
+    opacity->setValue(100);
+    opacity->setStyleSheet(slider_style);
+    opacity->setToolTip("Opacity of the effect.");
+    line2->addWidget(opacity, 1);
+    l->addLayout(line2);
+    into->addWidget(w);
+    if (header) connect(header, &QCheckBox::toggled, w, &QWidget::setVisible);
+    fx_comp_widgets_[row] = {mask, invert, blend, opacity};
+    connect(mask, &QComboBox::currentIndexChanged, this, [this, row](int i) {
+        effect_params_.fx_mask[row] = float(i);
+        update_time_label(static_cast<int>(media_player_->position()));
+    });
+    connect(invert, &QCheckBox::toggled, this, [this, row](bool on) {
+        effect_params_.fx_mask_invert[row] = on ? 1.f : 0.f;
+        update_time_label(static_cast<int>(media_player_->position()));
+    });
+    if (blend)
+        connect(blend, &QComboBox::currentIndexChanged, this, [this, row](int i) {
+            effect_params_.fx_blend[row] = float(i);
+            update_time_label(static_cast<int>(media_player_->position()));
+        });
+    connect(opacity, &QSlider::valueChanged, this, [this, row](int v) {
+        effect_params_.fx_opacity[row] = 1.f - v / 100.f;
+        update_time_label(static_cast<int>(media_player_->position()));
+    });
+}
+
+// "Compute Model Depth first", shown under `combo` while it is at `model_index` (an
+// option that reads the Model Depth map) and the picture has none.
+void App::add_depth_note(QVBoxLayout* into, QComboBox* combo, int model_index, const char* more) {
+    auto* note = new QLabel(QString("Compute Model Depth first (Depth > Compute Model Depth)%1")
+                                .arg(more ? QString(", ") + more : QString(".")));
+    note->setWordWrap(true);
+    note->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    note->setStyleSheet("color: #d9a441; font-size: 10px; padding-left: 2px;");
+    into->addWidget(note);
+    depth_notes_.push_back({note, combo, model_index});
+    connect(combo, &QComboBox::currentIndexChanged, this, [this](int) { depth_users_changed(); });
+}
+
+// The project section of each stage effect, in kStageEffects order.
+const char* const App::kStageSetupKeys[kStageCount] = {
+    "watercolor_setup", "datamosh_setup", "pixel_sort_setup", "slit_scan_setup",
+    "stained_glass_setup", "amp_shake_setup", "depth_of_field_setup",
+};
+
+void App::comp_to_json(int row, QJsonObject& o) const {
+    const FxCompWidgets& c = fx_comp_widgets_[row];
+    if (!c.mask) return;
+    o["mask"]        = c.mask->currentIndex();
+    o["mask_invert"] = c.invert->isChecked();
+    if (c.blend) o["blend"] = c.blend->currentIndex();
+    o["opacity"]     = c.opacity->value();
+}
+
+void App::comp_from_json(int row, const QJsonObject& o) {
+    const FxCompWidgets& c = fx_comp_widgets_[row];
+    if (!c.mask) return;
+    c.mask->setCurrentIndex(o["mask"].toInt(0));
+    c.invert->setChecked(o["mask_invert"].toBool(false));
+    if (c.blend) c.blend->setCurrentIndex(o["blend"].toInt(0));
+    c.opacity->setValue(o["opacity"].toInt(100));
+}
+
 void App::FitRowLabel(QLabel* label) {
     QFont f = QApplication::font();
     f.setPixelSize(11);
@@ -2307,6 +2412,15 @@ void App::build_layout() {
         add_fx3d_row("Roughness",     &Effect3DParams::roughness_amount,   "3D: Roughness");
         add_fx3d_row("Fill Light",    &Effect3DParams::fill_light_intensity,"3D: Fill Light");
         add_audio_inputs(fx3d_bl, kAudioScene);
+        {   // The whole 3D scene (objects, splats, particles, branches, fluid) over the picture.
+            auto* hdr = new QLabel("Scene over the picture");
+            hdr->setToolTip("Blends the whole 3D scene (objects, splats, particles, branches and "
+                            "fluid) over the picture behind it, e.g. only where a Model Depth "
+                            "mask says the picture is far.");
+            hdr->setStyleSheet("color: #888; font-size: 10px; padding-top: 4px;");
+            fx3d_bl->addWidget(hdr);
+            add_comp_row(fx3d_bl, nullptr, kCompScene, false, slider_style);
+        }
 
     }
 
@@ -4351,71 +4465,107 @@ void App::build_layout() {
             });
         }
 
+        // A source picker and its "Compute Model Depth first" note, for the depth effects.
+        const auto depth_source = [&](QVBoxLayout* rows_l, float EffectParams::* field,
+                                      QComboBox** out) {
+            *out = small_combo(rows_l, "Depth", {"Model Depth", "Luma Depth"}, 0,
+                "Model Depth: the depth map from Depth > Compute Model Depth.\nLuma Depth: "
+                "the picture's smoothed brightness as a stand-in (bright is far), for "
+                "pictures with none.");
+            connect(*out, &QComboBox::currentIndexChanged, this, [this, field](int i) {
+                effect_params_.*field = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            add_depth_note(rows_l, *out, 0, "or use Luma Depth.");
+        };
+
+        // ── Depth Fog: fog that thickens with the depth ─────────────────────
+        {
+            QVBoxLayout* rows_l = make_color_effect(FX_DEPTH_FOG, "Depth Fog",
+                &EffectParams::fog_intensity, &EffectParams::fog_feedback,
+                "Fog of a colour that thickens with distance, from the Model Depth map (or "
+                "the luma stand-in). The music can thicken it and roll it in nearer.");
+            QCheckBox* eff_cb = effect_widgets_[FX_DEPTH_FOG].enabled_cb;
+            depth_source(rows_l, &EffectParams::fog_source, &fog_source_combo_);
+            connect(eff_cb, &QCheckBox::toggled, this, [this](bool) { depth_users_changed(); });
+            auto* row = new QHBoxLayout();
+            auto* label = new QLabel("Colour");
+            label->setFixedWidth(72);
+            label->setStyleSheet("color: #aaa; font-size: 11px;");
+            fog_color_btn_ = new QPushButton();
+            fog_color_btn_->setFixedHeight(18);
+            fog_color_btn_->setToolTip("The colour of the fog.");
+            row->addWidget(label);
+            row->addWidget(fog_color_btn_, 1);
+            rows_l->addLayout(row);
+            set_fog_color(QColor::fromRgbF(effect_params_.fog_color[0], effect_params_.fog_color[1],
+                                           effect_params_.fog_color[2]));
+            connect(fog_color_btn_, &QPushButton::clicked, this, [this]() {
+                const QColor before = QColor::fromRgbF(effect_params_.fog_color[0],
+                    effect_params_.fog_color[1], effect_params_.fog_color[2]);
+                QColorDialog dlg(before, this);
+                dlg.setOption(QColorDialog::DontUseNativeDialog);
+                connect(&dlg, &QColorDialog::currentColorChanged, this,
+                        [this](const QColor& c) { set_fog_color(c); });
+                if (dlg.exec() != QDialog::Accepted) set_fog_color(before);
+            });
+            add_fx_extras(rows_l, eff_cb, "depth_fog", "Depth Fog", {
+                {"density", "Density", 0, 100, 50, 0.01f, false, &EffectParams::fog_density,
+                 "How thick the fog gets at the End depth."},
+                {"start", "Start", 0, 100, 30, 0.01f, false, &EffectParams::fog_start,
+                 "Depth where the fog begins (0 is the nearest, 100 the farthest)."},
+                {"end", "End", 0, 100, 100, 0.01f, false, &EffectParams::fog_end,
+                 "Depth where the fog is thickest."},
+                {"height", "Low Lying", 0, 100, 0, 0.01f, false, &EffectParams::fog_height,
+                 "Thins the fog toward the top of the frame, so it lies low."},
+                {"react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::fog_react,
+                 "How much the Thicken and Roll In inputs move the fog."},
+            });
+        }
+
+        // ── Depth Parallax (warp): a 2.5D camera move over the depth ────────
+        {
+            QVBoxLayout* rows_l = make_color_effect(FX_DEPTH_PARALLAX, "Depth Parallax",
+                &EffectParams::par_intensity, &EffectParams::par_feedback,
+                "A 2.5D camera move: the picture is displaced by its depth as a virtual camera "
+                "pushes in, orbits or sways, so near things move against far ones. Gaps that "
+                "open behind near things are filled by stretching what is behind them.");
+            QCheckBox* eff_cb = effect_widgets_[FX_DEPTH_PARALLAX].enabled_cb;
+            depth_source(rows_l, &EffectParams::par_source, &par_source_combo_);
+            connect(eff_cb, &QCheckBox::toggled, this, [this](bool) { depth_users_changed(); });
+            par_motion_combo_ = small_combo(rows_l, "Motion", {"Push In", "Orbit", "Sway"}, 0,
+                "Push In: the camera moves in and back.\nOrbit: it circles the picture.\n"
+                "Sway: it slides from side to side.");
+            connect(par_motion_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                effect_params_.par_motion = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            par_edges_combo_ = small_combo(rows_l, "Edges", {"Stretch", "Zoom In"}, 1,
+                "Stretch: the frame's edge pixels stretch where the move uncovers them.\n"
+                "Zoom In: zooms in just enough to keep the edges covered.");
+            connect(par_edges_combo_, &QComboBox::currentIndexChanged, this, [this](int i) {
+                effect_params_.par_edges = float(i);
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+            add_fx_extras(rows_l, eff_cb, "depth_parallax", "Depth Parallax", {
+                {"speed", "Speed", 0, 100, 30, 0.01f, false, &EffectParams::par_speed,
+                 "How fast the camera moves, faster with the music's pace."},
+                {"react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::par_react,
+                 "How much the Deepen and Pulse inputs push the camera."},
+            });
+            FxExtra& sp = find_extra("depth_parallax", "speed");
+            par_spin_.speed_slider = sp.slider;
+            par_spin_.speed_auto   = sp.auto_cb;
+            par_spin_.speed_lane   = sp.lane;
+        }
+
         // ── Per-effect Mask / Blend rows ──────────────────────────────────────
         for (int fx = 0; fx < FX_COUNT; ++fx) {
             QWidget* panel = effect_panels[fx];
             if (!panel || fx == FX_TRAILS) continue;
             auto* header = panel->findChild<QCheckBox*>(QString(), Qt::FindDirectChildrenOnly);
-            auto* w = new QWidget();
-            w->setVisible(header && header->isChecked());
-            auto* l = new QVBoxLayout(w);
-            l->setContentsMargins(8, 0, 4, 4);
-            l->setSpacing(4);
-            auto* row = new QHBoxLayout();
-            auto* label = new QLabel("Mask");
-            label->setFixedWidth(72);
-            label->setStyleSheet("color: #aaa; font-size: 11px;");
-            auto* mask = new QComboBox();
-            mask->addItems({"None", "Mask 1", "Mask 2", "Mask 3"});
-            mask->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
-            mask->setToolTip("Applies the effect only inside this mask (see Masks).");
-            auto* invert = new QCheckBox("Invert");
-            invert->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
-            invert->setToolTip("Applies the effect outside the mask instead.");
-            row->addWidget(label);
-            row->addWidget(mask, 1);
-            row->addWidget(invert);
-            l->addLayout(row);
-            QComboBox* blend = nullptr;
-            auto* row2 = new QHBoxLayout();
-            auto* bl = new QLabel(is_uv_warp(fx) ? "Opacity" : "Blend");
-            bl->setFixedWidth(72);
-            bl->setStyleSheet("color: #aaa; font-size: 11px;");
-            row2->addWidget(bl);
-            if (!is_uv_warp(fx)) {
-                blend = new QComboBox();
-                blend->addItems(BlendModeNames());
-                blend->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
-                blend->setToolTip("How the effect's result is blended over the picture before it.");
-                row2->addWidget(blend, 1);
-            }
-            auto* opacity = new QSlider(Qt::Horizontal);
-            opacity->setRange(0, 100);
-            opacity->setValue(100);
-            opacity->setStyleSheet(slider_style);
-            opacity->setToolTip("Opacity of the effect.");
-            row2->addWidget(opacity, 1);
-            l->addLayout(row2);
-            panel->layout()->addWidget(w);
-            if (header) connect(header, &QCheckBox::toggled, w, &QWidget::setVisible);
-            fx_comp_widgets_[fx] = {mask, invert, blend, opacity};
-            connect(mask, &QComboBox::currentIndexChanged, this, [this, fx](int i) {
-                effect_params_.fx_mask[fx] = float(i);
-                update_time_label(static_cast<int>(media_player_->position()));
-            });
-            connect(invert, &QCheckBox::toggled, this, [this, fx](bool on) {
-                effect_params_.fx_mask_invert[fx] = on ? 1.f : 0.f;
-                update_time_label(static_cast<int>(media_player_->position()));
-            });
-            if (blend)
-                connect(blend, &QComboBox::currentIndexChanged, this, [this, fx](int i) {
-                    effect_params_.fx_blend[fx] = float(i);
-                    update_time_label(static_cast<int>(media_player_->position()));
-                });
-            connect(opacity, &QSlider::valueChanged, this, [this, fx](int v) {
-                effect_params_.fx_opacity[fx] = 1.f - v / 100.f;
-                update_time_label(static_cast<int>(media_player_->position()));
-            });
+            add_comp_row(static_cast<QVBoxLayout*>(panel->layout()), header, fx, is_uv_warp(fx),
+                         slider_style);
         }
 
         auto* warp_heading = new QLabel("Warps");
@@ -4844,9 +4994,12 @@ void App::build_layout() {
                 FX_PIXEL_SORT, &pixel_sort_enabled_cb_);
             sort_dir_combo_ = stage_combo(rows_l, "Along", {"Rows", "Columns"},
                 "Rows streak sideways, columns up and down.", &EffectParams::sort_direction);
-            sort_key_combo_ = stage_combo(rows_l, "Sort By", {"Brightness", "Hue", "Saturation"},
-                "What the pixels are sorted by, and what the range below selects.",
+            sort_key_combo_ = stage_combo(rows_l, "Sort By",
+                {"Brightness", "Hue", "Saturation", "Depth"},
+                "What the pixels are sorted by, and what the range below selects.\nDepth: the "
+                "Model Depth map, near to far; Low and High then pick the depths that sort.",
                 &EffectParams::sort_key);
+            add_depth_note(rows_l, sort_key_combo_, 3);
             sort_order_combo_ = stage_combo(rows_l, "Order", {"Ascending", "Descending"},
                 "Ascending: dark to bright along the run (low to high hue or saturation).",
                 &EffectParams::sort_reverse);
@@ -4866,6 +5019,7 @@ void App::build_layout() {
             add_audio_inputs(rows_l, kAudioPixelSort);
             connect(pixel_sort_enabled_cb_, &QCheckBox::toggled, this, [this](bool on) {
                 preview_widget_->set_pixel_sort(on);
+                depth_users_changed();
                 update_time_label(static_cast<int>(media_player_->position()));
             });
         }
@@ -4880,7 +5034,10 @@ void App::build_layout() {
                 {"Rows", "Columns", "Radial", "Brightness", "Waves"},
                 "Rows: the top is now and the bottom the furthest past.\nColumns: left to "
                 "right.\nRadial: the centre is now.\nBrightness: bright parts lag behind.\n"
-                "Waves: moving bands of delay.", &EffectParams::scan_mode);
+                "Waves: moving bands of delay.\nDepth: far parts lag behind (the Model Depth "
+                "map).", &EffectParams::scan_mode);
+            scan_mode_combo_->addItem("Depth");
+            add_depth_note(rows_l, scan_mode_combo_, 5);
             scan_order_combo_ = stage_combo(rows_l, "Direction", {"Normal", "Reversed"},
                 "Reversed swaps which end is now.", &EffectParams::scan_reverse);
             add_fx_extras(rows_l, slit_scan_enabled_cb_, "slit_scan", "Slit-Scan", {
@@ -4896,6 +5053,57 @@ void App::build_layout() {
             add_audio_inputs(rows_l, kAudioSlitScan);
             connect(slit_scan_enabled_cb_, &QCheckBox::toggled, this, [this](bool on) {
                 preview_widget_->set_slit_scan(on);
+                depth_users_changed();
+                update_time_label(static_cast<int>(media_player_->position()));
+            });
+        }
+        {
+            QVBoxLayout* rows_l = stage_panel("Depth of Field",
+                "A lens blur that grows with the distance from the focus depth, from the Model "
+                "Depth map (or the luma stand-in). Sharp things in front keep their edges "
+                "against a blurred background; blurred things in front spread over it. The "
+                "Rack input pulls the focus to Rack To on each hit.\nBlurs everything above "
+                "it; drag it anywhere in Color or Warps.",
+                FX_DEPTH_OF_FIELD, &dof_enabled_cb_);
+            dof_source_combo_ = stage_combo(rows_l, "Depth", {"Model Depth", "Luma Depth"},
+                "Model Depth: the depth map from Depth > Compute Model Depth.\nLuma Depth: the "
+                "picture's smoothed brightness as a stand-in (bright is far).",
+                &EffectParams::dof_source);
+            add_depth_note(rows_l, dof_source_combo_, 0, "or use Luma Depth.");
+            add_fx_extras(rows_l, dof_enabled_cb_, "depth_of_field", "Depth of Field", {
+                {"focus", "Focus", 0, 100, 20, 0.01f, false, &EffectParams::dof_focus,
+                 "The depth in focus: 0 is the nearest, 100 the farthest. Pick Focus sets it "
+                 "from a click on the picture."},
+                {"aperture", "Blur", 0, 100, 50, 0.01f, false, &EffectParams::dof_aperture,
+                 "The aperture: how much what is out of focus blurs (up to 3.5% of the "
+                 "height)."},
+                {"bias", "Near / Far", -100, 100, 0, 0.01f, false, &EffectParams::dof_bias,
+                 "Left blurs the near side more than the far side; right the far side more."},
+                {"rack", "Rack To", 0, 100, 90, 0.01f, false, &EffectParams::dof_rack,
+                 "The depth the Rack input pulls the focus to."},
+                {"react", "Music", 0, 100, 80, 0.01f, false, &EffectParams::dof_react,
+                 "How far the Rack input pulls the focus."},
+            });
+            auto* pick_row = new QHBoxLayout();
+            pick_row->addSpacing(76);
+            dof_pick_btn_ = new QPushButton("Pick Focus");
+            dof_pick_btn_->setCheckable(true);
+            dof_pick_btn_->setStyleSheet("QPushButton { color:#ccc; font-size:11px; }");
+            dof_pick_btn_->setToolTip("Then click the picture: what is under the pointer comes "
+                                      "into focus.");
+            pick_row->addWidget(dof_pick_btn_, 1);
+            rows_l->addLayout(pick_row);
+            connect(dof_pick_btn_, &QPushButton::toggled, this,
+                    [this](bool on) { preview_widget_->set_depth_pick(on); });
+            connect(preview_widget_, &PreviewWidget::depth_picked, this, [this, find_extra](float d) {
+                FxExtra& focus = find_extra("depth_of_field", "focus");
+                focus.slider->setValue(int(std::lround(d * 100.f)));
+                dof_pick_btn_->setChecked(false);
+            });
+            add_audio_inputs(rows_l, kAudioDof);
+            connect(dof_enabled_cb_, &QCheckBox::toggled, this, [this](bool on) {
+                preview_widget_->set_depth_of_field(on);
+                depth_users_changed();
                 update_time_label(static_cast<int>(media_player_->position()));
             });
         }
@@ -5108,6 +5316,16 @@ void App::build_layout() {
                 preview_widget_->set_amp_shake(on);
                 update_time_label(static_cast<int>(media_player_->position()));
             });
+        }
+
+        // ── The stage effects' Mask / Blend rows, as for the other effects ───
+        for (int stage : kStageEffects) {
+            QWidget* panel = color_list_->panel_for(stage);
+            auto* pl = panel ? qobject_cast<QVBoxLayout*>(panel->layout()) : nullptr;
+            if (!pl) continue;
+            auto* header = pl->count() > 0 ? qobject_cast<QCheckBox*>(pl->itemAt(0)->widget())
+                                           : nullptr;
+            add_comp_row(pl, header, CompRow(stage), stage == FX_AMP_SHAKE, slider_style);
         }
 
     }
@@ -6233,6 +6451,7 @@ void App::set_effect_phases(EffectParams& p, float t_seconds) const {
     for (int m = 0; m < kMaskCount; ++m) p.masks[m].phase = 2.f * spin_at(t_seconds, mask_spin_[m]);
     p.grad_cycle = 0.5f * spin_at(t_seconds, grad_spin_);
     p.slice_seed = p.audio[FX_SLICES][2].count;   // the strips move anew on each Step hit
+    p.par_phase  = 2.f * float(M_PI) * spin_at(t_seconds, par_spin_);
 }
 
 QString App::DefaultHudText() {
@@ -6321,7 +6540,7 @@ float App::spin_at(float t_seconds, SpinCache& c) const {
         spin_picks_[0] = pace[0];
         spin_picks_[1] = pace[1];
         hypno_spin_.n = rings_spin_.n = checker_spin_.n = melt_spin_.n = bleed_spin_.n = 0;
-        grad_spin_.n = 0;
+        grad_spin_.n = par_spin_.n = 0;
         for (SpinCache& m : mask_spin_) m.n = 0;
         for (SpinCache& m : layer_spin_) m.n = 0;
     }
@@ -7473,12 +7692,7 @@ void App::do_save_project(const QString& path) {
             fx["julia_cy"] = julia_cy_slider_->value();
         }
 
-        if (const FxCompWidgets& c = fx_comp_widgets_[i]; c.mask) {
-            fx["mask"]        = c.mask->currentIndex();
-            fx["mask_invert"] = c.invert->isChecked();
-            if (c.blend) fx["blend"] = c.blend->currentIndex();
-            fx["opacity"]     = c.opacity->value();
-        }
+        comp_to_json(i, fx);
         effects.append(fx);
     }
     root["effects"] = effects;
@@ -7623,6 +7837,29 @@ void App::do_save_project(const QString& path) {
             {"order",   scan_order_combo_->currentIndex()},
         };
         root["strip_offset_setup"] = QJsonObject{{"strips", slice_dir_combo_->currentIndex()}};
+        const float* fc = effect_params_.fog_color;
+        root["depth_fog_setup"] = QJsonObject{
+            {"depth", fog_source_combo_->currentIndex()},
+            {"color", QJsonArray{fc[0], fc[1], fc[2]}},
+        };
+        root["depth_parallax_setup"] = QJsonObject{
+            {"depth",  par_source_combo_->currentIndex()},
+            {"motion", par_motion_combo_->currentIndex()},
+            {"edges",  par_edges_combo_->currentIndex()},
+        };
+        root["depth_of_field_setup"] = QJsonObject{
+            {"enabled", dof_enabled_cb_->isChecked()},
+            {"depth",   dof_source_combo_->currentIndex()},
+        };
+        // The stage effects' and the 3D scene's Mask / Blend rows, in their own setups.
+        for (int i = 0; i < kStageCount; ++i) {
+            QJsonObject o = root[kStageSetupKeys[i]].toObject();
+            comp_to_json(kMaxEffectOrder + i, o);
+            root[kStageSetupKeys[i]] = o;
+        }
+        QJsonObject scene_comp;
+        comp_to_json(kCompScene, scene_comp);
+        root["scene_composite_setup"] = scene_comp;
         QJsonArray shapes;
         for (QComboBox* c : mask_shape_combo_) shapes.append(c->currentIndex());
         root["masks_setup"] = QJsonObject{
@@ -7716,13 +7953,8 @@ void App::do_load_project(const QString& path) {
         if (ew.intensity_slider) ew.intensity_slider->setValue(50);
         if (ew.feedback_slider) ew.feedback_slider->setValue(0);
         if (ew.scale_slider) ew.scale_slider->setValue(50);
-        if (const FxCompWidgets& c = fx_comp_widgets_[i]; c.mask) {
-            c.mask->setCurrentIndex(0);
-            c.invert->setChecked(false);
-            if (c.blend) c.blend->setCurrentIndex(0);
-            c.opacity->setValue(100);
-        }
     }
+    for (int row = 0; row < kCompRows; ++row) comp_from_json(row, {});
 
     // Voronoi extra controls default; overridden below if the project stores them.
     if (voronoi_density_slider_) voronoi_density_slider_->setValue(40);
@@ -7898,6 +8130,24 @@ void App::do_load_project(const QString& path) {
         scan_order_combo_->setCurrentIndex(scan["order"].toInt(0));
         slit_scan_enabled_cb_->setChecked(scan["enabled"].toBool());
         slice_dir_combo_->setCurrentIndex(root["strip_offset_setup"].toObject()["strips"].toInt(0));
+        const QJsonObject fog = root["depth_fog_setup"].toObject();
+        fog_source_combo_->setCurrentIndex(fog["depth"].toInt(0));
+        const QJsonArray fc = fog["color"].toArray();
+        const EffectParams fog_def;
+        set_fog_color(fc.size() == 3 ? QColor::fromRgbF(float(fc[0].toDouble()), float(fc[1].toDouble()),
+                                                        float(fc[2].toDouble()))
+                                     : QColor::fromRgbF(fog_def.fog_color[0], fog_def.fog_color[1],
+                                                        fog_def.fog_color[2]));
+        const QJsonObject par = root["depth_parallax_setup"].toObject();
+        par_source_combo_->setCurrentIndex(par["depth"].toInt(0));
+        par_motion_combo_->setCurrentIndex(par["motion"].toInt(0));
+        par_edges_combo_->setCurrentIndex(par["edges"].toInt(1));
+        const QJsonObject dof = root["depth_of_field_setup"].toObject();
+        dof_source_combo_->setCurrentIndex(dof["depth"].toInt(0));
+        dof_enabled_cb_->setChecked(dof["enabled"].toBool());
+        for (int i = 0; i < kStageCount; ++i)
+            comp_from_json(kMaxEffectOrder + i, root[kStageSetupKeys[i]].toObject());
+        comp_from_json(kCompScene, root["scene_composite_setup"].toObject());
         const QJsonObject masks = root["masks_setup"].toObject();
         const QJsonArray  shapes = masks["shapes"].toArray();
         for (int m = 0; m < kMaskCount; ++m)
@@ -8005,12 +8255,7 @@ void App::do_load_project(const QString& path) {
             ew.feedback_slider->setValue(fx["feedback"].toInt(0));
         if (ew.scale_slider && fx.contains("scale"))
             ew.scale_slider->setValue(fx["scale"].toInt(50));
-        if (const FxCompWidgets& c = fx_comp_widgets_[idx]; c.mask) {
-            c.mask->setCurrentIndex(fx["mask"].toInt(0));
-            c.invert->setChecked(fx["mask_invert"].toBool(false));
-            if (c.blend) c.blend->setCurrentIndex(fx["blend"].toInt(0));
-            c.opacity->setValue(fx["opacity"].toInt(100));
-        }
+        comp_from_json(idx, fx);
         if (idx == FX_JULIA) {
             if (julia_cx_slider_ && fx.contains("julia_cx"))
                 julia_cx_slider_->setValue(fx["julia_cx"].toInt(-70));

@@ -393,6 +393,7 @@ void PreviewWidget::set_depth_image(const QImage& image) {
         const QImage rgba = image.convertToFormat(QImage::Format_RGBA8888);
         pending_depth_ = rhi_ && rhi_->isYUpInNDC() ? rgba.flipped(Qt::Vertical) : rgba;
     }
+    depth_shown_ = pending_depth_;
     depth_dirty_ = true;
     request_frame();
 }
@@ -550,6 +551,26 @@ void PreviewWidget::pack_compositing(const EffectParams& p) {
     u.slice_cfg[3]  = p.slice_seed;
     u.slice_cfg2[0] = p.slice_react;
     u.slice_cfg2[1] = p.slice_feedback;
+    const float fog[3][4] = {
+        {p.fog_intensity, p.fog_density, p.fog_start, p.fog_end},
+        {p.fog_color[0], p.fog_color[1], p.fog_color[2], p.fog_height},
+        {p.fog_source, p.fog_react, p.fog_feedback, 0.f},
+    };
+    std::copy_n(fog[0], 4, u.fog_cfg);
+    std::copy_n(fog[1], 4, u.fog_cfg2);
+    std::copy_n(fog[2], 4, u.fog_cfg3);
+    const float par[2][4] = {
+        {p.par_intensity, p.par_motion, p.par_phase, p.par_source},
+        {p.par_react, p.par_feedback, p.par_edges, 0.f},
+    };
+    std::copy_n(par[0], 4, u.par_cfg);
+    std::copy_n(par[1], 4, u.par_cfg2);
+    const float dof[2][4] = {
+        {p.dof_focus, p.dof_aperture, p.dof_bias, p.dof_source},
+        {p.dof_react, p.dof_rack, 0.f, 0.f},   // the Rack input is set for the pass
+    };
+    std::copy_n(dof[0], 4, u.dof_cfg);
+    std::copy_n(dof[1], 4, u.dof_cfg2);
     for (int i = 0; i < kOverlayLayers; ++i) {
         const LayerParams& l = p.layers[i];
         const bool on = l.enabled > 0.5f;
@@ -747,6 +768,7 @@ std::vector<PreviewWidget::Segment> PreviewWidget::segments() const {
                           : fx == FX_DATAMOSH      ? datamosh_enabled_
                           : fx == FX_PIXEL_SORT    ? pixel_sort_enabled_
                           : fx == FX_SLIT_SCAN     ? slit_scan_enabled_
+                          : fx == FX_DEPTH_OF_FIELD ? dof_enabled_
                                                    : false;
         if (fx < FX_COUNT)          out.back().effects.push_back(fx);
         else if (active && !world)  out.push_back({fx, {}});
@@ -754,8 +776,19 @@ std::vector<PreviewWidget::Segment> PreviewWidget::segments() const {
     return out;
 }
 
+// The framing of the depth map: the picture's, in the main pass.
+static void FrameDepth(EffectUBO& ubo, const EffectUBO& main) {
+    const float xf[4]  = {main.image_ar, main.pan_x, main.pan_y, main.zoom_scale};
+    const float xf2[4] = {main.cinematic_zoom, main.cinematic_pan_x, main.cinematic_pan_y,
+                          main.viewport_ar};
+    std::copy_n(xf, 4, ubo.depth_xf);
+    std::copy_n(xf2, 4, ubo.depth_xf2);
+}
+
 EffectUBO PreviewWidget::main_pass_ubo() const {
     EffectUBO ubo = ubo_data_;
+    FrameDepth(ubo, ubo_data_);
+    ubo.depth_cfg[1] = 0.f;
     const auto chain = segments();
     pack_effect_order(ubo, chain[0].effects);
     // image.frag applies trails outside its effect loop, so the order alone won't stop them.
@@ -943,6 +976,11 @@ void PreviewWidget::set_slit_scan(bool enabled) {
     request_frame();
 }
 
+void PreviewWidget::set_depth_of_field(bool enabled) {
+    dof_enabled_ = enabled;
+    request_frame();
+}
+
 void PreviewWidget::refresh_datamosh() {
     datamosh_.refresh();
     request_frame();
@@ -1058,7 +1096,26 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
     bool drew[std::size(kStageEffects)]{};
 
     for (size_t i = 1; i < chain.size(); ++i) {
-        if (chain[i].stage == FX_STAINED_GLASS) {
+        const auto slot = std::find(std::begin(kStageEffects), std::end(kStageEffects),
+                                    chain[i].stage) - std::begin(kStageEffects);
+        const int  row  = CompRow(chain[i].stage);
+        // A masked stage is blended over the picture before it, so keep that.
+        const bool masked = comp_active(row) && chain[i].stage != FX_DEPTH_OF_FIELD;
+        if (masked) {
+            if (!stage_pre_ || stage_pre_->pixelSize() != picture->pixelSize()) {
+                delete stage_pre_;
+                stage_pre_ = rhi_->newTexture(QRhiTexture::RGBA8, picture->pixelSize(), 1);
+                stage_pre_->create();
+                for (AfterStage& a : after_stage_) a.pass.pre_id = 0;
+            }
+            auto* keep = rhi_->nextResourceUpdateBatch();
+            keep->copyTexture(stage_pre_, picture);
+            cb->resourceUpdate(keep);
+        }
+        if (chain[i].stage == FX_DEPTH_OF_FIELD) {
+            picture  = draw_stage_pass(cb, after_stage_[slot].pass, 2, row, picture, picture, region);
+            bindings = after_stage_[slot].pass.out_bindings;
+        } else if (chain[i].stage == FX_STAINED_GLASS) {
             const float dt   = step_seconds(glass_clock_);
             const bool  live = music_is_live();
             stained_glass_.render(rhi_, cb, {picture, region, size, y_up_in_ndc_, dt},
@@ -1086,7 +1143,8 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
             bindings = datamosh_.output_bindings();
         } else if (chain[i].stage == FX_PIXEL_SORT) {
             const bool live = music_is_live();
-            pixel_sort_.render(rhi_, cb, {picture, bg_texture_, region, size}, stage_params_,
+            pixel_sort_.render(rhi_, cb, {picture, bg_texture_, region, size, depth_input()},
+                               stage_params_,
                                {live ? music_value(kAudioPixelSort, 0) : 0.f,
                                 live ? music_value(kAudioPixelSort, 1) : 0.f,
                                 int(stage_params_.a(kAudioPixelSort, 2).count)});
@@ -1095,7 +1153,7 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
         } else if (chain[i].stage == FX_SLIT_SCAN) {
             const bool live = music_is_live();
             slit_scan_.render(rhi_, cb, {picture, bg_texture_, region, size,
-                                         step_seconds(slit_scan_clock_)},
+                                         step_seconds(slit_scan_clock_), depth_input()},
                               stage_params_,
                               {live ? music_value(kAudioSlitScan, 0) : 0.f,
                                live ? music_value(kAudioSlitScan, 1) : 0.f});
@@ -1110,10 +1168,12 @@ QRhiShaderResourceBindings* PreviewWidget::finish_scene(QRhiCommandBuffer* cb,
             picture  = camera_shake_.output_texture();
             bindings = camera_shake_.output_bindings();
         }
+        if (masked) {
+            picture  = draw_stage_pass(cb, after_stage_[slot].pass, 1, row, picture, stage_pre_, region);
+            bindings = after_stage_[slot].pass.out_bindings;
+        }
 
         if (chain[i].effects.empty()) continue;
-        const auto slot = std::find(std::begin(kStageEffects), std::end(kStageEffects),
-                                    chain[i].stage) - std::begin(kStageEffects);
         draw_after_stage(cb, after_stage_[slot], picture, chain[i].effects, region);
         drew[slot] = true;
         picture    = scene_texture_;
@@ -1148,25 +1208,9 @@ void PreviewWidget::draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after,
 
     const QSize size = scene_rt_->pixelSize();
     const float w = float(size.width()), h = float(size.height());
-    EffectUBO ubo = ubo_data_;
+    EffectUBO ubo = frame_pass_ubo(region);
     pack_effect_order(ubo, effects);
     if (!contains(effects, FX_TRAILS)) ubo.feedback_intensity = 0.f;
-    // The picture is centred in the frame, so the shader's aspect crop lands exactly on it.
-    ubo.image_ar        = w / h;
-    ubo.viewport_ar     = float(w * region.width() / (h * region.height()));
-    ubo.pan_x           = 0.f;
-    ubo.pan_y           = 0.f;
-    ubo.zoom_scale      = 1.f;
-    ubo.cinematic_zoom  = 1.f;
-    ubo.cinematic_pan_x = 0.f;
-    ubo.cinematic_pan_y = 0.f;
-    ubo.crossfade       = 0.f;
-    ubo.source_dim      = 0.f;
-    for (auto& e : ubo.layer_ext) e[2] = 0.f;  // the layers were drawn in the main pass
-    ubo.fb_uv_offset_x  = float(region.x());
-    ubo.fb_uv_offset_y  = float(region.y());
-    ubo.fb_uv_scale_x   = float(region.width());
-    ubo.fb_uv_scale_y   = float(region.height());
 
     auto* batch = rhi_->nextResourceUpdateBatch();
     if (!after.was_active)
@@ -1183,6 +1227,135 @@ void PreviewWidget::draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after,
     auto* copy = rhi_->nextResourceUpdateBatch();
     copy->copyTexture(after.feedback, scene_texture_);
     cb->resourceUpdate(copy);
+}
+
+EffectUBO PreviewWidget::frame_pass_ubo(const QRectF& region) const {
+    const QSize size = scene_rt_->pixelSize();
+    const float w = float(size.width()), h = float(size.height());
+    EffectUBO ubo = ubo_data_;
+    FrameDepth(ubo, ubo_data_);
+    ubo.depth_cfg[1] = 1.f;   // uv is the frame position here
+    // The picture is centred in the frame, so the shader's aspect crop lands exactly on it.
+    ubo.image_ar        = w / h;
+    ubo.viewport_ar     = float(w * region.width() / (h * region.height()));
+    ubo.pan_x           = 0.f;
+    ubo.pan_y           = 0.f;
+    ubo.zoom_scale      = 1.f;
+    ubo.cinematic_zoom  = 1.f;
+    ubo.cinematic_pan_x = 0.f;
+    ubo.cinematic_pan_y = 0.f;
+    ubo.crossfade       = 0.f;
+    ubo.source_dim      = 0.f;
+    for (auto& e : ubo.layer_ext) e[2] = 0.f;  // the layers were drawn in the main pass
+    ubo.fb_uv_offset_x  = float(region.x());
+    ubo.fb_uv_offset_y  = float(region.y());
+    ubo.fb_uv_scale_x   = float(region.width());
+    ubo.fb_uv_scale_y   = float(region.height());
+    return ubo;
+}
+
+DepthInput PreviewWidget::depth_input() const {
+    EffectUBO framing{};
+    FrameDepth(framing, ubo_data_);
+    DepthInput d;
+    d.map     = depth_texture_;
+    d.present = ubo_data_.depth_cfg[0] > 0.5f;
+    std::copy_n(framing.depth_xf, 4, d.xf);
+    std::copy_n(framing.depth_xf2, 4, d.xf2);
+    return d;
+}
+
+bool PreviewWidget::comp_active(int row) const {
+    if (row < 0 || row >= kCompRows) return false;
+    const EffectParams& p = stage_params_;
+    return p.fx_mask[row] > 0.5f || p.fx_blend[row] > 0.5f || p.fx_opacity[row] > 0.f;
+}
+
+void PreviewWidget::StagePass::release() {
+    delete ubo;
+    delete bindings;
+    delete out_bindings;
+    delete rt;
+    delete rp;
+    delete out;
+    *this = {};
+}
+
+QRhiTexture* PreviewWidget::draw_stage_pass(QRhiCommandBuffer* cb, StagePass& st, int mode,
+                                            int row, QRhiTexture* source, QRhiTexture* pre,
+                                            const QRectF& region, bool cinematic) {
+    using B = QRhiShaderResourceBinding;
+    const QSize size = scene_rt_->pixelSize();
+    if (!st.ubo) {
+        st.ubo = rhi_->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, sizeof(EffectUBO));
+        st.ubo->create();
+    }
+    if (!st.out || st.out->pixelSize() != size) {
+        delete st.out_bindings;
+        delete st.rt;
+        delete st.rp;
+        delete st.out;
+        st.out = rhi_->newTexture(QRhiTexture::RGBA8, size, 1,
+                                  QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource);
+        st.out->create();
+        st.rt = rhi_->newTextureRenderTarget({st.out});
+        st.rp = st.rt->newCompatibleRenderPassDescriptor();
+        st.rt->setRenderPassDescriptor(st.rp);
+        st.rt->create();
+        st.out_bindings = rhi_->newShaderResourceBindings();
+        st.out_bindings->setBindings({
+            B::sampledTexture(0, B::FragmentStage, st.out, sampler_),
+            B::sampledTexture(1, B::FragmentStage, bg_texture_, sampler_),
+        });
+        st.out_bindings->create();
+    }
+    if (!st.bindings || st.source_id != source->globalResourceId() ||
+        st.pre_id != pre->globalResourceId()) {
+        delete st.bindings;
+        st.bindings = rhi_->newShaderResourceBindings();
+        st.bindings->setBindings({
+            B::sampledTexture(0, B::FragmentStage, source, sampler_),
+            B::uniformBuffer (1, B::FragmentStage, st.ubo),
+            B::sampledTexture(2, B::FragmentStage, feedback_texture_, sampler_),
+            B::sampledTexture(3, B::FragmentStage, pre, sampler_),
+            B::sampledTexture(4, B::FragmentStage, vor_map_a_, vor_map_sampler_),
+            B::sampledTexture(5, B::FragmentStage, lut_texture_, sampler_),
+            B::sampledTexture(6, B::FragmentStage, layer_texture_[0], sampler_),
+            B::sampledTexture(7, B::FragmentStage, layer_texture_[1], sampler_),
+            B::sampledTexture(8, B::FragmentStage, depth_texture_, sampler_),
+        });
+        st.bindings->create();
+        st.source_id = source->globalResourceId();
+        st.pre_id    = pre->globalResourceId();
+    }
+
+    EffectUBO ubo = frame_pass_ubo(region);
+    pack_effect_order(ubo, {});
+    ubo.feedback_intensity = 0.f;
+    if (!cinematic) {   // the picture has not had the cinematic move yet
+        ubo.depth_xf2[0] = 1.f;
+        ubo.depth_xf2[1] = ubo.depth_xf2[2] = 0.f;
+    }
+    ubo.stage_cfg[0] = float(mode);
+    const EffectParams& p = stage_params_;
+    const bool on = row >= 0 && row < kCompRows;
+    ubo.stage_comp[0] = on ? p.fx_mask[row] : 0.f;
+    ubo.stage_comp[1] = on ? p.fx_mask_invert[row] : 0.f;
+    ubo.stage_comp[2] = on ? p.fx_blend[row] : 0.f;
+    ubo.stage_comp[3] = on ? std::clamp(p.fx_opacity[row], 0.f, 1.f) : 0.f;
+    ubo.dof_cfg2[2]   = music_is_live() ? music_value(kAudioDof, 0) : 0.f;
+
+    const float w = float(size.width()), h = float(size.height());
+    auto* batch = rhi_->nextResourceUpdateBatch();
+    batch->updateDynamicBuffer(st.ubo, 0, sizeof(EffectUBO), &ubo);
+    cb->beginPass(st.rt, QColor(0, 0, 0), {1.0f, 0}, batch);
+    cb->setGraphicsPipeline(pipeline_);
+    cb->setViewport({float(region.x()) * w, float(region.y()) * h,
+                     float(region.width()) * w, float(region.height()) * h});
+    cb->setShaderResources(st.bindings);
+    cb->draw(6);
+    cb->endPass();
+    return st.out;
 }
 
 void PreviewWidget::set_exporting(bool exporting, float fps) {
@@ -1252,6 +1425,34 @@ void PreviewWidget::dropEvent(QDropEvent* event) {
 
 void PreviewWidget::mousePressEvent(QMouseEvent* event) {
     if (exporting_) return;
+    if (depth_pick_ && event->button() == Qt::LeftButton) {
+        // The frame position, then the shader's own steps: the cinematic move, the
+        // picture's pan and zoom, and its aspect crop (depth_map in image.frag).
+        const EffectUBO& u = ubo_data_;
+        float x = (float(event->position().x()) / float(std::max(1, width())) - u.fb_uv_offset_x) /
+                  std::max(u.fb_uv_scale_x, 1e-6f);
+        float y = (float(event->position().y()) / float(std::max(1, height())) - u.fb_uv_offset_y) /
+                  std::max(u.fb_uv_scale_y, 1e-6f);
+        if (y_up_in_ndc_) y = 1.f - y;
+        x = (x - 0.5f) / u.cinematic_zoom + 0.5f - u.cinematic_pan_x;
+        y = (y - 0.5f) / u.cinematic_zoom + 0.5f - u.cinematic_pan_y;
+        x = (x - 0.5f) / u.zoom_scale + 0.5f - u.pan_x;
+        y = (y - 0.5f) / u.zoom_scale + 0.5f - u.pan_y;
+        if (u.image_ar > u.viewport_ar) {
+            const float f = u.viewport_ar / u.image_ar;
+            x = (1.f - f) * 0.5f + x * f;
+        } else {
+            const float f = u.image_ar / u.viewport_ar;
+            y = (1.f - f) * 0.5f + y * f;
+        }
+        if (!depth_shown_.isNull()) {
+            const int px = std::clamp(int(x * float(depth_shown_.width())), 0, depth_shown_.width() - 1);
+            const int py = std::clamp(int(y * float(depth_shown_.height())), 0, depth_shown_.height() - 1);
+            emit depth_picked(float(qRed(depth_shown_.pixel(px, py))) / 255.f);
+        }
+        set_depth_pick(false);
+        return;
+    }
     if (mode_ == RenderMode::k3D || mode_ == RenderMode::kRaytraced) {
         CameraController& ctrl = (view_mode_ == ViewMode::kWorld) ? camera2_ctrl_ : camera_ctrl_;
         ctrl.set_viewport_size(size());
@@ -2979,6 +3180,15 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
         cb->endPass();
     }
 
+    // The 3D scene's own mask: the render blended over the picture behind it.
+    if (!is_world_view && has_image() && comp_active(kCompScene)) {
+        QRhiTexture* out = draw_stage_pass(cb, scene_comp_, 1, kCompScene, scene_texture_,
+                                           bg_texture_, {0, 0, 1, 1}, false);
+        auto* back = rhi_->nextResourceUpdateBatch();
+        back->copyTexture(scene_texture_, out);
+        cb->resourceUpdate(back);
+    }
+
     // Pass 2: apply 2D effects on top of the 3D render.
     // World view mode skips 2D screen-space effects.
     // Capture the 3D output before the 2D pass overwrites scene_texture_.
@@ -4165,6 +4375,15 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
         cb->setShaderResources(composite_bindings_);
         cb->draw(6);
         cb->endPass();
+        // The 3D scene's own mask: the composite blended over the picture behind it.
+        if (!is_world_view && has_image() && comp_active(kCompScene) &&
+            rt_post_tex_->pixelSize() == scene_rt_->pixelSize()) {
+            QRhiTexture* out = draw_stage_pass(cb, scene_comp_, 1, kCompScene, rt_post_tex_,
+                                               bg_texture_, {0, 0, 1, 1}, false);
+            auto* back = rhi_->nextResourceUpdateBatch();
+            back->copyTexture(rt_post_tex_, out);
+            cb->resourceUpdate(back);
+        }
     }
 
     // Post-effects: apply screen-space effects (warp, trails, color grading) to the
@@ -4238,8 +4457,11 @@ void PreviewWidget::cleanup() {
         delete after.bindings;
         delete after.feedback;
         delete after.ubo;
+        after.pass.release();
         after = {};
     }
+    scene_comp_.release();
+    delete stage_pre_;             stage_pre_              = nullptr;
     delete bg_texture_;            bg_texture_             = nullptr;
     delete scene_texture_;         scene_texture_          = nullptr;
     delete pipeline_;              pipeline_               = nullptr;
@@ -4253,7 +4475,11 @@ void PreviewWidget::rebuild_bindings() {
     for (AfterStage& after : after_stage_) {   // they sample texture_b_; recreated on use
         delete after.bindings;
         after.bindings = nullptr;
+        delete after.pass.bindings;   // and the depth map
+        after.pass.bindings = nullptr;
     }
+    delete scene_comp_.bindings;
+    scene_comp_.bindings = nullptr;
     delete bindings_;
     bindings_ = rhi_->newShaderResourceBindings();
     bindings_->setBindings({

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kaos/reactor/depth_input.h"
 #include "kaos/reactor/effect_params.h"
 
 #include <QRectF>
@@ -30,6 +31,7 @@ public:
         QRhiTexture* background;   // shows through where `scene` is transparent
         QRectF       region;       // part of `scene` that is the picture (uv)
         QSize        size;
+        DepthInput   depth;        // for the Depth key
     };
     struct Music {
         float swell{0.f}, pulse{0.f};   // 0-1: a level and a hit envelope
@@ -53,13 +55,15 @@ private:
         float range[4];
         float lines[4];
         float look[4];
+        float depth_xf[4];
+        float depth_xf2[4];
     };
-    static_assert(sizeof(Ubo) == 64);
+    static_assert(sizeof(Ubo) == 96);
 
     void init_frame(const Frame& frame, const QSize& work);
 
     QRhi*                       rhi_{nullptr};
-    quint64                     scene_id_{0}, background_id_{0};
+    quint64                     scene_id_{0}, background_id_{0}, depth_id_{0};
     QSize                       size_{}, work_size_{};
     QRhiSampler*                sampler_{nullptr};
     QRhiSampler*                nearest_{nullptr};

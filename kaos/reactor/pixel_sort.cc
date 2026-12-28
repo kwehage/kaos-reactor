@@ -121,9 +121,11 @@ void PixelSort::init_frame(const Frame& frame, const QSize& work) {
     scene_id_      = frame.scene->globalResourceId();
     background_id_ = frame.background->globalResourceId();
     import_srb_ = rhi_->newShaderResourceBindings();
+    depth_id_      = frame.depth.map->globalResourceId();
     import_srb_->setBindings({B::uniformBuffer(0, FS, ubo_),
                               B::sampledTexture(1, FS, frame.scene, sampler_),
-                              B::sampledTexture(2, FS, frame.background, sampler_)});
+                              B::sampledTexture(2, FS, frame.background, sampler_),
+                              B::sampledTexture(3, FS, frame.depth.map, sampler_)});
     import_srb_->create();
     import_pipe_ = pipeline("pixel_sort_import.frag.qsb", import_srb_, src_rp_);
 }
@@ -153,7 +155,8 @@ void PixelSort::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     const QSize work(std::max(1, int(std::floor(double(width_px) * scale))),
                      std::max(1, int(std::floor(double(height_px) * scale))));
     if (size_ != frame.size || work_size_ != work || scene_id_ != frame.scene->globalResourceId() ||
-        background_id_ != frame.background->globalResourceId())
+        background_id_ != frame.background->globalResourceId() ||
+        depth_id_ != frame.depth.map->globalResourceId())
         init_frame(frame, work);
 
     // The music widens the range and lengthens the runs; each Break hit breaks them anew.
@@ -183,6 +186,9 @@ void PixelSort::render(QRhi* rhi, QRhiCommandBuffer* cb, const Frame& frame,
     u.lines[3] = span;
     u.look[0]  = std::clamp(p.sort_amount, 0.f, 1.f);
     u.look[1]  = react > 0.f ? float(music.breaks % 65536) : 0.f;
+    u.look[2]  = frame.depth.present ? 1.f : 0.f;
+    std::copy_n(frame.depth.xf, 4, u.depth_xf);
+    std::copy_n(frame.depth.xf2, 4, u.depth_xf2);
 
     auto* batch = rhi_->nextResourceUpdateBatch();
     batch->updateDynamicBuffer(ubo_, 0, sizeof(Ubo), &u);

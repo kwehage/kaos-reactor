@@ -84,6 +84,10 @@ public:
     void refresh_datamosh();   // a clean keyframe now
     void set_pixel_sort(bool enabled);
     void set_slit_scan(bool enabled);
+    void set_depth_of_field(bool enabled);
+    // While on, a left click on the picture reports the Model Depth under it
+    // (depth_picked) instead of moving the camera.
+    void set_depth_pick(bool on) { depth_pick_ = on; setCursor(on ? Qt::CrossCursor : Qt::ArrowCursor); }
     void set_hud(const HudSetup& setup);
     void set_media_cut(int id);  // which media item is shown; a change is a cut
     void set_shake_track(std::shared_ptr<const ShakeTrack> track);
@@ -143,6 +147,7 @@ signals:
     void audio_dropped(const QString& path);
     void video_dropped(const QString& path);
     void asset_3d_dropped(const QString& path);
+    void depth_picked(float depth);   // 0 near, 1 far
 
 protected:
     void initialize(QRhiCommandBuffer* cb) override;
@@ -263,6 +268,9 @@ private:
     bool          pixel_sort_enabled_{false};
     SlitScan      slit_scan_;
     bool          slit_scan_enabled_{false};
+    bool          dof_enabled_{false};
+    bool          depth_pick_{false};
+    QImage        depth_shown_;   // the depth map as uploaded, for picking
     QElapsedTimer slit_scan_clock_;
     int           media_cut_id_{-1};
 
@@ -284,16 +292,41 @@ private:
 
     // Effects after a stage keep their own feedback history: sharing one would feed
     // the stage's output back through it, e.g. making the rays brighter every frame.
+    // A stage pass of image.frag (StagePass): the stage's mask composite, or Depth
+    // of Field. Draws into its own texture.
+    struct StagePass {
+        QRhiBuffer*                 ubo{nullptr};
+        QRhiShaderResourceBindings* bindings{nullptr};      // image.frag over source, pre
+        quint64                     source_id{0}, pre_id{0};
+        QRhiTexture*                out{nullptr};
+        QRhiTextureRenderTarget*    rt{nullptr};
+        QRhiRenderPassDescriptor*   rp{nullptr};
+        QRhiShaderResourceBindings* out_bindings{nullptr};  // composite.frag of out
+        void release();
+    };
     struct AfterStage {
         QRhiBuffer*                 ubo{nullptr};
         QRhiTexture*                feedback{nullptr};
         QRhiShaderResourceBindings* bindings{nullptr};
         quint64                     source_id{0};
         bool                        was_active{false};
+        StagePass                   pass;
     };
     AfterStage after_stage_[std::size(kStageEffects)];
+    StagePass  scene_comp_;      // the 3D scene over the picture behind it
+    QRhiTexture* stage_pre_{nullptr};   // the picture before a masked stage
     void draw_after_stage(QRhiCommandBuffer* cb, AfterStage& after, QRhiTexture* source,
                           const std::vector<int>& effects, const QRectF& region);
+    // ubo_data_ for a pass over the whole frame (a stage, or the effects after one).
+    EffectUBO frame_pass_ubo(const QRectF& region) const;
+    // Mode 1: blends `source` (a stage's result) over `pre` with compositing row `row`.
+    // Mode 2: Depth of Field over `source`, blended over it with that row.
+    // `cinematic` is false when the picture has not had the cinematic move yet.
+    QRhiTexture* draw_stage_pass(QRhiCommandBuffer* cb, StagePass& st, int mode, int row,
+                                 QRhiTexture* source, QRhiTexture* pre, const QRectF& region,
+                                 bool cinematic = true);
+    bool comp_active(int row) const;
+    DepthInput depth_input() const;   // for Pixel Sort and Slit-Scan
 
     // ubo_data_ restricted to the effects that run before the first active stage.
     EffectUBO main_pass_ubo() const;

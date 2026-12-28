@@ -35,6 +35,7 @@ link below, or file bug reports and feature requests on the
   - [Pixel Sort](#pixel-sort)
   - [Slit-Scan](#slit-scan)
   - [Model Depth](#model-depth)
+  - [Depth effects](#depth-effects)
   - [GPU depth (optional)](#gpu-depth-optional)
   - [HUD](#hud)
   - [Gaussian Splats](#gaussian-splats)
@@ -95,6 +96,7 @@ These distort the sampling coordinates before the image is read. The **Warp Scal
 | **Pixelate** | UV quantization — lows pulses the block size |
 | **Zoom Pulse** | Radial zoom driven by RMS and hit events |
 | **Strip Offset** | Cuts the frame into horizontal or vertical strips (**Strips**: 4 to 64); on each hit some jump sideways, further with louder lows (**React**) |
+| **Depth Parallax** | A 2.5D camera move over the depth ([Depth effects](#depth-effects)) |
 
 ### Colour effects
 
@@ -123,6 +125,7 @@ These distort the sampling coordinates before the image is read. The **Warp Scal
 | **Glitch** | Row-shift chromatic aberration on hits and Change hits |
 | **Pixel Melt** | Pixelates the image, then smears random blocks down the screen; smears run faster with loudness and hits |
 | **Edge Bleed** | Edges in the image run down the screen like wet paint; runs flow faster with loudness and hits |
+| **Depth Fog** | Fog that thickens with distance ([Depth effects](#depth-effects)) |
 
 > **Note:** Glitch and Chroma Split share the texture sampling stage. When both are enabled, Glitch takes priority since it already includes its own channel split.
 
@@ -176,7 +179,7 @@ Up to three masks (**Masks** in **2D EFFECTS**) limit where an effect applies. E
 
 **Softness** feathers the edge, and **React** sets how much the lows swells the shape and hits pulse it. **Show** draws one mask over the dimmed picture while setting it up, or **All** of them at once, each in its own tint (Mask 1 pink, Mask 2 cyan, Mask 3 amber) with a line along its edge.
 
-Every colour effect and warp has a **Mask** row: **Mask** picks the mask it applies inside (**Invert** for outside), **Blend** how it combines with the picture under it (**Normal**, **Screen**, **Add**, **Multiply**, **Difference**, **Overlay**, **Soft Light**) and **Opacity** how much of it shows. Invert with a soft mask makes a soft inversion; a masked warp bends only the inside of the mask. Datamosh and the other stage effects do not take a mask yet.
+Every colour effect and warp has a **Mask** row: **Mask** picks the mask it applies inside (**Invert** for outside), **Blend** how it combines with the picture under it (**Normal**, **Screen**, **Add**, **Multiply**, **Difference**, **Overlay**, **Soft Light**) and **Opacity** how much of it shows. Invert with a soft mask makes a soft inversion; a masked warp bends only the inside of the mask. The stage effects (Watercolor, Datamosh, Pixel Sort, Slit-Scan, Stained Glass, Amp Shake, Depth of Field) have the same row: the stage's result is blended over the picture before it through the mask, so with a Model Depth mask Pixel Sort can sort only the background. **3D Effects → Scene over the picture** is the row for the whole 3D scene (objects, splats, particles, branches and fluid together), blended over the picture behind it.
 
 | Effect | What it does |
 |---|---|
@@ -211,11 +214,11 @@ A mosh starts on a hit, smears for a while, then the clean picture returns. The 
 
 ### Pixel Sort
 
-Along every row or column (**Along**), runs of pixels whose brightness, hue or saturation (**Sort By**) lies between **Low** and **High** are sorted by it (**Order**: ascending or descending), so they streak into smooth ramps while the rest of the picture stays where it is. **Length** caps the runs, as a share of the line, by breaking them at random. **Music** sets how far the lows and hits widen the range and lengthen the runs, and each hit breaks the runs up anew. **Amount** mixes the sorted picture in. A stage effect like Datamosh: it sorts everything above it in Color or Warps. It needs compute shaders; without them the picture passes through unsorted.
+Along every row or column (**Along**), runs of pixels whose brightness, hue, saturation or Model Depth (**Sort By**) lies between **Low** and **High** are sorted by it (**Order**: ascending or descending), so they streak into smooth ramps while the rest of the picture stays where it is. **Length** caps the runs, as a share of the line, by breaking them at random. **Music** sets how far the lows and hits widen the range and lengthen the runs, and each hit breaks the runs up anew. **Amount** mixes the sorted picture in. A stage effect like Datamosh: it sorts everything above it in Color or Warps. It needs compute shaders; without them the picture passes through unsorted.
 
 ### Slit-Scan
 
-Time displacement: each part of the picture shows it a different time ago, so anything that moves bends and drags across the frame. **Delay By** sets which parts lag: **Rows** (the top is now and the bottom is **Delay** ago, up to a second), **Columns**, **Radial** (the centre is now), **Brightness** (bright parts lag) or **Waves** (moving bands, **Waves** of them). **Direction** swaps which end is now, and **Music** sets how much the lows and hits deepen the delay. A stage effect: it works on everything above it, and on a still picture only where something above it moves (a warp, a layer, feedback).
+Time displacement: each part of the picture shows it a different time ago, so anything that moves bends and drags across the frame. **Delay By** sets which parts lag: **Rows** (the top is now and the bottom is **Delay** ago, up to a second), **Columns**, **Radial** (the centre is now), **Brightness** (bright parts lag), **Waves** (moving bands, **Waves** of them) or **Depth** (far parts lag, from the Model Depth map). **Direction** swaps which end is now, and **Music** sets how much the lows and hits deepen the delay. A stage effect: it works on everything above it, and on a still picture only where something above it moves (a warp, a layer, feedback).
 
 ### Model Depth
 
@@ -223,7 +226,7 @@ Model Depth estimates how far away each part of the picture is with [Depth Anyth
 
 1. **Depth → Download Depth Model** shows the model's licence (Apache-2.0) and downloads it (99 MB) into `~/.cache/kaos-reactor/models/depth-anything-v2-small.onnx` (on Windows `%LOCALAPPDATA%\kaos-reactor\cache\models\`). The file is the onnx-community export of the official weights, pinned to [revision 4472b73](https://huggingface.co/onnx-community/depth-anything-v2-small/tree/4472b7362082ad9968fee890ca0f1e5aca36b93d), and is checked against its sha256 (`afb6a5c2…1a0df10c`). On a machine without network access, download [`onnx/model.onnx`](https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model.onnx) elsewhere and pick it with **Depth → Use a Downloaded Depth Model**. Only the Small model is accepted: Depth Anything V2 Base, Large and Giant are licensed CC-BY-NC-4.0 (non-commercial) and are refused.
 2. **Depth → Compute Model Depth** computes the depth of every clip on the media timeline that has none yet, in the background, with a progress window and **Cancel**. **Model runs** sets how often the model runs (every frame, or 15, 10 or 5 times a second; the frames between are blended from the depth either side), **Detail** the size the model sees (364, 518 or 756 pixels on the shorter side; 518 is what it was trained at), and **Smoothing** how much each depth map is blended with the one before, which takes out the frame-to-frame flicker of a single-picture model. The settings are saved in the project.
-3. Pick **Model Depth** as a mask's **Shape**.
+3. Pick **Model Depth** as a mask's **Shape**, turn on a [depth effect](#depth-effects), or pick **Depth** as Pixel Sort's **Sort By** or Slit-Scan's **Delay By**. Without a computed depth map these say **Compute Model Depth first** in their panel and do nothing (the depth effects can use **Luma Depth**, the picture's smoothed brightness, instead).
 
 The depth of each clip is a lossless grey video (white far) in `~/.cache/kaos-reactor/depth/`, named after the clip, about 3 MB per second of video. Changing the clip file or a setting computes it again.
 
@@ -235,6 +238,14 @@ Times on the 12 s, 854×480 fog forest test clip (360 frames), Normal detail:
 | GPU (NVIDIA RTX 5060 Ti, CUDA) | 50–60 ms | 22 s | 13 s |
 
 The CPU and GPU results differ by less than 0.1 of 255 grey levels.
+
+### Depth effects
+
+Each reads the Model Depth map (or, with **Depth: Luma Depth**, the picture's smoothed brightness, bright being far) and has the usual automation lanes, audio inputs and Mask row.
+
+- **Depth Fog** (Color) — fog of a **Colour** that begins at the **Start** depth and is thickest at **End**, as thick as **Density**; **Low Lying** thins it toward the top of the frame. Audio: **Thicken** (a Lows level by default) and **Roll In** (on each hit the fog comes nearer), by **Music**.
+- **Depth Parallax** (Warps) — the picture is displaced by its depth as a virtual camera moves: **Motion** **Push In** (in and back), **Orbit** or **Sway**, at **Speed**; **Intensity** is the amount. Near things cover what is behind them; the gap they uncover is filled with the surface behind them, stretched, never black. **Edges**: **Zoom In** (the default) zooms just enough to keep the frame's edges covered, **Stretch** stretches the edge pixels. Audio: **Deepen** and **Pulse** (the camera lunges in on each hit), by **Music**.
+- **Depth of Field** (a stage effect) — a lens blur that grows with the distance from the **Focus** depth: **Blur** is the aperture (up to 3.5% of the height), **Near / Far** blurs one side more than the other, and **Pick Focus** then a click on the picture focuses on what is under the pointer. The blur gathers only what can reach each pixel, so a sharp foreground keeps its edges against a blurred background and a blurred foreground spreads over what is behind it. Audio: **Rack** pulls the focus to **Rack To** on each hit, by **Music**.
 
 ### GPU depth (optional)
 
