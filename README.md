@@ -22,16 +22,16 @@ requests are welcome on the [GitHub issues page](https://github.com/kwehage/kaos
   - [UV warp effects](#uv-warp-effects)
   - [Colour effects](#colour-effects)
   - [Glow, texture, and atmosphere](#glow-texture-and-atmosphere)
-  - [Hypnotic patterns](#hypnotic-patterns)
-  - [Stained Glass](#stained-glass)
-  - [Amp Shake](#amp-shake)
   - [Watercolor](#watercolor)
-  - [Masks, gradient map and blending](#masks-gradient-map-and-blending)
-  - [LUT](#lut)
-  - [Layers](#layers)
   - [Datamosh](#datamosh)
   - [Pixel Sort](#pixel-sort)
   - [Slit-Scan](#slit-scan)
+  - [Stained Glass](#stained-glass)
+  - [Amp Shake](#amp-shake)
+  - [Depth of Field](#depth-of-field)
+  - [Masks, gradient map and blending](#masks-gradient-map-and-blending)
+  - [LUT](#lut)
+  - [Layers](#layers)
   - [Model Depth](#model-depth)
   - [Depth effects](#depth-effects)
   - [GPU depth (optional)](#gpu-depth-optional)
@@ -72,7 +72,7 @@ The examples below all start from the same photograph, shown here without effect
 
 <img src="doc/effects/original.jpg" width="320" alt="original">
 
-All effects are off by default. Enable any combination with the checkboxes under **2D EFFECTS** in the right panel. The effects sit in two lists, **Warps** (which move where the picture is read from) and **Color** (which change the colours read); within each list they run from top to bottom, and dragging an effect changes its place.
+All effects are off by default, work in 2D and both 3D render modes, and are included in exports. Enable any combination with the checkboxes under **2D EFFECTS** in the right panel. The effects sit in two lists, **Warps** (which move where the picture is read from) and **Color** (which change the colours read); within each list they run from top to bottom, and dragging an effect changes its place.
 
 Each enabled effect exposes two sliders:
 
@@ -169,6 +169,11 @@ These distort the sampling coordinates before the image is read. The **Warp Scal
 | <img src="doc/effects/channel-swap.jpg" width="200" alt="channel swap"> | **Channel Swap** | Rotates R→G→B colour channels on Full and Change hits |
 | <img src="doc/effects/invert.jpg" width="200" alt="invert"> | **Invert** | Inverts the colours; **Intensity** mixes the inverted picture in |
 | <img src="doc/effects/greyscale.jpg" width="200" alt="greyscale"> | **Greyscale** | Removes the colour; **Contrast** flattens (below 100) or strengthens (above 100) the grey tones |
+| <img src="doc/effects/hypnosis.jpg" width="200" alt="hypnosis"> | **Hypnosis** | A spiral of **Arms**, wound as tightly as **Twist**, spins over the picture and swirls it; Full hits throb the spiral and the Lows level makes it breathe. **Bands** sets how dark the spiral is |
+| <img src="doc/effects/hypno-rings.jpg" width="200" alt="hypno rings"> | **Hypno Rings** | Concentric **Rings**, each turning about its own off-centre axis (**Offset**), slide through one another; **Drift** makes the centre wander and **Seed** picks other axes. Full hits expand the rings. **Bands** sets how dark they are |
+| <img src="doc/effects/checker-tunnel.jpg" width="200" alt="checker tunnel"> | **Checker Tunnel** | A checkerboard tunnel streams toward the viewer: **Segments** checks around it, **Depth** rows along it, **Twist** spirals them, **Curve** bends the tunnel and **Fog** darkens its far end. Full hits bulge the walls and the Lows level makes them breathe. **Checks** sets how dark the checks are |
+
+Hypnosis, Hypno Rings and Checker Tunnel also have a **Speed** that the music accelerates (**Pace** and **Push** in [Audio bands](#audio-bands)), a **Pulse** that each Full hit sets off, and a **Pulse Decay** for how long the pulse takes to fade (0.05 to 1 s).
 
 ### Glow, texture, and atmosphere
 
@@ -190,59 +195,91 @@ These distort the sampling coordinates before the image is read. The **Warp Scal
 | <img src="doc/effects/voronoi.jpg" width="200" alt="voronoi"> | **Voronoi** | Breaks the picture into a mosaic of cells, each filled with the colour at its seed. **Density** sets the number of cells, **Edge** the darkness of the borders between them, and **Motion** how fast the seeds drift and how strongly the music moves them. **Points** places the seeds at random or on features of the picture (**Image (raw)**, or **Image (composite)** for the picture with the effects before it) |
 | <img src="doc/effects/trails.jpg" width="200" alt="trails"> | **Trails** | Blends each frame with the one before, so moving parts leave trails; loud passages clear them faster ([Effects](#effects)) |
 
-> **Note:** Glitch and Chroma Split share the texture sampling stage. When both are enabled, Glitch takes priority since it already includes its own channel split.
+> **Note:** Glitch and Chroma Split share one texture sampling step. When both are enabled, Glitch takes priority since it already includes its own channel split.
 
-### Hypnotic patterns
-
-Three Color effects lay a moving pattern over the picture and warp the picture with it. Each has **Intensity**, **Feedback**, a pattern-strength slider (0 shows only the warped picture, 100 deep black bands), a **Speed** that the music accelerates (see **Pace** and **Push** in [Audio bands](#audio-bands)), a **Pulse** that each Full hit sets off and a **Pulse Decay** for how long the pulse takes to fade (0.05 to 1 s).
-
-<img src="doc/effects/hypnosis.jpg" width="260" alt="hypnosis"> <img src="doc/effects/hypno-rings.jpg" width="260" alt="hypno rings"> <img src="doc/effects/checker-tunnel.jpg" width="260" alt="checker tunnel">
-
-- **Hypnosis** — a spiral of **Arms**, wound as tightly as **Twist**, that spins over the picture and swirls it; hits throb the spiral and the Lows level makes it breathe. **Bands** is the pattern strength.
-- **Hypno Rings** — concentric **Rings**, each turning about its own off-centre axis (**Offset**) at its own rate, so the rings slide through one another; **Drift** makes the centre wander and **Seed** picks another set of axes. Hits expand the rings. **Bands** is the pattern strength.
-- **Checker Tunnel** — a checkerboard tunnel that streams toward the viewer: **Segments** checks around it, **Depth** rows along it, **Twist** spirals them, **Curve** bends the tunnel and **Fog** darkens its far end. Hits bulge the walls and the Lows level makes them breathe. **Checks** is the pattern strength.
-
-### Stained Glass
-
-Turns the finished picture into a window lit from behind (at the end of the Color list in **2D EFFECTS**). A lamp behind the picture shines through its light areas, dark areas block it like leading, and the coloured beams carry on into smoke in front of the picture. It works in 2D and both 3D render modes, and is included in exports.
-
-<img src="doc/effects/stained-glass.jpg" width="320" alt="stained glass">
-
-Drag it to choose where it sits in the effect order: effects above it change the window the light shines through, effects below it change the lit picture, beams and smoke. It can also be dragged into the Warps list, so warps below it bend the beams. It starts out last.
-
-- **Light** — directional (parallel, like the sun) or spot. Set its position, pan, tilt, cone, softness, colour and brightness. **Music** sets how far loudness and hits drive the brightness.
-- **Glass** — **Threshold** is how light an area must be to let light through, **Tint** how strongly the picture colours the beams, **Backlight** how much the picture is lit only from behind.
-- **Smoke** — a simulated gas: hot smoke pours in below the frame, rises, curls, cools and thins out, and casts shadows down the beams. Set its colour, density, rise, turbulence, fade and wind, plus an even **Haze**. **Music** sets how far lows, loudness, highs and hits push it around.
-
-It works best with pictures that have strong light and dark areas; the Voronoi effect with **Edge** turned up makes any picture look leaded.
-
-### Amp Shake
-
-Films the picture with a camera that the music rattles, like a phone next to a very loud amp (at the end of the Color list in **2D EFFECTS**). It follows the song's actual low-frequency waveform rather than a hit or loudness level. The picture is exposed row by row from the top, so a low note bends it into waves instead of only moving it, and each row blurs along the path it took. It needs a song loaded, works in 2D and both 3D render modes, and is included in exports.
-
-<img src="doc/effects/amp-shake.jpg" width="320" alt="amp shake">
-
-Like Stained Glass, it can be dragged anywhere in Color or Warps: effects above it are shaken, effects below it are applied to the shaken picture.
-
-- **Intensity** — how far the loudest notes throw the picture.
-- **Ripple** — 0 shakes the picture as one solid piece; higher bends it into more, tighter waves.
-- **Blur** — motion blur along the shake.
-- **Angle** — direction of the shake: 0 is sideways, 90 up and down.
-- **Resonance** — 0 follows all of the low end; higher makes the camera ring on certain notes and hold still on others.
+The following effects have more controls than a table row can hold. Each appears in the Color list and can be dragged into the Warps list. Each applies to everything above it in its list, so its position decides what it changes.
 
 ### Watercolor
 
-Repaints the picture or video in watercolor (in the Color list in **2D EFFECTS**). Each frame is simplified into washes that seed wet paint, which then keeps flowing and bleeding; lows stirs it, and hits drop water and color into it. Works in 2D and both 3D render modes, and is included in exports. Drag it anywhere in Color or Warps: it paints everything above it.
-
 <img src="doc/effects/watercolor.jpg" width="320" alt="watercolor">
+
+Repaints the picture or video in watercolour. Each frame is simplified into washes that seed wet paint, which keeps flowing and bleeding; the Lows level stirs it, and hits drop water and colour into it. It applies to everything above it in the list; drag it to change what it applies to.
 
 - **Brush** — size of the washes.
 - **Wetness** — how far paint flows and bleeds.
 - **Follow** — how quickly the paint catches up with the picture. Raise it for fast video.
-- **Blooms** — spots of the picture's own colors that burst open on hits.
-- **Edges**, **Paper**, **Pigment** — dried rims, paper texture, strength of the paint.
-- **Coverage** — how much of the paper is painted. Automate it from 0 to 100 to have the picture paint itself in.
+- **Blooms** — spots of the picture's own colours that burst open on hits.
+- **Edges**, **Paper**, **Pigment** — dried rims, paper texture and the strength of the paint.
+- **Coverage** — how much of the paper is painted. Automating it from 0 to 100 makes the picture paint itself in.
 - **Music** — how much the song drives it.
+
+### Datamosh
+
+<img src="doc/effects/datamosh.jpg" width="320" alt="datamosh">
+
+Plays the picture as a video that has lost its keyframes. Every frame is coded the way a video encoder codes a P-frame (a motion vector for each block and a residual for what the motion cannot explain) and decoded onto a picture that is no longer refreshed, so the old picture smears along the new motion. A mosh starts on a hit, smears for a while, then the clean picture returns. It applies to everything above it in the list; drag it to change what it applies to. Warps, feedback and video above it supply the motion.
+
+- **Trigger** — **Start on** picks the hits that start a mosh, from any band (Lows or Low-mids hits suit dense music such as metal, where Full hits are irregular and Change hits fire almost every frame). **Probability** is the chance that a hit starts one; a new mosh waits until the last is over. **Also start on** adds more hits. **Mosh between clips** melts one clip on the timeline (or a shuffle jump) into the next instead of cutting; with Start on set to Off, only those moshes happen. **Refresh** brings the clean picture back at once.
+- **Duration** — **Seconds** or **Beats**. In seconds, louder hits last longer, and **Loud parts extend it** keeps it going through a build or a drop. In beats, it lasts a number of the **Beats from** hits, and **End on downbeat** runs it on to the first beat of the next bar. **Loudness sets size** sets how much the loudness at the hit makes the mosh longer, stronger and blockier.
+- **Smear** — **Style**: **Melt into next picture** (the old picture is dragged along by the new motion and melts into it), **Bloom** (one moment's motion repeats, so the picture smears further and further) or **Both** (each mosh does one or the other; with Also start on, those hits bloom and the others melt). **Smear strength** sets how far the picture is dragged, **Block size** the size of its blocks, **Bleed-through** how much of the new picture shows through, **Fresh blocks** how often single blocks of the new picture pop in, **Compression** how blocky and blurred the colour gets, and **Drift** moves the picture by itself with the music, so still pictures smear too.
+- **Accents** — while a mosh runs, each **Motion Surge** hit (Full hits by default) jolts the smear in a new direction, each **Slam** (Lows accents by default: the band slamming back in after a stop) shoves it hardest, and each **Block Jitter** hit (Change hits by default) shakes the blocks. The sliders set how hard.
+- **Recovery** — **Return** sets how the clean picture comes back (and how the next clip arrives): **Snap** (all at once, the default), **Melt** (in blobs, colour first), **Pull Apart** (torn open from a point), **Wipe** (wiped across a growing smear), **Blocks** (block by block), **Glitch** (a burst of scrambled blocks) or **Random**. **Return time** is the share of the mosh spent on it.
+
+### Pixel Sort
+
+<img src="doc/effects/pixel-sort.jpg" width="320" alt="pixel sort">
+
+Sorts runs of pixels along every row or column, so they streak into smooth ramps while the rest of the picture stays where it is. It applies to everything above it in the list; drag it to change what it applies to. It needs compute shaders; without them the picture passes through unsorted.
+
+- **Along** — rows or columns.
+- **Sort By** — brightness, hue, saturation or Model Depth. Only runs of pixels whose value lies between **Low** and **High** are sorted.
+- **Order** — ascending or descending.
+- **Length** — the longest run, as a share of the line; longer runs are broken at random.
+- **Music** — how far the Lows level and hits widen the range and lengthen the runs; each hit also breaks the runs up anew.
+- **Amount** — how much of the sorted picture is mixed in.
+
+### Slit-Scan
+
+<img src="doc/effects/slit-scan.jpg" width="320" alt="slit scan">
+
+Shows each part of the picture as it was a different time ago, so anything that moves bends and drags across the frame. It applies to everything above it in the list; drag it to change what it applies to. On a still picture it changes only what something above it moves (a warp, a layer or feedback).
+
+- **Delay By** — which parts lag: **Rows** (the top is now and the bottom is **Delay** ago, up to a second), **Columns**, **Radial** (the centre is now), **Brightness** (bright parts lag), **Waves** (moving bands, **Waves** of them) or **Depth** (far parts lag, from the Model Depth map).
+- **Direction** — swaps which end is now.
+- **Music** — how much the Lows level and hits deepen the delay.
+
+### Stained Glass
+
+<img src="doc/effects/stained-glass.jpg" width="320" alt="stained glass">
+
+Turns the picture into a window lit from behind. A lamp behind the picture shines through its light areas, dark areas block it like leading, and the coloured beams carry on into smoke in front of the picture. It applies to everything above it in the list; drag it to change what it applies to. Effects below it change the lit picture, the beams and the smoke; in the Warps list, the warps below it bend the beams. It starts at the end of the Color list. It works best with pictures that have strong light and dark areas; Voronoi with **Edge** turned up makes any picture look leaded.
+
+- **Light** — directional (parallel, like the sun) or spot, with its position, pan, tilt, cone, softness, colour and brightness. **Music** sets how far the loudness and hits drive the brightness.
+- **Glass** — **Threshold** is how light an area must be to let light through, **Tint** how strongly the picture colours the beams, and **Backlight** how much the picture is lit only from behind.
+- **Smoke** — a simulated gas: hot smoke pours in below the frame, rises, curls, cools and thins out, and casts shadows down the beams. Its colour, density, rise, turbulence, fade and wind can be set, plus an even **Haze**. **Music** sets how far the Lows level, the loudness, the Highs level and hits push it around.
+
+### Amp Shake
+
+<img src="doc/effects/amp-shake.jpg" width="320" alt="amp shake">
+
+Films the picture with a camera that the music rattles, like a phone next to a very loud amplifier. It follows the song's actual low-frequency waveform rather than a level or hits. The picture is exposed row by row from the top, so a low note bends it into waves instead of only moving it, and each row blurs along the path it took. It applies to everything above it in the list; drag it to change what it applies to. It starts at the end of the Color list and needs a song loaded.
+
+- **Intensity** — how far the loudest notes throw the picture.
+- **Ripple** — 0 shakes the picture as one solid piece; higher values bend it into more, tighter waves.
+- **Blur** — motion blur along the shake.
+- **Angle** — the direction of the shake: 0 is sideways, 90 up and down.
+- **Resonance** — 0 follows all of the low end; higher values make the camera ring on certain notes and hold still on others.
+
+### Depth of Field
+
+<img src="doc/effects/depth-of-field.jpg" width="320" alt="depth of field">
+
+A lens blur that grows with the distance from the focus depth, read from the Model Depth map (or Luma Depth; see [Depth effects](#depth-effects)). The blur gathers only what can reach each pixel, so a sharp foreground keeps its edges against a blurred background, and a blurred foreground spreads over what is behind it. It applies to everything above it in the list; drag it to change what it applies to.
+
+- **Focus** — the depth in focus. **Pick Focus**, then a click on the picture, focuses on what is under the pointer.
+- **Blur** — the aperture, up to 3.5% of the frame height.
+- **Near / Far** — blurs one side of the focus more than the other.
+- **Rack** — pulls the focus to **Rack To** on each hit, by **Music**.
 
 ### Masks, gradient map and blending
 
@@ -274,7 +311,7 @@ Each mask has a **Shape**:
 
 **Softness** feathers the edge, and **React** sets how much the lows swells the shape and hits pulse it. **Show** draws one mask over the dimmed picture while setting it up, or **All** of them at once, each in its own tint (Mask 1 pink, Mask 2 cyan, Mask 3 amber) with a line along its edge.
 
-Every colour effect and warp has a **Mask** row: **Mask** picks the mask it applies inside (**Invert** for outside), **Blend** how it combines with the picture under it (**Normal**, **Screen**, **Add**, **Multiply**, **Difference**, **Overlay**, **Soft Light**) and **Opacity** how much of it shows. Invert with a soft mask makes a soft inversion; a masked warp bends only the inside of the mask. The stage effects (Watercolor, Datamosh, Pixel Sort, Slit-Scan, Stained Glass, Amp Shake, Depth of Field) have the same row: the stage's result is blended over the picture before it through the mask, so with a Model Depth mask Pixel Sort can sort only the background. **3D Effects → Scene over the picture** is the row for the whole 3D scene (objects, splats, particles, branches and fluid together), blended over the picture behind it.
+Every colour effect and warp has a **Mask** row: **Mask** picks the mask it applies inside (**Invert** for outside), **Blend** how it combines with the picture under it (**Normal**, **Screen**, **Add**, **Multiply**, **Difference**, **Overlay**, **Soft Light**) and **Opacity** how much of it shows. Invert with a soft mask makes a soft inversion; a masked warp bends only the inside of the mask. Watercolor, Datamosh, Pixel Sort, Slit-Scan, Stained Glass, Amp Shake and Depth of Field have the same row: the effect's result is blended over the picture before it through the mask, so with a Model Depth mask Pixel Sort can sort only the background. **3D Effects → Scene over the picture** is the row for the whole 3D scene (objects, splats, particles, branches and fluid together), blended over the picture behind it.
 
 | Example | Effect | What it does |
 |---|---|---|
@@ -309,7 +346,7 @@ The project keeps the `.cube` path, or the matched table and a small copy of the
 
 Two overlay layers (**Layers** in **2D EFFECTS**) draw images or videos over the main media. **Layers** switches both on and off, like any effect's checkbox, and each layer has its own checkbox as well; a layer draws only while both are on. Turning a layer on shows its lane under the media lane; drop images or videos on it from the staging box, and move, trim and fade its clips as on the media lane. Each layer has:
 
-- **Place** — **Below Effects**: the layer joins the picture before the warps and colour effects, so they apply to it. **Over Effects**: drawn over them. Datamosh and the other stage effects apply to both.
+- **Place** — **Below Effects**: the layer joins the picture before the warps and colour effects, so they apply to it. **Over Effects**: drawn over them. Watercolor, Datamosh, Pixel Sort, Slit-Scan, Stained Glass, Amp Shake and Depth of Field apply to both.
 - **Fit** — **Fill** covers the frame at zoom 100; **Fit** shows all of the layer.
 - **Blend** and **Opacity** — as for an effect; **Screen** drops a dark background (fire, smoke, light leaks).
 - **Mask** — shows the layer only inside a mask (**Invert** for outside), e.g. another video inside a portal.
@@ -317,32 +354,6 @@ Two overlay layers (**Layers** in **2D EFFECTS**) draw images or videos over the
 - **React** — how much the lows and hits pulse its opacity and size.
 
 Overlapping clips on a layer's lane cut half way through the overlap. Layer videos are decoded frame by frame for their time, so exports match the preview.
-
-### Datamosh
-
-Plays the picture as a video that has lost its keyframes (in the Color list in **2D EFFECTS**). Every frame is coded the way a video encoder codes a P-frame: a motion vector for each macroblock and a quantised residual for what the motion cannot explain. The frames are then decoded onto a picture that is no longer refreshed. Works in 2D and both 3D render modes, and is included in exports. Drag it anywhere in Color or Warps: it moshes everything above it, so warps, feedback and video above it supply the motion.
-
-<img src="doc/effects/datamosh.jpg" width="320" alt="datamosh">
-
-A mosh starts on a hit, smears for a while, then the clean picture returns. The controls come in five groups:
-
-- **Trigger** — **Start on** picks the hits that start a mosh, from any band (Lows or Low-mids hits suit dense music such as metal, where Full hits are irregular and Change hits fire almost every frame). **Probability** is the chance that a hit starts one; a new mosh waits until the last is over. **Also start on** adds more hits. **Mosh between clips** melts one clip on the timeline (or a shuffle jump) into the next instead of cutting; with Start on set to Off, only those moshes happen. **Refresh** brings the clean picture back now.
-- **Duration** — **Seconds** or **Beats**. In seconds, louder hits last longer, and **Loud parts extend it** keeps it going through a build or a drop. In beats, it lasts so many of the **Beats from** hits, and **End on downbeat** runs it on to the first beat of the next bar. **Loudness sets size** sets how much the loudness at the hit makes the mosh longer, stronger and blockier.
-- **Smear** — **Style**: **Melt into next picture** (the old picture is dragged along by the new motion and melts into it), **Bloom** (one moment's motion repeats, so the picture smears further and further) or **Both** (each mosh does one or the other; with Also start on, those hits bloom and the others melt). **Smear strength** sets how far the picture is dragged, **Block size** the size of its blocks, **Bleed-through** how much of the new picture shows through, **Fresh blocks** how often single blocks of the new picture pop in, **Compression** how blocky and blurred the colour gets, and **Drift** moves the picture by itself with the music, so still pictures smear too.
-- **Accents** — while a mosh runs, each **Motion Surge** hit (Full hits by default) jolts the smear in a new direction, and each **Slam** (Lows accents by default: the band slamming back in after a stop) shoves it hardest; the slider sets how hard. Each **Block Jitter** hit (Change hits by default) shakes the blocks.
-- **Recovery** — **Return**: how the clean picture comes back (and how the next clip arrives): **Snap** (all at once, the default), **Melt** (in blobs, colour first), **Pull Apart** (torn open from a point), **Wipe** (wiped across a growing smear), **Blocks** (block by block), **Glitch** (a burst of scrambled blocks) or **Random**. **Return time** is the share of the mosh spent on it.
-
-### Pixel Sort
-
-Along every row or column (**Along**), runs of pixels whose brightness, hue, saturation or Model Depth (**Sort By**) lies between **Low** and **High** are sorted by it (**Order**: ascending or descending), so they streak into smooth ramps while the rest of the picture stays where it is. **Length** caps the runs, as a share of the line, by breaking them at random. **Music** sets how far the lows and hits widen the range and lengthen the runs, and each hit breaks the runs up anew. **Amount** mixes the sorted picture in. A stage effect like Datamosh: it sorts everything above it in Color or Warps. It needs compute shaders; without them the picture passes through unsorted.
-
-<img src="doc/effects/pixel-sort.jpg" width="320" alt="pixel sort">
-
-### Slit-Scan
-
-Time displacement: each part of the picture shows it a different time ago, so anything that moves bends and drags across the frame. **Delay By** sets which parts lag: **Rows** (the top is now and the bottom is **Delay** ago, up to a second), **Columns**, **Radial** (the centre is now), **Brightness** (bright parts lag), **Waves** (moving bands, **Waves** of them) or **Depth** (far parts lag, from the Model Depth map). **Direction** swaps which end is now, and **Music** sets how much the lows and hits deepen the delay. A stage effect: it works on everything above it, and on a still picture only where something above it moves (a warp, a layer, feedback).
-
-<img src="doc/effects/slit-scan.jpg" width="320" alt="slit scan">
 
 ### Model Depth
 
@@ -365,15 +376,14 @@ The CPU and GPU results differ by less than 0.1 of 255 grey levels.
 
 ### Depth effects
 
-Each reads the Model Depth map (or, with **Depth: Luma Depth**, the picture's smoothed brightness, bright being far) and has the usual automation lanes, audio inputs and Mask row.
+Depth Fog and Depth Parallax read the Model Depth map (or, with **Depth: Luma Depth**, the picture's smoothed brightness, bright being far) and has the usual automation lanes, audio inputs and Mask row.
 
-<img src="doc/effects/depth-fog.jpg" width="260" alt="depth fog"> <img src="doc/effects/depth-parallax.jpg" width="260" alt="depth parallax"> <img src="doc/effects/depth-of-field.jpg" width="260" alt="depth of field">
+<img src="doc/effects/depth-fog.jpg" width="260" alt="depth fog"> <img src="doc/effects/depth-parallax.jpg" width="260" alt="depth parallax">
 
 **Luma Depth or Model Depth.** Luma Depth needs no model: it guesses that bright is far, which holds where haze, fog or sky grows with distance, and it is soft, with no edges between near and far. A bright object up close reads as far, and Depth Parallax cannot tell a near thing from what is behind it. Model Depth measures the scene, with sharp edges around objects; use it wherever the depth has been computed, and Luma Depth for a quick look or to key an effect on brightness on purpose.
 
 - **Depth Fog** (Color) — fog of a **Colour** that begins at the **Start** depth and is thickest at **End**, as thick as **Density**; **Low Lying** thins it toward the top of the frame. Audio: **Thicken** (a Lows level by default) and **Roll In** (on each hit the fog comes nearer), by **Music**.
 - **Depth Parallax** (Warps) — the picture is displaced by its depth as a virtual camera moves: **Motion** **Push In** (in and back), **Orbit** or **Sway**, at **Speed**; **Intensity** is the amount. Near things cover what is behind them; the gap they uncover is filled with the surface behind them, stretched, never black. **Edges**: **Zoom In** (the default) zooms only enough to keep the frame's edges covered, **Stretch** stretches the edge pixels. Audio: **Deepen** and **Pulse** (the camera lunges in on each hit), by **Music**.
-- **Depth of Field** (a stage effect) — a lens blur that grows with the distance from the **Focus** depth: **Blur** is the aperture (up to 3.5% of the height), **Near / Far** blurs one side more than the other, and **Pick Focus** then a click on the picture focuses on what is under the pointer. The blur gathers only what can reach each pixel, so a sharp foreground keeps its edges against a blurred background and a blurred foreground spreads over what is behind it. Audio: **Rack** pulls the focus to **Rack To** on each hit, by **Music**.
 
 ### GPU depth (optional)
 
