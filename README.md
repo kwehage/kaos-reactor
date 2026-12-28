@@ -1,9 +1,11 @@
 # kaos::reactor
 
 kaos::reactor turns music and images or videos into a music-reactive video. The pictures are
-arranged on a media timeline, GPU-accelerated effects react to the audio in real time, and the
-result is previewed with the playback scrubber and exported as an MP4. With feedback on, effects read each other's output from the frame before and
-compound into continually changing patterns.
+arranged on a media timeline, and GPU-accelerated effects react to the audio in real time. The
+effects run as a chain in an order that can be rearranged by dragging, each working on the output
+of the ones before it; with feedback, an effect also reads the previous frame, so the chain
+compounds into continually changing patterns. The result is previewed with the playback scrubber
+and exported as an MP4.
 
 kaos::reactor is free and open source software, licensed under the GPL-3.0-or-later (see [License](#license)).
 Development can be supported through the Buy Me a Coffee link below. Bug reports and feature
@@ -78,7 +80,7 @@ All effects are off by default. Enable any combination with the checkboxes under
 Each enabled effect exposes two sliders:
 
 - **Intensity** — how strongly the effect reacts to the audio.
-- **Feedback** — controls what the effect reads as its source. At 0 it reads the base image; at 1 it reads the output of the previous rendered frame; in between it blends the two. Setting feedback above 0 causes an effect to feed back on its own output across frames, producing accumulation and self-reinforcing loops. UV warp effects with feedback zoom or distort the previous frame rather than the source image, which creates infinite tunnel and liquid-metal effects. Colour and texture effects with feedback apply to the previous frame's colours, which causes saturation, brightness, glows, and similar effects to accumulate over time.
+- **Feedback** — controls what the effect reads as its source. At 0 it reads the picture as the effects before it in the chain left it; at 1 it reads the previous rendered frame; in between it blends the two. Setting feedback above 0 causes an effect to feed back on its own output across frames, producing accumulation and self-reinforcing loops. UV warp effects with feedback zoom or distort the previous frame rather than the current picture, which creates infinite tunnel and liquid-metal effects. Colour and texture effects with feedback apply to the previous frame's colours, which causes saturation, brightness, glows, and similar effects to accumulate over time.
 
 The **Trails** effect is complementary to per-effect feedback: rather than changing what an effect reads, Trails blends the final rendered output with the previous frame using an audio-reactive decay — trails fade faster when the audio is louder. The decay prevents runaway accumulation and gives the feedback loop a natural rhythm. Trails and per-effect feedback can be combined freely.
 
