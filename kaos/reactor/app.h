@@ -527,7 +527,7 @@ private:
     QComboBox* scan_order_combo_{nullptr};
     QComboBox* slice_dir_combo_{nullptr};
     QComboBox* mosh_mode_combo_{nullptr};
-    QComboBox* mosh_style_combo_{nullptr};
+    QComboBox* mosh_return_combo_{nullptr};   // Snap, then the reveal styles
     QCheckBox* mosh_cuts_cb_{nullptr};
     QComboBox* mosh_length_combo_{nullptr};
 
@@ -699,9 +699,10 @@ private:
     // `pick` gives the pick to edit (default: effect_params_.audio_picks[row][slot]),
     // `changed` runs after an edit; inputs registered (pick unset) are reset and loaded
     // with the project.
+    // The audio pickers of `row`; with `only_slots`, only those (in that order) and no header.
     void add_audio_inputs(QVBoxLayout* rows, int row,
                           std::function<AudioPick*(int slot)> pick = {},
-                          std::function<void()> changed = {});
+                          std::function<void()> changed = {}, std::vector<int> only_slots = {});
     void sync_audio_inputs();                   // widgets from effect_params_.audio_picks
     void build_audio_bands_section(QVBoxLayout* bl);
     void sync_audio_bands();                    // widgets from band_settings_
@@ -730,8 +731,9 @@ private:
     void push_particle_effects();
     void apply_shading();
     void show_preferences();
-    // Style for a 72 px row label: 11 px text, or 10 px when that would not fit.
-    static QString RowLabelStyle(const QString& text);
+    // A 72 px row label: 11 px text, or 10 px when that would not fit, wrapped onto two
+    // lines when even that is too wide.
+    static void FitRowLabel(QLabel* label);
     void build_preferences();
     QDialog*      prefs_dialog_{nullptr};
     QRadioButton* prefs_raster_rb_{nullptr};

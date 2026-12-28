@@ -49,15 +49,22 @@ static int SignalIndex(float signal, bool trigger) {
 }
 
 void App::add_audio_inputs(QVBoxLayout* rows, int row, std::function<AudioPick*(int slot)> pick,
-                           std::function<void()> changed) {
+                           std::function<void()> changed, std::vector<int> only_slots) {
     const bool registered = !pick;
     if (!pick) pick = [this, row](int slot) { return &effect_params_.audio_picks[row][slot]; };
     if (!changed)
         changed = [this]() { update_time_label(static_cast<int>(media_player_->position())); };
-    bool header = false;
-    for (int i = 0; i < kAudioRoleCount; ++i) {
-        const AudioRoleSpec& r = kAudioRoles[i];
-        if (r.row != row) continue;
+    bool header = !only_slots.empty();
+    std::vector<const AudioRoleSpec*> roles;
+    if (only_slots.empty()) {
+        for (int i = 0; i < kAudioRoleCount; ++i)
+            if (kAudioRoles[i].row == row) roles.push_back(&kAudioRoles[i]);
+    } else {
+        for (int slot : only_slots)
+            if (const AudioRoleSpec* r = FindAudioRole(row, slot)) roles.push_back(r);
+    }
+    for (const AudioRoleSpec* rp : roles) {
+        const AudioRoleSpec& r = *rp;
         if (!header) {
             auto* lbl = new QLabel("Audio");
             lbl->setStyleSheet("color: #666; font-size: 10px; font-weight: bold; padding: 4px 0 0 0;");
@@ -72,7 +79,7 @@ void App::add_audio_inputs(QVBoxLayout* rows, int row, std::function<AudioPick*(
         line->setSpacing(3);
         auto* label = new QLabel(r.label);
         label->setFixedWidth(72);
-        label->setStyleSheet(RowLabelStyle(r.label));
+        FitRowLabel(label);
         label->setToolTip(r.tip);
         auto* source = new QComboBox();
         for (int s = 0; s < kAudioSourceCount; ++s) source->addItem(AudioSourceName(s));

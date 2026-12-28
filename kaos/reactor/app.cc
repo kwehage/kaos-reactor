@@ -388,11 +388,16 @@ void App::apply_shading() {
 // Edit > Preferences: Graphics (the application's shading), and Audio Bands (settings
 // of the open project, applied as they are edited). The dialog is built once, with the
 // panels, since the band settings live in it.
-QString App::RowLabelStyle(const QString& text) {
+void App::FitRowLabel(QLabel* label) {
     QFont f = QApplication::font();
     f.setPixelSize(11);
-    return QFontMetrics(f).horizontalAdvance(text) > 70 ? "color: #aaa; font-size: 10px;"
-                                                        : "color: #aaa; font-size: 11px;";
+    if (QFontMetrics(f).horizontalAdvance(label->text()) <= 70) {
+        label->setStyleSheet("color: #aaa; font-size: 11px;");
+        return;
+    }
+    label->setStyleSheet("color: #aaa; font-size: 10px;");
+    f.setPixelSize(10);
+    if (QFontMetrics(f).horizontalAdvance(label->text()) > 70) label->setWordWrap(true);
 }
 
 void App::build_preferences() {
@@ -2401,7 +2406,7 @@ void App::build_layout() {
                 auto* row = new QHBoxLayout();
                 auto* label = new QLabel(e.lbl);
                 label->setFixedWidth(72);
-                label->setStyleSheet(RowLabelStyle(e.lbl));
+                FitRowLabel(label);
                 auto* slider = new QSlider(Qt::Horizontal);
                 slider->setRange(e.lo, e.hi);
                 slider->setValue(e.def);
@@ -4571,9 +4576,8 @@ void App::build_layout() {
             cb->setStyleSheet(
                 "QCheckBox { color: #ccc; font-size: 11px; padding: 2px 0; }"
                 "QCheckBox::indicator { width: 13px; height: 13px; }");
-            cb->setToolTip("Plays the picture as a broken video: hits drop a keyframe so the old "
-                           "picture melts into the new motion, or hold a P-frame so it smears.\n"
-                           "Cuts between media items become moshed transitions.\n"
+            cb->setToolTip("Breaks the picture like a damaged video: on a hit the picture smears "
+                           "and melts into the motion, then the clean picture returns.\n"
                            "Moshes everything above it; drag it anywhere in Color or Warps.");
             datamosh_enabled_cb_ = cb;
 
@@ -4582,126 +4586,194 @@ void App::build_layout() {
             auto* rows_l = new QVBoxLayout(rows_w);
             rows_l->setContentsMargins(8, 2, 4, 4);
             rows_l->setSpacing(4);
-            auto combo_row = [&](const char* lbl, QStringList items, const char* tip,
-                                 float EffectParams::* field) {
+            auto* hint = new QLabel("A mosh starts on a hit, smears for a while, then the clean "
+                                    "picture returns.");
+            hint->setWordWrap(true);
+            hint->setStyleSheet("color: #777; font-size: 10px;");
+            rows_l->addWidget(hint);
+            auto combo_row = [&](QVBoxLayout* l, const char* lbl, QStringList items, int def,
+                                 const char* tip) {
                 auto* row = new QHBoxLayout();
                 auto* label = new QLabel(lbl);
                 label->setFixedWidth(72);
                 label->setStyleSheet("color: #aaa; font-size: 11px;");
+                label->setToolTip(tip);
                 auto* combo = new QComboBox();
                 combo->addItems(items);
-                combo->setCurrentIndex(int(effect_params_.*field));
+                combo->setCurrentIndex(def);
                 combo->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
                 combo->setToolTip(tip);
+                combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+                combo->setMinimumContentsLength(6);
                 row->addWidget(label);
                 row->addWidget(combo, 1);
-                rows_l->addLayout(row);
-                connect(combo, &QComboBox::currentIndexChanged, this, [this, field](int i) {
-                    effect_params_.*field = float(i);
-                    update_time_label(static_cast<int>(media_player_->position()));
-                });
+                l->addLayout(row);
                 return combo;
             };
-            mosh_mode_combo_ = combo_row("Mode", {"I-Frame Drop", "P-Frame Hold", "Both"},
-                "I-Frame Drop: the keyframe is lost, so the next frames' motion and changes are "
-                "painted onto the old picture, which melts into the new.\n"
-                "P-Frame Hold: one frame's motion is repeated, smearing the picture further "
-                "every frame (bloom).\nBoth: each trigger does one or the other "
-                "(with Also On picked: Trigger drops, Also On holds).",
-                &EffectParams::mosh_mode);
-            mosh_style_combo_ = combo_row("Transition",
-                {"Melt", "Pull Apart", "Bloom Wipe", "Block Reveal", "Glitch Cut", "Random"},
-                "How the clean picture comes back at the end of a mosh, and how a cut moves "
-                "to the next item:\nMelt: blobs of the new picture, colour bleeding in first.\n"
-                "Pull Apart: the old picture is torn outwards from a point that opens first.\n"
-                "Bloom Wipe: a held P-frame smears while the new picture wipes across.\n"
-                "Block Reveal: macroblocks refresh one by one.\n"
-                "Glitch Cut: a short burst of scrambled blocks, then the cut.",
-                &EffectParams::mosh_style);
-            mosh_length_combo_ = combo_row("Length", {"Seconds", "Hits"},
-                "Seconds: a mosh lasts Hold seconds (louder hits longer, loud passages hold it).\n"
-                "Hits: it lasts so many Tempo hits (see Audio) and, with Release on Bar, its clean "
-                "keyframe lands on the next bar line (four Tempo hits).",
-                &EffectParams::mosh_length_mode);
+            auto check_row = [&](QVBoxLayout* l, const char* text, bool on, const char* tip) {
+                auto* c = new QCheckBox(text);
+                c->setChecked(on);
+                c->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
+                c->setToolTip(tip);
+                l->addWidget(c);
+                return c;
+            };
+            // Rows that show only for some settings live in their own widget.
+            auto sub_rows = [&](QVBoxLayout* l) {
+                auto* w = new QWidget();
+                auto* wl = new QVBoxLayout(w);
+                wl->setContentsMargins(0, 0, 0, 0);
+                wl->setSpacing(4);
+                l->addWidget(w);
+                return std::pair<QWidget*, QVBoxLayout*>{w, wl};
+            };
+            auto redraw = [this]() { update_time_label(static_cast<int>(media_player_->position())); };
+
+            // ── Trigger ──
+            sub_hdr(rows_l, "Trigger");
+            add_audio_inputs(rows_l, kAudioDatamosh, {}, {}, {0});
+            add_fx_extras(rows_l, cb, "datamosh", "Datamosh", {
+                {"probability", "Probability", 0, 100, 70, 0.01f, false, &EffectParams::mosh_chance,
+                 "The chance that a hit starts a mosh. A new mosh waits until the last one is over."},
+            });
+            add_audio_inputs(rows_l, kAudioDatamosh, {}, {}, {1});
             {
                 auto* row = new QHBoxLayout();
-                mosh_bar_cb_ = new QCheckBox("Release on Bar");
-                mosh_bar_cb_->setChecked(effect_params_.mosh_bar > 0.5f);
-                mosh_bar_cb_->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
-                mosh_bar_cb_->setToolTip("With Length on Hits, the mosh runs on until the next "
-                                         "bar (every fourth Tempo hit), so the picture comes back "
-                                         "on a downbeat.");
-                row->addWidget(mosh_bar_cb_);
-                row->addStretch(1);
-                rows_l->addLayout(row);
-                connect(mosh_bar_cb_, &QCheckBox::toggled, this, [this](bool on) {
-                    effect_params_.mosh_bar = on ? 1.f : 0.f;
-                    update_time_label(static_cast<int>(media_player_->position()));
-                });
-            }
-            {
-                auto* row = new QHBoxLayout();
-                mosh_cuts_cb_ = new QCheckBox("Mosh Cuts");
+                mosh_cuts_cb_ = new QCheckBox("Mosh between clips");
                 mosh_cuts_cb_->setChecked(effect_params_.mosh_cuts > 0.5f);
                 mosh_cuts_cb_->setStyleSheet("QCheckBox { color: #aaa; font-size: 11px; }");
-                mosh_cuts_cb_->setToolTip("Cuts between media items on the timeline (or shuffle "
-                                          "jumps) are moshed transitions instead of hard cuts.");
+                mosh_cuts_cb_->setToolTip("Where one clip on the timeline (or a shuffle jump) gives "
+                                          "way to the next, the old picture melts into the new one "
+                                          "instead of cutting.");
                 auto* refresh = new QPushButton("Refresh");
                 refresh->setStyleSheet("QPushButton { color:#ccc; font-size:11px; padding:2px 8px; }");
-                refresh->setToolTip("A clean keyframe now (preview only).");
+                refresh->setToolTip("Brings the clean picture back now (preview only).");
                 row->addWidget(mosh_cuts_cb_);
                 row->addStretch(1);
                 row->addWidget(refresh);
                 rows_l->addLayout(row);
-                connect(mosh_cuts_cb_, &QCheckBox::toggled, this, [this](bool on) {
+                connect(mosh_cuts_cb_, &QCheckBox::toggled, this, [this, redraw](bool on) {
                     effect_params_.mosh_cuts = on ? 1.f : 0.f;
-                    update_time_label(static_cast<int>(media_player_->position()));
+                    redraw();
                 });
                 connect(refresh, &QPushButton::clicked, this,
                         [this]() { preview_widget_->refresh_datamosh(); });
             }
+
+            // ── Duration ──
+            sub_hdr(rows_l, "Duration");
+            mosh_length_combo_ = combo_row(rows_l, "Duration", {"Seconds", "Beats"},
+                int(effect_params_.mosh_length_mode),
+                "How long a mosh lasts: a number of seconds, or a number of beats.");
+            auto [secs_w, secs_l] = sub_rows(rows_l);
+            add_fx_extras(secs_l, cb, "datamosh", "Datamosh", {
+                {"seconds", "Seconds", 1, 100, 15, 0.1f, false, &EffectParams::mosh_hold,
+                 "How many seconds a mosh lasts; louder hits last longer."},
+            });
+            auto [beats_w, beats_l] = sub_rows(rows_l);
+            add_fx_extras(beats_l, cb, "datamosh", "Datamosh", {
+                {"beats", "Beats", 1, 16, 4, 1.f, true, &EffectParams::mosh_hits,
+                 "How many beats a mosh lasts."},
+            });
+            add_audio_inputs(beats_l, kAudioDatamosh, {}, {}, {7});
+            mosh_bar_cb_ = check_row(rows_l, "End on downbeat", effect_params_.mosh_bar > 0.5f,
+                "With Duration in beats, the mosh runs on to the first beat of the next bar, so "
+                "the clean picture returns on the downbeat.");
+            connect(mosh_bar_cb_, &QCheckBox::toggled, this, [this, redraw](bool on) {
+                effect_params_.mosh_bar = on ? 1.f : 0.f;
+                redraw();
+            });
             add_fx_extras(rows_l, cb, "datamosh", "Datamosh", {
-                {"chance", "Chance", 0, 100, 70, 0.01f, false, &EffectParams::mosh_chance,
-                 "Share of Trigger hits that start a mosh. A mosh runs to its clean keyframe "
-                 "before the next one can start. Mosh Cuts alone: set Trigger to Off."},
-                {"hold", "Hold", 1, 100, 15, 0.1f, false, &EffectParams::mosh_hold,
-                 "Seconds until the clean keyframe, with Length on Seconds (louder hits last "
-                 "longer, see Music)."},
-                {"hits", "Hits", 1, 16, 4, 1.f, true, &EffectParams::mosh_hits,
-                 "Tempo hits until the clean keyframe, with Length on Hits."},
-                {"surge", "Motion Surge", 0, 100, 70, 0.01f, false, &EffectParams::mosh_surge,
-                 "How hard each Motion Surge hit lurches the smear: the vectors spike on the hit "
-                 "and settle before the next one. A held bloom pulses with them. Slam accents "
-                 "shove the picture harder still."},
-                {"jitter", "Block Jitter", 0, 100, 50, 0.01f, false, &EffectParams::mosh_jitter,
-                 "Block Jitter hits jitter the blocks apart and flash the residual."},
-                {"block", "Block", 4, 64, 16, 1.f, true, &EffectParams::mosh_block,
-                 "Macroblock size in pixels of a 1080-line picture (16 is H.264's)."},
-                {"vectors", "Vectors", 0, 300, 100, 0.01f, false, &EffectParams::mosh_vectors,
-                 "Gain on the motion vectors: above 100 the picture is dragged further than it "
-                 "moved."},
-                {"residual", "Residual", 0, 100, 15, 0.01f, false, &EffectParams::mosh_residual,
-                 "How much of the new picture's changes are painted onto the old one. 0 is pure "
-                 "motion smear; high values bring the new picture through in luma first."},
-                {"intra", "Intra", 0, 100, 20, 0.01f, false, &EffectParams::mosh_intra,
-                 "How readily blocks the motion can't predict are coded fresh, so pieces of the "
-                 "new picture pop in."},
-                {"push", "Push", 0, 200, 30, 0.01f, false, &EffectParams::mosh_push,
-                 "A vector field driven by the Push input that moves the picture by itself, so "
-                 "still images mosh too."},
+                {"loud_extends", "Loud parts extend it", 0, 100, 30, 0.01f, false,
+                 &EffectParams::mosh_sustain,
+                 "With Duration in seconds, loud passages (a build, a drop) keep the mosh going."},
+                {"loudness_size", "Loudness sets size", 0, 100, 60, 0.01f, false,
+                 &EffectParams::mosh_react,
+                 "How much the loudness at the hit makes the mosh longer, stronger and blockier."},
+            });
+            add_audio_inputs(rows_l, kAudioDatamosh, {}, {}, {5});
+            auto sync_duration = [this, secs_w, beats_w](int i) {
+                secs_w->setVisible(i == 0);
+                beats_w->setVisible(i == 1);
+                mosh_bar_cb_->setEnabled(i == 1);
+            };
+            sync_duration(mosh_length_combo_->currentIndex());
+            connect(mosh_length_combo_, &QComboBox::currentIndexChanged, this,
+                    [this, sync_duration, redraw](int i) {
+                        effect_params_.mosh_length_mode = float(i);
+                        sync_duration(i);
+                        redraw();
+                    });
+
+            // ── Smear ──
+            sub_hdr(rows_l, "Smear");
+            mosh_mode_combo_ = combo_row(rows_l, "Style", {"Melt into next picture", "Bloom", "Both"},
+                int(effect_params_.mosh_mode),
+                "Melt into next picture: the old picture is dragged along by the new motion and "
+                "melts into it.\nBloom: one moment's motion repeats, so the picture smears further "
+                "and further.\nBoth: each mosh does one or the other (with Also start on: those "
+                "hits bloom, the others melt).");
+            connect(mosh_mode_combo_, &QComboBox::currentIndexChanged, this, [this, redraw](int i) {
+                effect_params_.mosh_mode = float(i);
+                redraw();
+            });
+            add_fx_extras(rows_l, cb, "datamosh", "Datamosh", {
+                {"smear_strength", "Smear strength", 0, 300, 100, 0.01f, false,
+                 &EffectParams::mosh_vectors,
+                 "How far the picture is dragged: above 100 further than things really moved."},
+                {"block_size", "Block size", 4, 64, 16, 1.f, true, &EffectParams::mosh_block,
+                 "Size of the square blocks the picture breaks into."},
+                {"bleed_through", "Bleed-through", 0, 100, 15, 0.01f, false,
+                 &EffectParams::mosh_residual,
+                 "How much of the new picture shows through the smear. 0 is pure smear."},
+                {"fresh_blocks", "Fresh blocks", 0, 100, 20, 0.01f, false, &EffectParams::mosh_intra,
+                 "How often single blocks of the new picture pop in among the smear."},
                 {"compression", "Compression", 0, 100, 40, 0.01f, false,
                  &EffectParams::mosh_compression,
-                 "Quantisation: blockier luma steps and colour smeared over bigger blocks."},
-                {"reveal", "Reveal", 0, 100, 50, 0.01f, false, &EffectParams::mosh_reveal,
-                 "Share of the mosh spent bringing the clean picture back in the Transition "
-                 "style. 0 = a hard keyframe at the end."},
-                {"sustain", "Sustain", 0, 100, 30, 0.01f, false, &EffectParams::mosh_sustain,
-                 "How much loud passages (builds, drops) hold the mosh before it resolves."},
-                {"react", "Music", 0, 100, 60, 0.01f, false, &EffectParams::mosh_react,
-                 "How much the Loudness input at the hit sets the mosh's length, strength and "
-                 "block size, and the Push input the push."},
+                 "Blockier brightness steps and blurrier colour, like a heavily compressed video."},
+                {"drift", "Drift", 0, 200, 30, 0.01f, false, &EffectParams::mosh_push,
+                 "Moves the picture by itself, with the music, so still pictures smear too."},
             });
-            add_audio_inputs(rows_l, kAudioDatamosh);
+            add_audio_inputs(rows_l, kAudioDatamosh, {}, {}, {6});
+
+            // ── Accents ──
+            sub_hdr(rows_l, "Accents");
+            add_fx_extras(rows_l, cb, "datamosh", "Datamosh", {
+                {"surge", "Motion Surge", 0, 100, 70, 0.01f, false, &EffectParams::mosh_surge,
+                 "How hard each Motion Surge hit jolts the smear in a new direction."},
+            });
+            add_audio_inputs(rows_l, kAudioDatamosh, {}, {}, {2});
+            add_fx_extras(rows_l, cb, "datamosh", "Datamosh", {
+                {"jitter", "Block Jitter", 0, 100, 50, 0.01f, false, &EffectParams::mosh_jitter,
+                 "How much each Block Jitter hit shakes the blocks and flashes the new picture "
+                 "through."},
+            });
+            add_audio_inputs(rows_l, kAudioDatamosh, {}, {}, {4, 3});
+
+            // ── Recovery ──
+            sub_hdr(rows_l, "Recovery");
+            mosh_return_combo_ = combo_row(rows_l, "Return",
+                {"Snap", "Melt", "Pull Apart", "Wipe", "Blocks", "Glitch", "Random"}, 0,
+                "How the clean picture comes back at the end of a mosh (and, with Mosh between "
+                "clips, how the next clip arrives):\nSnap: all at once.\nMelt: in blobs, colour "
+                "first.\nPull Apart: the old picture tears open from a point.\nWipe: the new "
+                "picture wipes across a growing smear.\nBlocks: block by block.\nGlitch: a burst "
+                "of scrambled blocks.\nRandom: a different one each time.");
+            auto [return_w, return_l] = sub_rows(rows_l);
+            add_fx_extras(return_l, cb, "datamosh", "Datamosh", {
+                {"return_time", "Return time", 0, 100, 50, 0.01f, false, &EffectParams::mosh_reveal,
+                 "Share of the mosh spent bringing the clean picture back."},
+            });
+            auto sync_return = [this, return_w](int i) {
+                return_w->setVisible(i != 0);
+                effect_params_.mosh_style = float(std::max(0, i - 1));   // Snap: no reveal, see set_mosh_timing
+            };
+            sync_return(mosh_return_combo_->currentIndex());
+            connect(mosh_return_combo_, &QComboBox::currentIndexChanged, this,
+                    [sync_return, redraw](int i) {
+                        sync_return(i);
+                        redraw();
+                    });
 
             auto* panel = new QWidget();
             auto* pl = new QVBoxLayout(panel);
@@ -6222,6 +6294,8 @@ void App::set_mosh_timing(EffectParams& p, float t_seconds) const {
     if (analysis_.empty()) return;
     p.mosh_frame = float(analysis_.frame_for_time(t_seconds));
     p.mosh_fps   = analysis_.fps;
+    if (mosh_return_combo_ && mosh_return_combo_->currentIndex() == 0)
+        p.mosh_reveal = 0.f;   // Return: Snap, the clean picture all at once
 }
 
 float App::spin_at(float t_seconds, SpinCache& c) const {
@@ -7531,11 +7605,11 @@ void App::do_save_project(const QString& path) {
         root["watercolor_setup"] = QJsonObject{{"enabled", watercolor_enabled_cb_->isChecked()}};
         root["datamosh_setup"] = QJsonObject{
             {"enabled", datamosh_enabled_cb_->isChecked()},
-            {"mode",    mosh_mode_combo_->currentIndex()},
-            {"style",   mosh_style_combo_->currentIndex()},
-            {"cuts",    mosh_cuts_cb_->isChecked()},
-            {"length",  mosh_length_combo_->currentIndex()},
-            {"bar",     mosh_bar_cb_->isChecked()},
+            {"style",           mosh_mode_combo_->currentIndex()},
+            {"return",          mosh_return_combo_->currentIndex()},
+            {"between_clips",   mosh_cuts_cb_->isChecked()},
+            {"duration_unit",   mosh_length_combo_->currentIndex()},
+            {"end_on_downbeat", mosh_bar_cb_->isChecked()},
         };
         root["pixel_sort_setup"] = QJsonObject{
             {"enabled", pixel_sort_enabled_cb_->isChecked()},
@@ -7808,11 +7882,11 @@ void App::do_load_project(const QString& path) {
         shake_enabled_cb_->setChecked(root["amp_shake_setup"].toObject()["enabled"].toBool());
         watercolor_enabled_cb_->setChecked(root["watercolor_setup"].toObject()["enabled"].toBool());
         const QJsonObject mosh = root["datamosh_setup"].toObject();
-        mosh_mode_combo_->setCurrentIndex(mosh["mode"].toInt(0));
-        mosh_style_combo_->setCurrentIndex(mosh["style"].toInt(0));
-        mosh_cuts_cb_->setChecked(mosh["cuts"].toBool(true));
-        mosh_length_combo_->setCurrentIndex(mosh["length"].toInt(1));
-        mosh_bar_cb_->setChecked(mosh["bar"].toBool(true));
+        mosh_mode_combo_->setCurrentIndex(mosh["style"].toInt(0));
+        mosh_return_combo_->setCurrentIndex(mosh["return"].toInt(0));
+        mosh_cuts_cb_->setChecked(mosh["between_clips"].toBool(true));
+        mosh_length_combo_->setCurrentIndex(mosh["duration_unit"].toInt(1));
+        mosh_bar_cb_->setChecked(mosh["end_on_downbeat"].toBool(true));
         datamosh_enabled_cb_->setChecked(mosh["enabled"].toBool());
         const QJsonObject sort = root["pixel_sort_setup"].toObject();
         sort_dir_combo_->setCurrentIndex(sort["along"].toInt(0));
