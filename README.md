@@ -1,8 +1,8 @@
 # kaos::reactor
 
-kaos::reactor turns music and a still image or video into a music-reactive video. GPU-accelerated
-effects react to the audio in real time; the result is previewed with the playback scrubber and
-exported as an MP4. With feedback on, effects read each other's output from the frame before and
+kaos::reactor turns music and images or videos into a music-reactive video. The pictures are
+arranged on a media timeline, GPU-accelerated effects react to the audio in real time, and the
+result is previewed with the playback scrubber and exported as an MP4. With feedback on, effects read each other's output from the frame before and
 compound into continually changing patterns.
 
 kaos::reactor is free and open source software, licensed under the GPL-3.0-or-later (see [License](#license)).
