@@ -19,6 +19,7 @@
 #include <QComboBox>
 #include <QDir>
 #include <QDoubleSpinBox>
+#include <QFontMetrics>
 #include <QFrame>
 #include <QMessageBox>
 #include <QProgressDialog>
@@ -46,6 +47,7 @@
 #include <QSlider>
 #include <QSplitter>
 #include <QTimer>
+#include <QTabWidget>
 #include <QToolBar>
 #include <QStatusBar>
 #include <QColor>
@@ -383,12 +385,30 @@ void App::apply_shading() {
         preview_widget_->set_render_mode(RM::k3D);
 }
 
-void App::show_preferences() {
-    auto* dlg = new QDialog(this);
-    dlg->setWindowTitle("Preferences");
-    dlg->setFixedSize(340, 160);
-    dlg->setStyleSheet(
+// Edit > Preferences: Graphics (the application's shading), and Audio Bands (settings
+// of the open project, applied as they are edited). The dialog is built once, with the
+// panels, since the band settings live in it.
+QString App::RowLabelStyle(const QString& text) {
+    QFont f = QApplication::font();
+    f.setPixelSize(11);
+    return QFontMetrics(f).horizontalAdvance(text) > 70 ? "color: #aaa; font-size: 10px;"
+                                                        : "color: #aaa; font-size: 11px;";
+}
+
+void App::build_preferences() {
+    prefs_dialog_ = new QDialog(this);
+    prefs_dialog_->setWindowTitle("Preferences");
+    prefs_dialog_->setMinimumSize(440, 380);
+    prefs_dialog_->resize(460, 600);
+    prefs_dialog_->setStyleSheet(
         "QDialog { background: #1e1e1e; }"
+        "QLabel { color: #aaa; }"
+        "QTabWidget::pane { border: 1px solid #333; border-radius: 3px; top: -1px; }"
+        "QTabBar::tab { background: #252525; color: #999; border: 1px solid #333;"
+        "               padding: 4px 14px; margin-right: 2px; }"
+        "QTabBar::tab:selected { background: #2f2f2f; color: #ddd; }"
+        "QScrollArea { background: transparent; border: none; }"
+        "QScrollArea > QWidget > QWidget { background: #1e1e1e; }"
         "QGroupBox { color: #aaa; border: 1px solid #333; border-radius: 4px;"
         "            margin-top: 8px; padding: 8px 12px 8px 12px; }"
         "QGroupBox::title { subcontrol-origin: margin; left: 8px;"
@@ -400,36 +420,77 @@ void App::show_preferences() {
         "QPushButton:hover { background: #333; }"
         "QPushButton:pressed { background: #1a1a1a; }");
 
-    auto* layout = new QVBoxLayout(dlg);
-    layout->setContentsMargins(16, 12, 16, 12);
+    auto* layout = new QVBoxLayout(prefs_dialog_);
+    layout->setContentsMargins(12, 12, 12, 12);
     layout->setSpacing(10);
+    auto* tabs = new QTabWidget(prefs_dialog_);
+    layout->addWidget(tabs, 1);
 
-    auto* shading_group = new QGroupBox("Shading", dlg);
+    // ── Graphics ──
+    auto* graphics = new QWidget();
+    auto* gl = new QVBoxLayout(graphics);
+    gl->setContentsMargins(12, 12, 12, 12);
+    auto* shading_group = new QGroupBox("Shading", graphics);
     auto* g_layout      = new QVBoxLayout(shading_group);
-    g_layout->setSpacing(6);
+    g_layout->setSpacing(4);
+    prefs_raster_rb_ = new QRadioButton("Rasterized", shading_group);
+    prefs_rt_rb_     = new QRadioButton("Ray traced", shading_group);
+    auto note = [](const char* text) {
+        auto* l = new QLabel(text);
+        l->setWordWrap(true);
+        l->setStyleSheet("color: #777; font-size: 10px; padding: 0 0 4px 22px;");
+        return l;
+    };
+    g_layout->addWidget(prefs_raster_rb_);
+    g_layout->addWidget(note("Fast: the 3D scene drawn with direct lighting."));
+    g_layout->addWidget(prefs_rt_rb_);
+    g_layout->addWidget(note("Path tracing with shadows and reflections; slower."));
+    gl->addWidget(shading_group);
+    gl->addStretch(1);
+    tabs->addTab(graphics, "Graphics");
 
-    auto* raster_rb = new QRadioButton("Rasterized", shading_group);
-    auto* rt_rb     = new QRadioButton("Ray-traced  —  path tracing with shadows & reflections",
-                                       shading_group);
-    raster_rb->setChecked(shading_mode_ == ShadingMode::Raster);
-    rt_rb->setChecked(shading_mode_ == ShadingMode::Raytraced);
+    // ── Audio Bands ──
+    auto* scroll = new QScrollArea();
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto* bands = new QWidget();
+    auto* bl = new QVBoxLayout(bands);
+    bl->setContentsMargins(12, 12, 12, 12);
+    bl->setSpacing(6);
+    prefs_project_label_ = new QLabel();
+    prefs_project_label_->setWordWrap(true);
+    prefs_project_label_->setStyleSheet("color: #bbb; font-size: 11px; font-weight: bold;");
+    bl->addWidget(prefs_project_label_);
+    auto* project_note = new QLabel(
+        "These settings belong to the project: they are saved in the project file, and "
+        "every edit analyses the song again.");
+    project_note->setWordWrap(true);
+    project_note->setStyleSheet("color: #777; font-size: 10px;");
+    bl->addWidget(project_note);
+    build_audio_bands_section(bl);
+    bl->addStretch(1);
+    scroll->setWidget(bands);
+    tabs->addTab(scroll, "Audio Bands");
 
-    g_layout->addWidget(raster_rb);
-    g_layout->addWidget(rt_rb);
-    layout->addWidget(shading_group);
-
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, prefs_dialog_);
     buttons->setStyleSheet("QPushButton { min-width: 64px; }");
     layout->addWidget(buttons);
-
-    connect(buttons, &QDialogButtonBox::accepted, dlg, [this, dlg, rt_rb]() {
-        shading_mode_ = rt_rb->isChecked() ? ShadingMode::Raytraced : ShadingMode::Raster;
+    connect(buttons, &QDialogButtonBox::accepted, prefs_dialog_, [this]() {
+        shading_mode_ = prefs_rt_rb_->isChecked() ? ShadingMode::Raytraced : ShadingMode::Raster;
         apply_shading();
-        dlg->accept();
+        prefs_dialog_->accept();
     });
-    connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::rejected, prefs_dialog_, &QDialog::reject);
+}
 
-    dlg->exec();
+void App::show_preferences() {
+    prefs_raster_rb_->setChecked(shading_mode_ == ShadingMode::Raster);
+    prefs_rt_rb_->setChecked(shading_mode_ == ShadingMode::Raytraced);
+    QString project = project_path_.isEmpty() ? QString("Project: not saved yet")
+                                              : "Project: " + QFileInfo(project_path_).fileName();
+    if (audio_play_path_.isEmpty()) project += "  (no song loaded: the bands apply once one is)";
+    prefs_project_label_->setText(project);
+    prefs_dialog_->exec();
 }
 
 void App::build_menu() {
@@ -1076,10 +1137,8 @@ void App::build_layout() {
         load_prim_btn_ = new QPushButton("Load Primitive...");
         load_ptl_btn_->setStyleSheet(btn_style);
         load_prim_btn_->setStyleSheet(btn_style);
-        auto* extra_btn_row = new QHBoxLayout();
-        extra_btn_row->addWidget(load_ptl_btn_);
-        extra_btn_row->addWidget(load_prim_btn_);
-        assets_bl->addLayout(extra_btn_row);
+        assets_bl->addWidget(load_ptl_btn_);    // one per row, to fit the panel
+        assets_bl->addWidget(load_prim_btn_);
 
         load_env_btn_ = new QPushButton("Load Environment...");
         load_env_btn_->setStyleSheet(btn_style);
@@ -2247,9 +2306,7 @@ void App::build_layout() {
     }
 
     // ── 2D EFFECTS ──────────────────────────────────────────────────────────
-    {
-        build_audio_bands_section(make_section(panel_vbox, "AUDIO BANDS", false));
-    }
+    build_preferences();   // holds the project's audio band settings
     {
         auto* parameter_layout = make_section(panel_vbox, "2D EFFECTS", false);
         parameter_layout->setContentsMargins(10, 10, 14, 10);
@@ -2344,7 +2401,7 @@ void App::build_layout() {
                 auto* row = new QHBoxLayout();
                 auto* label = new QLabel(e.lbl);
                 label->setFixedWidth(72);
-                label->setStyleSheet("color: #aaa; font-size: 11px;");
+                label->setStyleSheet(RowLabelStyle(e.lbl));
                 auto* slider = new QSlider(Qt::Horizontal);
                 slider->setRange(e.lo, e.hi);
                 slider->setValue(e.def);
@@ -3111,7 +3168,7 @@ void App::build_layout() {
                  "How tightly the spiral is wound (and how hard the image swirls)."},
                 {"speed", "Speed", -100, 100, 40, 0.01f, false, &EffectParams::hypno_speed,
                  "Spin speed; negative spins the other way. The spin accelerates with the "
-                 "music's loudness and kicks forward on every hit (AUDIO BANDS: Pace, Push)."},
+                 "music's loudness and kicks forward on every hit (Preferences, Audio Bands: Pace, Push)."},
                 {"pulse", "Pulse", 0, 100, 70, 0.01f, false, &EffectParams::hypno_pulse,
                  "How hard the spiral pulses on each hit: the rings expand outward, the image "
                  "pulls inward, the bands flash and a bright ring shoots out from the centre."},
@@ -3236,7 +3293,7 @@ void App::build_layout() {
                  "Slow wander of the pivot point and of each ring's offset."},
                 {"speed", "Speed", -100, 100, 30, 0.01f, false, &EffectParams::rings_speed,
                  "Orbit speed of the off-centre axes (each ring gets a random rate and "
-                 "direction). Speeds up with the music (AUDIO BANDS: Pace, Push)."},
+                 "direction). Speeds up with the music (Preferences, Audio Bands: Pace, Push)."},
                 {"pulse", "Pulse", 0, 100, 60, 0.01f, false, &EffectParams::rings_pulse,
                  "How hard the rings pulse on each hit: they expand outward, the bands "
                  "flash and the ring edges light up."},
@@ -3364,7 +3421,7 @@ void App::build_layout() {
                 {"fog", "Fog", 0, 100, 50, 0.01f, false, &EffectParams::checker_fog,
                  "Darkness toward the far end of the tunnel."},
                 {"speed", "Speed", -100, 100, 40, 0.01f, false, &EffectParams::checker_speed,
-                 "Fly-through speed (negative = backwards). Speeds up with the music (AUDIO BANDS: Pace, Push)."},
+                 "Fly-through speed (negative = backwards). Speeds up with the music (Preferences, Audio Bands: Pace, Push)."},
                 {"pulse", "Pulse", 0, 100, 70, 0.01f, false, &EffectParams::checker_pulse,
                  "How hard the tunnel pulses on each hit: the walls bulge toward you, the "
                  "checks flash and a bright ring rushes outward."},
@@ -3484,7 +3541,7 @@ void App::build_layout() {
                 {"density", "Density", 0, 100, 50, 0.01f, false, &EffectParams::melt_density,
                  "How many blocks in each column are smearing at once."},
                 {"speed", "Speed", 0, 100, 50, 0.01f, false, &EffectParams::melt_speed,
-                 "How fast the smears run. Speeds up with the music (AUDIO BANDS: Pace, Push)."},
+                 "How fast the smears run. Speeds up with the music (Preferences, Audio Bands: Pace, Push)."},
             });
             {
                 FxExtra& sp = find_extra("pixel_melt", "speed");
@@ -3600,7 +3657,7 @@ void App::build_layout() {
                 {"ink", "Ink", 0, 100, 40, 0.01f, false, &EffectParams::bleed_ink,
                  "0 = runs keep the picture's colour, higher = darker, richer ink."},
                 {"speed", "Speed", 0, 100, 40, 0.01f, false, &EffectParams::bleed_speed,
-                 "How fast the runs flow. Speeds up with the music (AUDIO BANDS: Pace, Push)."},
+                 "How fast the runs flow. Speeds up with the music (Preferences, Audio Bands: Pace, Push)."},
             });
             {
                 FxExtra& sp = find_extra("edge_bleed", "speed");
@@ -4023,13 +4080,15 @@ void App::build_layout() {
                 push();
             });
 
-            auto* toggles = new QHBoxLayout();
+            auto* toggles = new QGridLayout();   // two columns, to fit the panel
+            int toggle_count = 0;
             const auto toggle = [&](const char* name, bool HudSetup::* field, const char* tip) {
                 auto* t = new QCheckBox(name);
                 t->setChecked(hud_setup_.*field);
                 t->setStyleSheet("QCheckBox { color: #aaa; font-size: 10px; }");
                 t->setToolTip(tip);
-                toggles->addWidget(t);
+                toggles->addWidget(t, toggle_count / 2, toggle_count % 2);
+                ++toggle_count;
                 connect(t, &QCheckBox::toggled, this, [this, field, push](bool v) {
                     hud_setup_.*field = v;
                     push();

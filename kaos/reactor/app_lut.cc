@@ -125,6 +125,8 @@ void App::build_lut_panel(QVBoxLayout* rows_l, QWidget* drop_target) {
     load->setToolTip("A 3D LUT from a .cube file (a grading tool's export).");
     lut_label_ = new QLabel("No LUT");
     lut_label_->setStyleSheet("color: #888; font-size: 11px;");
+    lut_label_->setWordWrap(true);   // a long reference name must not widen the panel
+    lut_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     row->addWidget(load);
     row->addWidget(lut_label_, 1);
     rows_l->addLayout(row);
@@ -140,11 +142,13 @@ void App::build_lut_panel(QVBoxLayout* rows_l, QWidget* drop_target) {
     lut_save_btn_ = new QPushButton("Save .cube…");
     lut_save_btn_->setStyleSheet(btn);
     lut_save_btn_->setToolTip("Saves the table as a .cube file, for this or another program.");
-    ref_row->addWidget(pick);
-    ref_row->addWidget(lut_rematch_btn_);
-    ref_row->addWidget(lut_save_btn_);
-    ref_row->addStretch(1);
+    // Two rows, so the buttons fit the panel.
+    ref_row->addWidget(pick, 1);
     rows_l->addLayout(ref_row);
+    auto* ref_row2 = new QHBoxLayout();
+    ref_row2->addWidget(lut_rematch_btn_, 1);
+    ref_row2->addWidget(lut_save_btn_, 1);
+    rows_l->addLayout(ref_row2);
 
     auto* match_row = new QHBoxLayout();
     auto* match_label = new QLabel("Match");
@@ -170,13 +174,16 @@ void App::build_lut_panel(QVBoxLayout* rows_l, QWidget* drop_target) {
     rows_l->addLayout(match_row);
 
     auto* thumbs = new QHBoxLayout();
-    lut_ref_thumb_ = new QLabel("Drop a reference\npicture here");
+    lut_ref_thumb_ = new QLabel("Drop a\nreference\npicture");
     lut_ref_thumb_->setAlignment(Qt::AlignCenter);
-    lut_ref_thumb_->setFixedSize(96, 64);
+    lut_ref_thumb_->setFixedSize(72, 54);
     lut_ref_thumb_->setStyleSheet("color: #666; font-size: 10px; border: 1px dashed #444;");
     lut_ref_thumb_->setToolTip("The reference picture.");
     lut_preview_ = new QLabel();
-    lut_preview_->setFixedHeight(64);
+    lut_preview_->setFixedHeight(54);
+    // The preview is drawn to fit; its pixmap must not set the panel's width.
+    lut_preview_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    lut_preview_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     lut_preview_->setStyleSheet("color: #666; font-size: 10px;");
     lut_preview_->setToolTip("The media frame before (left) and after (right) the table.");
     thumbs->addWidget(lut_ref_thumb_);
@@ -241,7 +248,7 @@ void App::clear_lut() {
     lut_ref_image_ = QImage();
     lut_label_->setText("No LUT");
     lut_ref_thumb_->setPixmap(QPixmap());
-    lut_ref_thumb_->setText("Drop a reference\npicture here");
+    lut_ref_thumb_->setText("Drop a\nreference\npicture");
     lut_preview_->setPixmap(QPixmap());
     lut_rematch_btn_->setEnabled(false);
     lut_save_btn_->setEnabled(false);
@@ -304,7 +311,7 @@ void App::apply_lut_match() {
     }
     const QImage frame = current_media_frame();
     if (frame.isNull()) return;
-    const QImage before = frame.scaled(QSize(128, lut_preview_->height()), Qt::KeepAspectRatio,
+    const QImage before = frame.scaled(QSize(76, lut_preview_->height()), Qt::KeepAspectRatio,
                                        Qt::SmoothTransformation)
                               .convertToFormat(QImage::Format_RGB888);
     const QImage after = ApplyLut(before, lut_table_, lut_size_);

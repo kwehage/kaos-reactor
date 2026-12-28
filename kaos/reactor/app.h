@@ -35,6 +35,7 @@
 QT_FORWARD_DECLARE_CLASS(QAudioOutput)
 QT_FORWARD_DECLARE_CLASS(QButtonGroup)
 QT_FORWARD_DECLARE_CLASS(QComboBox)
+QT_FORWARD_DECLARE_CLASS(QDialog)
 QT_FORWARD_DECLARE_CLASS(QDoubleSpinBox)
 QT_FORWARD_DECLARE_CLASS(QFrame)
 QT_FORWARD_DECLARE_CLASS(QLabel)
@@ -42,6 +43,7 @@ QT_FORWARD_DECLARE_CLASS(QLineEdit)
 QT_FORWARD_DECLARE_CLASS(QPlainTextEdit)
 QT_FORWARD_DECLARE_CLASS(QNetworkAccessManager)
 QT_FORWARD_DECLARE_CLASS(QProgressDialog)
+QT_FORWARD_DECLARE_CLASS(QRadioButton)
 QT_FORWARD_DECLARE_CLASS(QSpinBox)
 QT_FORWARD_DECLARE_CLASS(QListWidget)
 QT_FORWARD_DECLARE_CLASS(QListWidgetItem)
@@ -728,6 +730,13 @@ private:
     void push_particle_effects();
     void apply_shading();
     void show_preferences();
+    // Style for a 72 px row label: 11 px text, or 10 px when that would not fit.
+    static QString RowLabelStyle(const QString& text);
+    void build_preferences();
+    QDialog*      prefs_dialog_{nullptr};
+    QRadioButton* prefs_raster_rb_{nullptr};
+    QRadioButton* prefs_rt_rb_{nullptr};
+    QLabel*       prefs_project_label_{nullptr};
 
     ShadingMode shading_mode_{ShadingMode::Raytraced};
     bool        world_view_active_{false};

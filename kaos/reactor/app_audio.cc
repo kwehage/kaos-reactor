@@ -72,31 +72,48 @@ void App::add_audio_inputs(QVBoxLayout* rows, int row, std::function<AudioPick*(
         line->setSpacing(3);
         auto* label = new QLabel(r.label);
         label->setFixedWidth(72);
-        label->setStyleSheet("color: #aaa; font-size: 11px;");
+        label->setStyleSheet(RowLabelStyle(r.label));
         label->setToolTip(r.tip);
         auto* source = new QComboBox();
         for (int s = 0; s < kAudioSourceCount; ++s) source->addItem(AudioSourceName(s));
         if (trigger) source->addItem("Off");
         source->setStyleSheet(kPickComboStyle);
         source->setToolTip(r.tip);
+        // Narrow panels squeeze the combos (their text elides) rather than overflow.
+        source->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        source->setMinimumContentsLength(4);
+        source->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        source->setMinimumWidth(44);
         auto* signal = new QComboBox();
         for (int s = trigger ? kSignalHit : kSignalLevel; s < kAudioSignalCount; ++s)
             signal->addItem(AudioSignalName(s));
         signal->setStyleSheet(kPickComboStyle);
         signal->setToolTip(r.tip);
+        signal->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        signal->setMinimumContentsLength(3);
+        signal->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        signal->setMinimumWidth(36);
         QSlider* amount = nullptr;
         line->addWidget(label);
-        line->addWidget(source, 1);
-        line->addWidget(signal, 1);
+        line->addWidget(source, 3);
+        line->addWidget(signal, 2);
+        rows->addLayout(line);
         if (!trigger) {
+            // The amount on a second line, under the combos, so they keep room for their text.
             amount = new QSlider(Qt::Horizontal);
             amount->setRange(0, 200);
             amount->setStyleSheet(kPickSliderStyle);
             amount->setToolTip(QString("%1 Amount: 0 to 200%").arg(r.label));
-            amount->setFixedWidth(56);
-            line->addWidget(amount);
+            auto* line2 = new QHBoxLayout();
+            line2->setSpacing(3);
+            auto* amount_label = new QLabel("amount");
+            amount_label->setFixedWidth(72);
+            amount_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            amount_label->setStyleSheet("color: #666; font-size: 10px; padding-right: 4px;");
+            line2->addWidget(amount_label);
+            line2->addWidget(amount, 1);
+            rows->addLayout(line2);
         }
-        rows->addLayout(line);
 
         const AudioPick& p = *pick(r.slot);
         source->setCurrentIndex(SourceIndex(p.source));
@@ -271,6 +288,11 @@ void App::build_audio_bands_section(QVBoxLayout* bl) {
     for (QSpinBox* sb : band_ui_.sensitivity) connect(sb, &QSpinBox::valueChanged, this, edited);
     sync_audio_bands();
 
+    auto* spin_note = new QLabel("Spin: what speeds up every spin and flow (Hypnosis, Hypno Rings, "
+                                 "the tunnels, mask flow, gradient cycle, layer spin).");
+    spin_note->setWordWrap(true);
+    spin_note->setStyleSheet("color: #777; font-size: 10px; padding: 8px 0 0 0;");
+    bl->addWidget(spin_note);
     add_audio_inputs(bl, kAudioSpin);
 }
 
