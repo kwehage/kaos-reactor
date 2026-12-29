@@ -47,8 +47,9 @@ repo="${GITHUB_REPOSITORY:-kwehage/kaos-reactor}"
 platform=""
 msys2_sources_url="${MSYS2_SOURCES_URL:-https://repo.msys2.org/mingw/sources}"
 # Files that come from no package. D3Dcompiler_47.dll is copied by
-# windeployqt6 from the Windows SDK (see THIRD_PARTY_NOTICES.md).
-unowned_allowed=("D3Dcompiler_47.dll")
+# windeployqt6 from the Windows SDK (see THIRD_PARTY_NOTICES.md); qt.conf is
+# the plugin path file that linuxdeploy-plugin-qt writes into usr/bin.
+unowned_allowed=("D3Dcompiler_47.dll" "qt.conf")
 # The kaos-reactor executable itself.
 own_binaries=("kaos-reactor" "kaos-reactor.exe")
 # Microsoft's CPU-only ONNX Runtime release, downloaded by the meson wrap and
