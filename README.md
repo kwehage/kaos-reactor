@@ -285,7 +285,7 @@ Renders the picture as a backlit window. A light behind the picture passes throu
 
 - **Light** — **Type** directional (parallel rays) or spot, with its position, distance, pan, tilt, cone, softness, colour and brightness. **Music** sets how far the loudness and hits drive the brightness.
 - **Glass** — **Threshold** is the minimum lightness of an area that transmits light, **Tint** how strongly the picture colours the beams, and **Backlight** how much the picture is lit only from behind.
-- **Smoke** — a simulated gas: hot smoke enters below the frame, rises, curls, cools and dissipates, and casts shadows along the beams. Its colour, density, rise, turbulence, fade, wind and **Ambient** light can be set, plus an even **Haze**; **Detail** sets the resolution of the simulation. **Music** sets how strongly the Lows level, the loudness, the High-mids level and hits move the smoke.
+- **Smoke** — a simulated gas: hot smoke enters below the frame, rises, curls, cools and dissipates, and casts shadows along the beams. Its colour, density, rise, turbulence, fade, wind and **Ambient** light can be set, plus an even **Haze**; **Detail** sets the resolution of the simulation. **Music** sets how strongly the music moves the light and the smoke, through four audio inputs: **Loudness** (Full level by default) brightens the lamp and makes the smoke rise faster, **Swell** (Lows level) brightens the lamp and pours in more smoke, **Shimmer** (High-mids level) makes the smoke turbulent, and **Pulse** (Full hits) adds a flash and a burst of smoke on each hit. Each input can be set to any source in the effect's **Audio** rows.
 
 ### Amp Shake
 
