@@ -118,7 +118,8 @@ const QImage& Hud::render(QSize size, const HudSetup& setup, const EffectParams&
     float cursor_x = x0, cursor_y = y;
     bool  show_cursor = std::fmod(t * 2.0, 1.0) < 0.5;
     bool  typed_any   = true;
-    if (setup.source == kHudSourceCode || setup.source == kHudSourceGlyphs) {
+    if (setup.source == kHudSourceCode || setup.source == kHudSourceGlyphs ||
+        setup.source == kHudSourceFile) {
         y = draw_stream(g, fm, setup, p, music, t, x0, y, line_h, W, H, glitch_tick, glitching,
                         ink, dim, &cursor_x, &cursor_y);
     } else {
@@ -254,8 +255,16 @@ float Hud::draw_stream(QPainter& g, const QFontMetricsF& fm, const HudSetup& set
                        bool glitching, const QColor& ink, const QColor& dim, float* cursor_x,
                        float* cursor_y) {
     const bool code = setup.source == kHudSourceCode;
+    const bool file = setup.source == kHudSourceFile;
     HudLineStream* stream = nullptr;
-    if (code) {
+    if (file) {
+        if (!file_ || file_seed_ != setup.seed || file_revision_ != setup.file_revision) {
+            file_          = std::make_unique<HudFileStream>(setup.file_text, setup.seed);
+            file_seed_     = setup.seed;
+            file_revision_ = setup.file_revision;
+        }
+        stream = file_.get();
+    } else if (code) {
         if (!code_ || code_seed_ != setup.seed) {
             code_      = std::make_unique<HudCodeStream>(setup.seed);
             code_seed_ = setup.seed;
@@ -270,10 +279,10 @@ float Hud::draw_stream(QPainter& g, const QFontMetricsF& fm, const HudSetup& set
     }
     int last = 0, column = 0;
     stream->locate(int64_t(StreamTyped(p, music, t)), &last, &column);
-    // As many lines as fit above the bottom fifth of the frame, up to 14 of code or 9
-    // of glyphs, the newest at the bottom.
+    // As many lines as fit above the bottom fifth of the frame, up to 14 of code or
+    // text or 9 of glyphs, the newest at the bottom.
     const int   fit   = int((H * 0.8f - y) / line_h) + 1;
-    const int   rows  = std::clamp(fit, 3, code ? 14 : 9);
+    const int   rows  = std::clamp(fit, 3, code || file ? 14 : 9);
     const int   first = std::max(0, last - rows + 1);
     const float adv   = float(fm.horizontalAdvance('M'));
     const float right = W * 0.97f;
@@ -296,7 +305,12 @@ float Hud::draw_stream(QPainter& g, const QFontMetricsF& fm, const HudSetup& set
         if (glitching && Hash(glitch_tick * 31 + li, 7) < 0.3f)
             dx = (Hash(glitch_tick, li) - 0.5f) * H * 0.04f;
         float x = x0 + dx;
-        if (code) {
+        if (file) {
+            const int shown = std::clamp(int((right - x) / adv), 0, n);
+            g.setPen(plain);
+            g.drawText(QPointF(x, y), file_->line(li).left(shown));
+            x += float(shown) * adv;
+        } else if (code) {
             const QString& l      = code_->line(li);
             const bool     header = code_->is_header(li);
             const int      shown  = std::clamp(int((right - x) / adv), 0, n);

@@ -353,6 +353,9 @@ QJsonObject App::lut_to_json() const {
             {"size", lut_size_},
             {"table", QString::fromLatin1(PackLut(lut_match_full_, lut_size_))},
         };
+    } else if (!lut_ref_path_.isEmpty()) {
+        // A reference picked before any picture was on the media lane: matched on load.
+        o["reference"] = lut_ref_path_;
     }
     return o;
 }
@@ -387,6 +390,8 @@ void App::lut_from_json(const QJsonObject& o) {
     }
     const QString path = o["path"].toString();
     if (!path.isEmpty() && QFileInfo::exists(path)) load_lut(path);
+    const QString ref = o["reference"].toString();
+    if (!ref.isEmpty() && QFileInfo::exists(ref)) set_lut_reference(ref, IsVideoPath(ref));
 }
 
 } // namespace kaos::reactor

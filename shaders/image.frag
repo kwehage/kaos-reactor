@@ -768,28 +768,38 @@ vec2 kaleidoscope_uv(vec2 uv) {
     return fract(c * 0.5 + 0.5);
 }
 
-// Chromatic aberration: blends between u_image and u_feedback per-channel.
-vec4 apply_chromatic(vec2 uv, vec2 uv_fb) {
+// Chromatic aberration: red and blue moved apart from the centre of the frame.
+void chroma_offsets(vec2 uv, out vec2 dr, out vec2 dg, out vec2 db) {
     float amount = u.chromatic_intensity * (0.3 + FXA(FX_CHROMATIC, 0) * 0.5 + FXA(FX_CHROMATIC, 1) * 0.2);
     vec2  dir    = (uv - 0.5) * amount * 0.03;
-    float fb     = u.chromatic_feedback;
-    float r, g, b, a;
-    if (fb > 0.0) {
-        r = mix(src_sample(    clamp(uv    + dir, 0.0, 1.0)).r,
-                texture(u_feedback, clamp(uv_fb + dir, 0.0, 1.0)).r, fb);
-        g = mix(src_sample(    clamp(uv,          0.0, 1.0)).g,
-                texture(u_feedback, clamp(uv_fb,        0.0, 1.0)).g, fb);
-        b = mix(src_sample(    clamp(uv    - dir, 0.0, 1.0)).b,
-                texture(u_feedback, clamp(uv_fb - dir, 0.0, 1.0)).b, fb);
-        a = mix(src_sample(    clamp(uv,          0.0, 1.0)).a,
-                texture(u_feedback, clamp(uv_fb,        0.0, 1.0)).a, fb);
-    } else {
-        r = src_sample( clamp(uv + dir, 0.0, 1.0)).r;
-        g = src_sample( clamp(uv,       0.0, 1.0)).g;
-        b = src_sample( clamp(uv - dir, 0.0, 1.0)).b;
-        a = src_sample( clamp(uv,       0.0, 1.0)).a;
-    }
-    return vec4(r, g, b, a);
+    dr = dir;
+    dg = vec2(0.0);
+    db = -dir;
+}
+
+// The picture with its red, green and blue taken from uv + dr, dg and db (alpha with
+// green), each blended with the feedback frame there by `fb`.
+vec4 split_feedback(vec4 c, vec2 uv_fb, vec2 dr, vec2 dg, vec2 db, float fb) {
+    if (fb <= 0.0) return c;
+    vec4 f = vec4(texture(u_feedback, clamp(uv_fb + dr, 0.0, 1.0)).r,
+                  texture(u_feedback, clamp(uv_fb + dg, 0.0, 1.0)).g,
+                  texture(u_feedback, clamp(uv_fb + db, 0.0, 1.0)).b,
+                  texture(u_feedback, clamp(uv_fb + dg, 0.0, 1.0)).a);
+    return mix(c, f, fb);
+}
+
+vec4 sample_split(vec2 uv, vec2 uv_fb, vec2 dr, vec2 dg, vec2 db, float fb) {
+    vec4 c = vec4(src_sample(clamp(uv + dr, 0.0, 1.0)).r,
+                  src_sample(clamp(uv + dg, 0.0, 1.0)).g,
+                  src_sample(clamp(uv + db, 0.0, 1.0)).b,
+                  src_sample(clamp(uv + dg, 0.0, 1.0)).a);
+    return split_feedback(c, uv_fb, dr, dg, db, fb);
+}
+
+vec4 apply_chromatic(vec2 uv, vec2 uv_fb) {
+    vec2 dr, dg, db;
+    chroma_offsets(uv, dr, dg, db);
+    return sample_split(uv, uv_fb, dr, dg, db, u.chromatic_feedback);
 }
 
 // ── Colour effects ────────────────────────────────────────────────────────────
@@ -979,8 +989,8 @@ vec3 apply_glow(vec3 color, vec2 uv, vec2 uv_fb, int idx) {
     return min(color + bloom * strength * 4.0, vec3(1.0));
 }
 
-// Glitch: blends channel samples between u_image and u_feedback.
-vec4 apply_glitch(vec2 uv, vec2 uv_fb) {
+// Glitch: rows of the picture shifted sideways, its channels split apart.
+void glitch_offsets(vec2 uv, out vec2 dr, out vec2 dg, out vec2 db) {
     float intensity = u.glitch_intensity * (0.3 + FXA(FX_GLITCH, 0) * 0.4 + FXA(FX_GLITCH, 1) * 0.3);
 
     float t        = floor(u.time * 12.0) / 12.0;
@@ -989,26 +999,16 @@ vec4 apply_glitch(vec2 uv, vec2 uv_fb) {
     float shift    = (rand_row > (1.0 - intensity * 0.4))
                      ? (rand_row - 0.5) * intensity * 0.15
                      : 0.0;
-
     float split = intensity * 0.012;
-    float fb    = u.glitch_feedback;
-    float rv, gv, bv, av;
-    if (fb > 0.0) {
-        rv = mix(src_sample(    clamp(uv    + vec2(shift + split, 0.0), 0.0, 1.0)).r,
-                 texture(u_feedback, clamp(uv_fb + vec2(shift + split, 0.0), 0.0, 1.0)).r, fb);
-        gv = mix(src_sample(    clamp(uv    + vec2(shift,          0.0), 0.0, 1.0)).g,
-                 texture(u_feedback, clamp(uv_fb + vec2(shift,          0.0), 0.0, 1.0)).g, fb);
-        bv = mix(src_sample(    clamp(uv    + vec2(shift - split, 0.0), 0.0, 1.0)).b,
-                 texture(u_feedback, clamp(uv_fb + vec2(shift - split, 0.0), 0.0, 1.0)).b, fb);
-        av = mix(src_sample(    clamp(uv    + vec2(shift,          0.0), 0.0, 1.0)).a,
-                 texture(u_feedback, clamp(uv_fb + vec2(shift,          0.0), 0.0, 1.0)).a, fb);
-    } else {
-        rv = src_sample( clamp(uv + vec2(shift + split, 0.0), 0.0, 1.0)).r;
-        gv = src_sample( clamp(uv + vec2(shift,          0.0), 0.0, 1.0)).g;
-        bv = src_sample( clamp(uv + vec2(shift - split, 0.0), 0.0, 1.0)).b;
-        av = src_sample( clamp(uv + vec2(shift,          0.0), 0.0, 1.0)).a;
-    }
-    return vec4(rv, gv, bv, av);
+    dr = vec2(shift + split, 0.0);
+    dg = vec2(shift,         0.0);
+    db = vec2(shift - split, 0.0);
+}
+
+vec4 apply_glitch(vec2 uv, vec2 uv_fb) {
+    vec2 dr, dg, db;
+    glitch_offsets(uv, dr, dg, db);
+    return sample_split(uv, uv_fb, dr, dg, db, u.glitch_feedback);
 }
 
 // ── Music-driven UV warps ─────────────────────────────────────────────────────
@@ -1730,6 +1730,141 @@ vec3 depth_of_field(vec2 uv) {
     return sum / wsum;
 }
 
+#define ENSURE_SAMPLED() \
+    if (!sampled) { color = mix(src_sample( uv), texture(u_feedback, uv_fb), warp_fb); sampled = true; }
+
+#define FB_BLEND(fb_param) \
+    if ((fb_param) > 0.0) color.rgb = mix(color.rgb, texture(u_feedback, uv_fb).rgb, (fb_param));
+
+// The colour effect `fx` at place `i` of the list, on `color` (sampled first if no
+// effect above has). False when it is off or not a colour effect handled here.
+bool apply_color_fx(int fx, int i, inout vec4 color, inout bool sampled,
+                    vec2 uv, vec2 uv_fb, float warp_fb, vec2 mp) {
+    bool hit = true;
+    if (fx == FX_HUE_SHIFT && u.hue_shift_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.hue_shift_feedback) color.rgb = hue_shift(color.rgb);
+    }
+    else if (fx == FX_SATURATION && u.saturation_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.saturation_feedback) color.rgb = apply_saturation(color.rgb);
+    }
+    else if (fx == FX_BRIGHTNESS && u.brightness_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.brightness_feedback) color.rgb = apply_brightness(color.rgb);
+    }
+    else if (fx == FX_POSTERIZE && u.posterize_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.posterize_feedback) color.rgb = apply_posterize(color.rgb);
+    }
+    else if (fx == FX_SOLARIZE && u.solarize_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.solarize_feedback) color.rgb = apply_solarize(color.rgb);
+    }
+    else if (fx == FX_DUOTONE && u.duotone_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.duotone_feedback) color.rgb = apply_duotone(color.rgb);
+    }
+    else if (fx == FX_CHANNEL_SWAP && u.channel_swap_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.channel_swap_feedback) color.rgb = apply_channel_swap(color.rgb);
+    }
+    else if (fx == FX_GLOW && u.glow_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.glow_feedback) color.rgb = apply_glow(color.rgb, uv, uv_fb, i);
+    }
+    else if (fx == FX_EDGE_GLOW && u.edge_glow_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.edge_glow_feedback) color.rgb = apply_edge_glow(color.rgb, uv, uv_fb, i);
+    }
+    else if (fx == FX_EMBOSS && u.emboss_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.emboss_feedback) color.rgb = apply_emboss(color.rgb, uv, uv_fb, i);
+    }
+    else if (fx == FX_MORPH && u.morph_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.morph_feedback) color.rgb = apply_morph(color.rgb, uv, uv_fb, i);
+    }
+    else if (fx == FX_VORONOI && u.voronoi_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.voronoi_feedback) color.rgb = apply_voronoi(color.rgb, uv);
+    }
+    else if (fx == FX_INVERT && u.invert_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.invert_feedback) color.rgb = apply_invert(color.rgb);
+    }
+    else if (fx == FX_GREYSCALE && u.greyscale_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.greyscale_feedback) color.rgb = apply_greyscale(color.rgb);
+    }
+    else if (fx == FX_TV && u.tv_intensity > 0.0) {
+        ENSURE_SAMPLED() color.rgb = apply_tv(color.rgb, uv, i); FB_BLEND(u.tv_feedback)
+    }
+    else if (fx == FX_HYPNO && u.hypno_intensity > 0.0) {
+        ENSURE_SAMPLED() color.rgb = apply_hypno(color.rgb, uv, i); FB_BLEND(u.hypno_feedback)
+    }
+    else if (fx == FX_RINGS && u.rings_intensity > 0.0) {
+        ENSURE_SAMPLED() color.rgb = apply_rings(color.rgb, uv, i); FB_BLEND(u.rings_feedback)
+    }
+    else if (fx == FX_CHECKER && u.checker_intensity > 0.0) {
+        ENSURE_SAMPLED() color.rgb = apply_checker(color.rgb, uv, i); FB_BLEND(u.checker_feedback)
+    }
+    else if (fx == FX_MELT && u.melt_intensity > 0.0) {
+        ENSURE_SAMPLED() color.rgb = apply_melt(color.rgb, uv, i); FB_BLEND(u.melt_feedback)
+    }
+    else if (fx == FX_BLEED && u.bleed_intensity > 0.0) {
+        ENSURE_SAMPLED() color.rgb = apply_bleed(color.rgb, uv, i); FB_BLEND(u.bleed_feedback)
+    }
+    else if (fx == FX_SCANLINES && u.scanline_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.scanline_feedback) color.rgb = apply_scanlines(color.rgb, uv);
+    }
+    else if (fx == FX_VIGNETTE && u.vignette_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.vignette_feedback) color.rgb = apply_vignette(color.rgb, uv);
+    }
+    else if (fx == FX_FILM_GRAIN && u.film_grain_intensity > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.film_grain_feedback) color.rgb = apply_film_grain(color.rgb, uv);
+    }
+    else if (fx == FX_GRADIENT_MAP && u.grad_cfg.x > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.grad_cfg2.w) color.rgb = apply_gradient_map(color.rgb, mp, uv);
+    }
+    else if (fx == FX_LUT && u.lut_cfg.x > 0.0 && u.lut_cfg.y > 1.5) {
+        ENSURE_SAMPLED() FB_BLEND(u.lut_cfg.z) color.rgb = apply_lut(color.rgb);
+    }
+    else if (fx == FX_MASK_GLOW && u.glow_cfg.x > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.glow_cfg.z) color.rgb = apply_mask_glow(color.rgb, mp, uv);
+    }
+    else if (fx == FX_DEPTH_FOG && u.fog_cfg.x > 0.0) {
+        ENSURE_SAMPLED() FB_BLEND(u.fog_cfg3.z) color.rgb = apply_depth_fog(color.rgb, uv);
+    }
+    else hit = false;
+    return hit;
+}
+
+// The colour effects above place `upto` at uv. A Glitch or Chroma Split among them
+// applies only where no colour effect is above it (shaders cannot recurse).
+vec4 chain_to(vec2 uv, vec2 uv_fb, float warp_fb, vec2 mp, int upto) {
+    vec4 color   = vec4(0.0);
+    bool sampled = false;
+    for (int i = 0; i < FX_COUNT; i++) {
+        if (i >= upto) break;
+        int  fx  = fx_at(i);
+        bool was = sampled;
+        vec3 pre = was ? color.rgb : vec3(0.0);
+        bool hit = true;
+        if (fx == FX_GLITCH && u.glitch_intensity > 0.0 && !sampled) {
+            color = apply_glitch(uv, uv_fb); sampled = true;
+        }
+        else if (fx == FX_CHROMATIC && u.chromatic_intensity > 0.0 && !sampled) {
+            color = apply_chromatic(uv, uv_fb); sampled = true;
+        }
+        else if (fx == FX_GLITCH || fx == FX_CHROMATIC) hit = false;
+        else hit = apply_color_fx(fx, i, color, sampled, uv, uv_fb, warp_fb, mp);
+        if (hit && fx_has_comp(fx)) {
+            if (!was) pre = mix(src_sample(uv), texture(u_feedback, uv_fb), warp_fb).rgb;
+            color.rgb = fx_composite(fx, pre, color.rgb, mp, uv);
+        }
+    }
+    ENSURE_SAMPLED()
+    return color;
+}
+
+// Like sample_split, from the output of the colour effects above place `upto`.
+vec4 chain_split(vec2 uv, vec2 uv_fb, vec2 dr, vec2 dg, vec2 db, float fb,
+                 float warp_fb, vec2 mp, int upto) {
+    vec2 ur = clamp(uv + dr, 0.0, 1.0), ug = clamp(uv + dg, 0.0, 1.0), ub = clamp(uv + db, 0.0, 1.0);
+    vec2 fr = clamp(uv_fb + dr, 0.0, 1.0), fg = clamp(uv_fb + dg, 0.0, 1.0), fbb = clamp(uv_fb + db, 0.0, 1.0);
+    vec4 g = chain_to(ug, fg, warp_fb, mp, upto);
+    vec4 c = vec4(chain_to(ur, fr, warp_fb, mp, upto).r, g.g,
+                  chain_to(ub, fbb, warp_fb, mp, upto).b, g.a);
+    return split_feedback(c, uv_fb, dr, dg, db, fb);
+}
+
 void main() {
     // A stage pass: blend a stage's result (u_image) over the picture before it
     // (u_image_b) through its mask, or run Depth of Field over the picture.
@@ -1868,12 +2003,6 @@ void main() {
     vec4 color;
     bool sampled = false;
 
-#define ENSURE_SAMPLED() \
-    if (!sampled) { color = mix(src_sample( uv), texture(u_feedback, uv_fb), warp_fb); sampled = true; }
-
-#define FB_BLEND(fb_param) \
-    if ((fb_param) > 0.0) color.rgb = mix(color.rgb, texture(u_feedback, uv_fb).rgb, (fb_param));
-
     for (int i = 0; i < FX_COUNT; i++) {
         if (i >= fx_count) break;
         int  fx  = fx_at(i);
@@ -1881,94 +2010,27 @@ void main() {
         vec3 pre = was ? color.rgb : vec3(0.0);
         bool hit = true;
 
-        if (fx == FX_GLITCH && u.glitch_intensity > 0.0 && !sampled) {
-            color = apply_glitch(uv, uv_fb); sampled = true;
+        // Glitch and Chroma Split move the channels of the picture: below other
+        // colour effects, they take those effects' output at the moved positions.
+        if (fx == FX_GLITCH && u.glitch_intensity > 0.0) {
+            if (!sampled) color = apply_glitch(uv, uv_fb);
+            else {
+                vec2 dr, dg, db;
+                glitch_offsets(uv, dr, dg, db);
+                color = chain_split(uv, uv_fb, dr, dg, db, u.glitch_feedback, warp_fb, mp, i);
+            }
+            sampled = true;
         }
-        else if (fx == FX_CHROMATIC && u.chromatic_intensity > 0.0 && !sampled) {
-            color = apply_chromatic(uv, uv_fb); sampled = true;
+        else if (fx == FX_CHROMATIC && u.chromatic_intensity > 0.0) {
+            if (!sampled) color = apply_chromatic(uv, uv_fb);
+            else {
+                vec2 dr, dg, db;
+                chroma_offsets(uv, dr, dg, db);
+                color = chain_split(uv, uv_fb, dr, dg, db, u.chromatic_feedback, warp_fb, mp, i);
+            }
+            sampled = true;
         }
-        else if (fx == FX_HUE_SHIFT && u.hue_shift_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.hue_shift_feedback) color.rgb = hue_shift(color.rgb);
-        }
-        else if (fx == FX_SATURATION && u.saturation_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.saturation_feedback) color.rgb = apply_saturation(color.rgb);
-        }
-        else if (fx == FX_BRIGHTNESS && u.brightness_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.brightness_feedback) color.rgb = apply_brightness(color.rgb);
-        }
-        else if (fx == FX_POSTERIZE && u.posterize_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.posterize_feedback) color.rgb = apply_posterize(color.rgb);
-        }
-        else if (fx == FX_SOLARIZE && u.solarize_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.solarize_feedback) color.rgb = apply_solarize(color.rgb);
-        }
-        else if (fx == FX_DUOTONE && u.duotone_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.duotone_feedback) color.rgb = apply_duotone(color.rgb);
-        }
-        else if (fx == FX_CHANNEL_SWAP && u.channel_swap_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.channel_swap_feedback) color.rgb = apply_channel_swap(color.rgb);
-        }
-        else if (fx == FX_GLOW && u.glow_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.glow_feedback) color.rgb = apply_glow(color.rgb, uv, uv_fb, i);
-        }
-        else if (fx == FX_EDGE_GLOW && u.edge_glow_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.edge_glow_feedback) color.rgb = apply_edge_glow(color.rgb, uv, uv_fb, i);
-        }
-        else if (fx == FX_EMBOSS && u.emboss_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.emboss_feedback) color.rgb = apply_emboss(color.rgb, uv, uv_fb, i);
-        }
-        else if (fx == FX_MORPH && u.morph_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.morph_feedback) color.rgb = apply_morph(color.rgb, uv, uv_fb, i);
-        }
-        else if (fx == FX_VORONOI && u.voronoi_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.voronoi_feedback) color.rgb = apply_voronoi(color.rgb, uv);
-        }
-        else if (fx == FX_INVERT && u.invert_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.invert_feedback) color.rgb = apply_invert(color.rgb);
-        }
-        else if (fx == FX_GREYSCALE && u.greyscale_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.greyscale_feedback) color.rgb = apply_greyscale(color.rgb);
-        }
-        else if (fx == FX_TV && u.tv_intensity > 0.0) {
-            ENSURE_SAMPLED() color.rgb = apply_tv(color.rgb, uv, i); FB_BLEND(u.tv_feedback)
-        }
-        else if (fx == FX_HYPNO && u.hypno_intensity > 0.0) {
-            ENSURE_SAMPLED() color.rgb = apply_hypno(color.rgb, uv, i); FB_BLEND(u.hypno_feedback)
-        }
-        else if (fx == FX_RINGS && u.rings_intensity > 0.0) {
-            ENSURE_SAMPLED() color.rgb = apply_rings(color.rgb, uv, i); FB_BLEND(u.rings_feedback)
-        }
-        else if (fx == FX_CHECKER && u.checker_intensity > 0.0) {
-            ENSURE_SAMPLED() color.rgb = apply_checker(color.rgb, uv, i); FB_BLEND(u.checker_feedback)
-        }
-        else if (fx == FX_MELT && u.melt_intensity > 0.0) {
-            ENSURE_SAMPLED() color.rgb = apply_melt(color.rgb, uv, i); FB_BLEND(u.melt_feedback)
-        }
-        else if (fx == FX_BLEED && u.bleed_intensity > 0.0) {
-            ENSURE_SAMPLED() color.rgb = apply_bleed(color.rgb, uv, i); FB_BLEND(u.bleed_feedback)
-        }
-        else if (fx == FX_SCANLINES && u.scanline_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.scanline_feedback) color.rgb = apply_scanlines(color.rgb, uv);
-        }
-        else if (fx == FX_VIGNETTE && u.vignette_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.vignette_feedback) color.rgb = apply_vignette(color.rgb, uv);
-        }
-        else if (fx == FX_FILM_GRAIN && u.film_grain_intensity > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.film_grain_feedback) color.rgb = apply_film_grain(color.rgb, uv);
-        }
-        else if (fx == FX_GRADIENT_MAP && u.grad_cfg.x > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.grad_cfg2.w) color.rgb = apply_gradient_map(color.rgb, mp, uv);
-        }
-        else if (fx == FX_LUT && u.lut_cfg.x > 0.0 && u.lut_cfg.y > 1.5) {
-            ENSURE_SAMPLED() FB_BLEND(u.lut_cfg.z) color.rgb = apply_lut(color.rgb);
-        }
-        else if (fx == FX_MASK_GLOW && u.glow_cfg.x > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.glow_cfg.z) color.rgb = apply_mask_glow(color.rgb, mp, uv);
-        }
-        else if (fx == FX_DEPTH_FOG && u.fog_cfg.x > 0.0) {
-            ENSURE_SAMPLED() FB_BLEND(u.fog_cfg3.z) color.rgb = apply_depth_fog(color.rgb, uv);
-        }
-        else hit = false;
+        else hit = apply_color_fx(fx, i, color, sampled, uv, uv_fb, warp_fb, mp);
 
         // Masked or blended effect: composite its result over the picture before it.
         if (hit && fx_has_comp(fx)) {

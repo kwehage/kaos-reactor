@@ -132,6 +132,7 @@ private:
 public:
     void load_3d_asset(const QString& path);
     void load_project(const QString& path) { do_load_project(path); }
+    void save_project_to(const QString& path) { do_save_project(path); }
     PreviewWidget* preview() const { return preview_widget_; }
 private:
 
@@ -562,6 +563,8 @@ private:
     QComboBox*      hud_source_combo_{nullptr};
     QSpinBox*       hud_seed_spin_{nullptr};
     QPlainTextEdit* hud_text_edit_{nullptr};
+    QWidget*        hud_file_row_{nullptr};
+    QLabel*         hud_file_label_{nullptr};
     QCheckBox*      hud_marks_cb_{nullptr};
     QCheckBox*      hud_frame_cb_{nullptr};
     QCheckBox*      hud_lines_cb_{nullptr};
@@ -643,6 +646,9 @@ private:
     int  layer_clip_at(int layer, float t_seconds, double* local_ms) const;
     void set_effect_phases(EffectParams& p, float t_seconds) const;
     static QString     DefaultHudText();
+    // Reads `path` as the HUD's text file (UTF-8, or Latin-1 when it is not valid
+    // UTF-8). Returns false, with the reason in the status bar, when it cannot.
+    bool               load_hud_text_file(const QString& path);
     static QStringList BlendModeNames();
     static QStringList GradientPresetNames();
     static QString     GradientPresetStops(int preset);   // empty for Custom
@@ -723,6 +729,50 @@ private:
     QWidget*     env_detail_{nullptr};
     EnvironmentParams env_params_{};
     bool          env_active_{false};
+    // Push env_params_ into the environment panel's controls (after a project load).
+    std::vector<std::function<void()>> env_sync_;
+    // Adds the Environment entry to the asset list (Load Environment...).
+    void add_environment_entry();
+
+    // ── Project file: the 3D scene (app_scene.cc) ──
+    // Meshes and primitives: what a project keeps of each, by object id. The panel's
+    // transform, shading and material controls show the selected one.
+    struct MeshAsset {
+        QString     path;            // the model file; empty for a primitive
+        int         primitive{-1};   // 0 sphere, 1 cube; -1 for a model file
+        Transform3D transform{};
+        bool        flat{false};
+        bool        visible{true};
+        std::vector<Material3D> materials;   // one per mesh of the object
+        bool        discard{false};  // loading when the project was replaced: not added
+    };
+    std::map<int, MeshAsset> mesh_assets_;
+    // Model files waiting to load, one at a time; the front one is loading. Each
+    // carries the settings to apply once it has loaded (a project's, or defaults).
+    std::vector<MeshAsset> mesh_queue_;
+    void start_next_mesh_load();
+    // Adds a primitive (0 sphere, 1 cube) and returns its object id.
+    int  add_primitive(int type);
+    // Applies `saved` to the object `object_id` (transform, shading, materials,
+    // visibility) and shows it in the panel.
+    void apply_mesh_asset(int object_id, const MeshAsset& saved);
+    void show_mesh_settings(int object_id);   // the panel's controls ← the object
+    void remove_all_meshes();
+    // Shows or hides an asset list entry as its eye button does.
+    void set_asset_visible(QListWidgetItem* item, bool visible);
+    // Recomputes both directional lights and the ambient light from the live values.
+    void apply_lights();
+    QJsonObject scene_to_json() const;
+    void        scene_from_json(const QJsonObject& o, const QString& project_path);
+    // 3D EFFECTS sliders by their lane label.
+    std::vector<std::pair<QString, QSlider*>> fx3d_sliders_;
+    QSlider* sl_ambient_int_{nullptr};
+    QSlider* fov_slider_{nullptr};
+    // The number field beside each slider of add_auto_row, written with the slider's
+    // value. set_slider_quietly sets a slider without its handlers but with its field.
+    std::map<QSlider*, std::function<void(int)>> slider_text_;
+    void set_slider_quietly(QSlider* slider, int value);
+    QSlider* frustum_slider_{nullptr};
 
     void build_ptl_body(int idx);
 

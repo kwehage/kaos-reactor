@@ -56,7 +56,7 @@ jobs:
           # Model Depth: Microsoft's CPU-only ONNX Runtime from the pinned wrap,
           # never a GPU build (compliance.sh fails on any GPU runtime library).
           meson setup build --prefix /usr --force-fallback-for=libonnxruntime \
-            -Ddepth_gpu=none
+            -Ddepth_gpu=none -Dtests=disabled
           meson compile -C build
 
       - name: Stage install
@@ -182,7 +182,7 @@ jobs:
           # Model Depth: Microsoft's CPU-only ONNX Runtime from the pinned wrap,
           # never a GPU build (compliance.sh fails on any GPU runtime library).
           CC=gcc CXX=g++ meson setup build --force-fallback-for=libonnxruntime \
-            -Ddepth_gpu=none
+            -Ddepth_gpu=none -Dtests=disabled
           meson compile -C build
 
       - name: Stage distribution

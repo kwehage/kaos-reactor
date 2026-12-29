@@ -14,10 +14,11 @@ enum HudSource {
     kHudSourceText = 0,   // the text in the panel, typed out and repeated
     kHudSourceCode,       // kaos-reactor's own C++ source, scrolling like a terminal
     kHudSourceGlyphs,     // an invented script, scrolling like a terminal
+    kHudSourceFile,       // passages from random places in a text file, scrolling
     kHudSourceCount
 };
 // Their names in a project file's hud_setup.source.
-inline constexpr const char* kHudSourceKeys[kHudSourceCount] = {"text", "code", "glyphs"};
+inline constexpr const char* kHudSourceKeys[kHudSourceCount] = {"text", "code", "glyphs", "file"};
 
 // A small deterministic random generator (SplitMix64), so every seed gives the
 // same text on every machine.
@@ -78,6 +79,27 @@ private:
     int                chunk_{0};
     std::vector<QString> lines_;
     std::vector<bool>  header_;
+};
+
+// A text file the user loaded: passages of 4 to 24 lines from random places in it,
+// picked by the seed, each starting at the top of a paragraph when one is near and
+// separated by a blank line. Lines longer than kWrap columns are wrapped at a word
+// boundary, so prose with one paragraph per line reads as well as verse or code.
+class HudFileStream : public HudLineStream {
+public:
+    static constexpr int kWrap = 64;
+    // `text` is the file's contents, already decoded.
+    HudFileStream(const QString& text, int seed);
+    const QString& line(int i);
+
+protected:
+    void append_lines() override;
+
+private:
+    HudRandom            rng_;
+    int                  chunk_{0};
+    QStringList          source_;   // the file, wrapped, without trailing blank lines
+    std::vector<QString> lines_;
 };
 
 // An invented writing system: an alphabet of 40 to 80 glyphs built from strokes on

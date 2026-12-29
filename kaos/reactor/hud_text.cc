@@ -137,6 +137,63 @@ bool HudCodeStream::is_header(int i) {
     return header_[size_t(i)];
 }
 
+// ── Text file ────────────────────────────────────────────────────────────────
+
+HudFileStream::HudFileStream(const QString& text, int seed)
+    : rng_(HudRandom::Mix(uint64_t(uint32_t(seed)), 0xf11e)) {
+    QString t = text;
+    t.remove(QLatin1Char('\r'));
+    t.replace(QLatin1Char('\t'), QStringLiteral("    "));
+    for (const QString& raw : t.split(QLatin1Char('\n'))) {
+        QString l = raw;
+        while (!l.isEmpty() && l.back().isSpace()) l.chop(1);
+        // Wrap at the last space before the column limit, or hard at the limit.
+        while (l.size() > kWrap) {
+            int cut = int(l.lastIndexOf(QLatin1Char(' '), kWrap));
+            if (cut <= 0) cut = kWrap;
+            source_.append(l.left(cut));
+            l = l.mid(cut);
+            while (!l.isEmpty() && l.front() == QLatin1Char(' ')) l.remove(0, 1);
+        }
+        source_.append(l);
+    }
+    while (!source_.isEmpty() && source_.back().isEmpty()) source_.removeLast();
+    while (!source_.isEmpty() && source_.front().isEmpty()) source_.removeFirst();
+}
+
+void HudFileStream::append_lines() {
+    const auto push = [this](const QString& l) {
+        lines_.push_back(l);
+        end_.push_back((end_.empty() ? 0 : end_.back()) + l.size() + 1);
+    };
+    if (source_.isEmpty()) {
+        push(QStringLiteral("(no text file loaded)"));
+        return;
+    }
+    const int total = int(source_.size());
+    const int n     = std::min(total, 4 + rng_.below(21));
+    // Start at the top of a paragraph: just after a blank line, if one is near.
+    int start = rng_.below(std::max(1, total - n + 1));
+    for (int k = 0; k < 12 && start > 0; ++k, --start)
+        if (source_[start - 1].trimmed().isEmpty()) break;
+    while (start < total - 1 && source_[start].trimmed().isEmpty()) ++start;
+    if (chunk_ > 0) push(QString());
+    // A run of blank lines inside the passage is shown as one.
+    bool blank = false;
+    for (int i = start; i < std::min(total, start + n); ++i) {
+        const bool b = source_[i].trimmed().isEmpty();
+        if (b && blank) continue;
+        blank = b;
+        push(source_[i]);
+    }
+    ++chunk_;
+}
+
+const QString& HudFileStream::line(int i) {
+    ensure_line(i);
+    return lines_[size_t(i)];
+}
+
 // ── Invented script ──────────────────────────────────────────────────────────
 
 HudGlyphStream::HudGlyphStream(int seed)
