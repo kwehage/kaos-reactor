@@ -842,8 +842,7 @@ void PreviewWidget::render(QRhiCommandBuffer* cb) {
         return;
     }
 
-    time_ += 1.f / 60.f;
-    ubo_data_.time = time_;
+    advance_effect_time();
 
     // Compute viewport first so fb_uv_* fields are set before the UBO upload.
     const QSize scene_size = scene_rt_->pixelSize();
@@ -993,6 +992,15 @@ void PreviewWidget::set_media_cut(int id) {
 void PreviewWidget::set_shake_track(std::shared_ptr<const ShakeTrack> track) {
     shake_track_ = std::move(track);
     request_frame();
+}
+
+// The clock of the time-based effects (glitch, grain, Bad TV): one 60th of a second
+// a frame while playing, and the song time while exporting, so an export does not
+// depend on how many times each frame is drawn.
+void PreviewWidget::advance_effect_time() {
+    if (exporting_) time_ = float(song_time_);
+    else            time_ += 1.f / 60.f;
+    ubo_data_.time = time_;
 }
 
 void PreviewWidget::set_song_time(double seconds, bool running) {
@@ -3218,8 +3226,7 @@ void PreviewWidget::render_3d(QRhiCommandBuffer* cb, const QSize& scene_size, co
     // World view mode skips 2D screen-space effects.
     // Capture the 3D output before the 2D pass overwrites scene_texture_.
     if (bindings_3d_fx_ && !is_world_view) {
-        time_ += 1.f / 60.f;
-        ubo_data_.time = time_;
+        advance_effect_time();
         // The 3D scene is already rendered at the correct aspect ratio for the
         // viewport — set image_ar == viewport_ar so the shader's aspect-ratio
         // letterbox logic is a no-op and doesn't distort the rendered geometry.
@@ -4085,7 +4092,8 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
         rt_ubo_data_.floor_albedo[2] = flo.albedo_b;
         rt_ubo_data_.floor_albedo[3] = 0.f;
 
-        cloud_time_ += 1.f / 60.f;  // advance wind by one frame
+        // Wind: one frame, or the song time while exporting.
+        cloud_time_ = exporting_ ? float(song_time_) : cloud_time_ + 1.f / 60.f;
     } else {
         rt_ubo_data_.env_flags[0] = 0;
         rt_ubo_data_.env_flags[1] = 0;
@@ -4425,8 +4433,7 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
     // screen. Set image_ar == viewport_ar so the letterbox logic is a no-op.
     if (rt_post_effects_bindings_) {
         const float scene_ar = float(scene_size.width()) / float(scene_size.height());
-        time_ += 1.f / 60.f;   // time-based effects (glitch, grain, bad TV) animate here too
-        ubo_data_.time = time_;
+        advance_effect_time();   // time-based effects (glitch, grain, bad TV) animate here too
         EffectUBO post_ubo    = main_pass_ubo();
         post_ubo.image_ar     = scene_ar;
         post_ubo.viewport_ar  = scene_ar;
@@ -4662,7 +4669,8 @@ void PreviewWidget::rebuild_voronoi_seed_bindings() {
 void PreviewWidget::run_voronoi_compute(QRhiCommandBuffer* cb) {
     if (ubo_data_.voronoi_intensity <= 0.f || !vor_seed_pipeline_) return;
 
-    vor_time_ += 1.f / 60.f;   // advances the per-frame noise seed in all render modes
+    // Advances the per-frame noise seed in all render modes (song time while exporting).
+    vor_time_ = exporting_ ? float(song_time_) : vor_time_ + 1.f / 60.f;
 
     const int   mode    = int(ubo_data_.voronoi_mode + 0.5f);
     const float motion  = std::clamp(ubo_data_.voronoi_motion, 0.f, 1.f);

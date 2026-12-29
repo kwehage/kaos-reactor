@@ -7420,6 +7420,8 @@ void App::export_tick() {
     faded.glow_intensity         *= fade;
     faded.displacement_intensity *= fade;
     faded.perlin_intensity       *= fade;
+    // Show draws the masks over the picture to set them up: never in the video.
+    faded.mask_view = 0.f;
     EvaluateAudio(analysis_, time_s, faded);
     faded.rings_phase          = spin_at(time_s, rings_spin_);
     faded.checker_phase        = spin_at(time_s, checker_spin_);
@@ -7441,7 +7443,8 @@ void App::export_tick() {
 
     if (cinematic_enabled_ && analysis_.duration > 0.f) {
         const float t    = std::clamp(time_s / analysis_.duration, 0.f, 1.f);
-        const float zoom = 1.f + cinematic_zoom_amount_ * t;
+        const float prog = cinematic_reversed_ ? 1.f - t : t;
+        const float zoom = 1.f + cinematic_zoom_amount_ * prog;
         const float px   = (0.5f - cinematic_target_x_) * (zoom - 1.f) / zoom;
         const float py   = (0.5f - cinematic_target_y_) * (zoom - 1.f) / zoom;
         preview_widget_->set_cinematic(zoom, px, py);
@@ -9221,19 +9224,20 @@ void App::build_ptl_body(int idx) {
                   QString("Ptl %1 Color B").arg(idx + 1));
 
     sub_hdr("POSITION");
-    add_row("X", -100, 100, int(pp.pos_x), 1.0, 0,
-        [this, idx](float v) { particle_effects_[idx].pos_x = v; });
-    add_row("Y", -100, 100, int(pp.pos_y), 1.0, 0,
-        [this, idx](float v) { particle_effects_[idx].pos_y = v; });
-    add_row("Z", -100, 100, int(pp.pos_z), 1.0, 0,
-        [this, idx](float v) { particle_effects_[idx].pos_z = v; });
+    // In steps of 0.1: an effect is about one unit across.
+    add_row("X", -1000, 1000, int(std::lround(pp.pos_x * 10.f)), 0.1, 1,
+        [this, idx](float v) { particle_effects_[idx].pos_x = v * 0.1f; });
+    add_row("Y", -1000, 1000, int(std::lround(pp.pos_y * 10.f)), 0.1, 1,
+        [this, idx](float v) { particle_effects_[idx].pos_y = v * 0.1f; });
+    add_row("Z", -1000, 1000, int(std::lround(pp.pos_z * 10.f)), 0.1, 1,
+        [this, idx](float v) { particle_effects_[idx].pos_z = v * 0.1f; });
 
     sub_hdr("ROTATION");
-    add_row("Pitch", -180, 180, int(pp.pitch), 1.0, 0,
+    add_row("Pitch", -180, 180, int(std::lround(pp.pitch)), 1.0, 0,
         [this, idx](float v) { particle_effects_[idx].pitch = v; });
-    add_row("Yaw",   -180, 180, int(pp.yaw),   1.0, 0,
+    add_row("Yaw",   -180, 180, int(std::lround(pp.yaw)),   1.0, 0,
         [this, idx](float v) { particle_effects_[idx].yaw = v; });
-    add_row("Roll",  -180, 180, int(pp.roll),  1.0, 0,
+    add_row("Roll",  -180, 180, int(std::lround(pp.roll)),  1.0, 0,
         [this, idx](float v) { particle_effects_[idx].roll = v; });
 
     ptl_detail_->layout()->addWidget(ptl_body_);

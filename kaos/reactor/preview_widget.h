@@ -248,6 +248,7 @@ private:
     bool      y_up_in_ndc_{false};
     bool      image_dirty_{false};
     bool      exporting_{false};
+    void      advance_effect_time();
     bool      grab_in_progress_{false};
     float     export_dt_{1.f / 60.f};
 

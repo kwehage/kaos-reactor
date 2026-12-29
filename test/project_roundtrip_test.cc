@@ -453,9 +453,22 @@ void RoundTrip::SetAll(App& app) {
 QMap<QString, QString> RoundTrip::Snapshot(App& app) {
     QMap<QString, QString> out;
     ExpandSections(app);
+    // The lanes of a particle effect stay on the timeline after it is deselected,
+    // those of the last panel built: compared only while a particle effect is selected.
+    const auto particle_selected = [&]() {
+        for (QListWidget* list : Lists(app))
+            if (list->currentItem() && list->currentItem()->data(Qt::UserRole).toInt() == 2 &&
+                list->currentItem()->data(Qt::UserRole + 1).typeId() == QMetaType::Int)
+                return true;
+        return false;
+    };
     const auto take = [&](const QString& ctx) {
+        const bool ptl = particle_selected();
         for (QWidget* w : app.findChildren<QWidget*>()) {
             if (!IsInput(w) || AppLevel(w) || !w->isVisibleTo(&app)) continue;
+            if (auto* lane = qobject_cast<AutomationLaneWidget*>(w);
+                lane && lane->label().startsWith("Ptl ") && !ptl)
+                continue;
             out[ctx + " | " + Key(w, &app)] = Value(w);
             if (!descriptions_.contains(w)) descriptions_[w] = Describe(w);
             out[ctx + " | " + Key(w, &app) + " #desc"] = descriptions_[w];
