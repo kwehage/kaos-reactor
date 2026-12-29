@@ -694,7 +694,11 @@ No installation is required. The AppImage is self-contained and runs on Ubuntu 2
 
 ### Windows
 
-Download `kaos-reactor-<version>-windows-x86_64.zip`, extract the folder, and run `kaos_reactor.exe` inside it. No installer is needed; all required DLLs are included in the zip.
+1. Download `kaos-reactor-<version>-windows-x86_64.zip` from the [latest release](https://github.com/kwehage/kaos-reactor/releases/latest).
+2. Right-click the zip and choose **Extract All...**. The program does not run from inside the zip.
+3. Run `kaos-reactor.exe` in the extracted folder.
+
+No installer is needed: the folder contains every required DLL, and deleting the folder removes the program. The `…-third-party-sources.tar` file on the release page holds the source code of the bundled libraries, which their licenses require to be offered; it is not needed to run kaos-reactor (see `licenses/SOURCE_OFFER.txt` in the folder).
 
 Windows may show a SmartScreen warning ("Windows protected your PC") the first time an unsigned executable runs. Click **More info → Run anyway** to proceed.
 
@@ -716,7 +720,7 @@ The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them in
 ## Run
 
 ```bash
-./builddir/kaos_reactor
+./builddir/kaos-reactor
 ```
 
 | Option | Description |
