@@ -7,7 +7,7 @@ project('kaos-reactor', 'cpp',
 qt6         = import('qt6')
 fs          = import('fs')
 qt6_dep     = dependency('qt6', modules : ['Core', 'Widgets', 'Gui', 'Concurrent', 'Multimedia', 'Network'],
-                         version : '>=6.6')
+                         version : '>=6.9')
 nlohmann_json_dep = dependency('nlohmann_json')
 sndfile_dep    = dependency('sndfile')
 fftw3f_dep     = dependency('fftw3f')
