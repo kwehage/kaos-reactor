@@ -63,7 +63,7 @@ requests can be submitted on the [GitHub issues page](https://github.com/kwehage
 
 kaos::reactor analyzes the audio offline before playback begins. It runs a 2048-point FFT at 60 fps hops and measures eight sources per frame: five frequency bands (**Lows**, **Low-mids**, **Mids**, **High-mids**, **Highs**), the **Full** spectrum, its **Brightness** (spectral centroid) and its **Change** (spectral flux). Each source has a level and two kinds of events, detected by the same method for every source: **hits** (rapid rises of the source) and **accents** (hits far stronger than the surrounding hits, such as the return of the band after a pause). Each audio input of each effect selects a source and its level, hits or accents (see [Audio bands](#audio-bands)); the values are packed into a GPU uniform buffer each frame and drive the shaders that apply the effects in real time to the source image.
 
-The timeline scrubber previews any point of the synchronized output before export. Export pipes raw RGBA frames to ffmpeg via stdin, muxing the original audio into the final MP4.
+The timeline scrubber previews any point of the synchronized output before export. Export renders each frame on the GPU, reads it back, and encodes it with the FFmpeg libraries linked into kaos-reactor: libswscale converts the frame to YUV, libavcodec encodes it to H.264 and the soundtrack to AAC (resampled by libswresample), and libavformat writes both to the MP4 file. No separate ffmpeg program is run.
 
 ---
 
@@ -84,8 +84,8 @@ Selecting an image or video under **IMAGES / VIDEO** in the right panel shows it
 
 **SHUFFLE → Enable shuffle** suspends the media timeline and jumps between the staged images and videos with the music: on each **Switch On** hit, or after a time without one. **Random** selects a random item; otherwise the items play in the order listed, looping.
 
-- **Sensitivity** — the smallest change in the music that triggers a jump (at 0, hits never trigger a jump).
-- **Min Time** — the longest time an item is shown without a hit (at 100, only hits cause a jump).
+- **Sensitivity** — how readily the music triggers a jump: a **Switch On** hit, or the **Switch Level** input (the Change level by default) rising past a threshold that higher values lower. At 0 the music never triggers a jump.
+- **Min Time** — the longest time an item is shown without a hit, from 0.01 to 8 seconds (at 100, only hits cause a jump).
 - **Start Offset** — where a video starts: at 100 anywhere in it, at 0 from its beginning. A video that reaches its end before the next jump moves on to the next item.
 - **Speed Rand** — a random playback speed for each clip, from 0.25× to 4×; **Speed Link** ties the speed to the loudness of the music.
 - **Glitch** — brief inserts of a random moment elsewhere in the same video; **Glitch Len** caps their length (40 ms to 1 s) and **Glitch Link** ties how often they occur to the loudness of the music.
@@ -98,30 +98,32 @@ All examples below are produced from the same photograph, shown here without eff
 
 <img src="doc/effects/original.jpg" width="320" alt="original">
 
-All effects are off by default, work in 2D and both 3D render modes, and are included in exports. Any combination is enabled with the checkboxes under **2D EFFECTS** in the right panel. The effects are arranged in two lists: **Warps**, which change the coordinates at which the picture is sampled, and **Color**, which change the sampled colours. Within each list the effects run from top to bottom; dragging an effect changes its position.
+All effects are off by default, work in 2D and both 3D render modes, and are included in exports. Any combination is enabled with the checkboxes under **2D EFFECTS** in the right panel. The effects are arranged in two lists: **Warps**, which change the coordinates at which the picture is sampled, and **Color**, which change the sampled colours. Within each list the effects run from top to bottom; dragging an effect changes its position. Trails is the exception: it always applies after the whole chain, wherever it is listed.
 
-Each enabled effect has two sliders:
+Each enabled effect has an **Intensity** slider and, except Trails, a **Feedback** slider, in addition to its own controls, its audio inputs and its Mask row. Each slider has an **Auto** checkbox, which opens an automation lane for it on the timeline.
 
 - **Intensity** — the strength of the effect's response to the audio.
-- **Feedback** — selects the input of the effect. At 0 the effect reads the output of the preceding effects in the chain; at 1 it reads the previous rendered frame; intermediate values blend the two. Above 0 the effect operates on its own output from earlier frames, so its result accumulates over time. UV warp effects with feedback zoom or distort the previous frame rather than the current picture, so the distortion compounds from frame to frame. Colour and texture effects with feedback apply to the previous frame's colours, which causes saturation, brightness, glows, and similar effects to accumulate over time.
+- **Feedback** — mixes the previous rendered frame into the effect. At 0 the effect uses only the current picture; at 1 only the previous frame; intermediate values blend the two. Above 0 the effect operates on its own output from earlier frames, so its result accumulates over time.
+  - **Warps** share one input: the picture is sampled once, as a blend of the current picture and the previous frame weighted by the highest Feedback among the enabled warps. Warps with feedback therefore distort the previous frame, and the distortion compounds from frame to frame.
+  - **Colour and texture effects** blend their input with the previous frame, so saturation, brightness, glows and similar effects accumulate over time. Bad TV, Hypnosis, Hypno Rings, Checker Tunnel, Pixel Melt and Edge Bleed blend their output with the previous frame instead.
 
-The **Trails** effect complements per-effect feedback: instead of changing the input of an effect, Trails blends the final rendered output with the previous frame using an audio-reactive decay, and the trails fade faster when the audio is louder. The decay limits accumulation and ties the decay rate of the feedback to the music. Trails and per-effect feedback can be combined freely.
+The **Trails** effect complements per-effect feedback: instead of changing the input of an effect, Trails blends the output of the whole effect chain with the previous frame using an audio-reactive decay, and the trails fade faster when the audio is louder. The decay limits accumulation and ties the decay rate of the feedback to the music. Trails and per-effect feedback can be combined freely.
 
 ### Audio bands
 
 **Levels, hits and accents.** Sixty times a second, kaos::reactor measures eight sources: five frequency bands (**Lows**, **Low-mids**, **Mids**, **High-mids**, **Highs**), the **Full** signal, its **Brightness** and its **Change**. Each source provides a continuously varying **level** and two kinds of events, **hits** and **accents**. In musical terms, Lows follows the kick drum and the bass, Mids the voice and most instruments, and Highs the cymbals and the high-frequency content; Full is the whole signal; Brightness rises when the spectral balance shifts toward high frequencies, independently of loudness; and Change rises at the onset of any new sound, including quiet ones, so its hits are frequent.
 
 - **Levels.** The level of a band is the energy of the song between the band's edges, from a 2048-point spectrum (the square root of the summed power, so that it follows loudness). The Full level is the loudness of the whole signal, Brightness is the spectral centroid (the amplitude-weighted mean frequency), and Change is the spectral flux (the increase of the spectrum since the previous frame). Each source is then normalized by its maximum over the song, so every level runs from 0 to 1. A level is therefore relative to the same source over the song, not to the other bands: a quiet hi-hat track still reaches 1 in Highs at its loudest point.
-- **Hits.** For each band, the song is band-pass filtered between the band's edges and an envelope follower tracks it (2 ms attack, 50 ms release). The **rise** is the increase of the envelope, in log level, over the last 1/30 second. A hit is a peak of the rise that is at least the **Hit level** share of the strongest rise within two thirds of a second around it, comes at least the **Hit gap** after the previous hit, and occurs while the band is not silent (above 3% of its loudest). Brightness and Change find their hits from the rise of their own level. Each hit also has a **strength**, relative to the source's typical strong hit (the 90th percentile), which some effects use to scale their response.
-- **Accents.** An accent is a rise far above the rises around it (more than 1.5 standard deviations above their mean within a third of a second, plus a margin), at least a quarter of a second after the last accent: typically the return of a band after a pause, or the first hit of a drop. Accents have no settings.
+- **Hits.** For each band, the song is band-pass filtered between the band's edges and an envelope follower tracks it (2 ms attack, 50 ms release). The **rise** is the increase of the envelope, in log level, over the last 1/30 second. A hit is a peak of the rise (the largest within two frames either side) that is at least the **Hit level** share of the strongest rise within 0.66 seconds either side of it and at least 0.06 in log level, comes at least the **Hit gap** after the previous hit, and occurs while the band is not silent (above 3% of its loudest). Brightness and Change find their hits from the rise of their own level. Each hit also has a **strength**, relative to the source's typical strong hit (the 90th percentile), which some effects use to scale their response.
+- **Accents.** An accent is a rise far above the rises around it (more than 1.5 standard deviations above their mean within 0.33 seconds either side, plus a margin, while the band is above 1% of its loudest), at least a quarter of a second after the last accent: typically the return of a band after a pause, or the first hit of a drop. Accents have no settings.
 
 **Audio Bands settings.** **Edit → Preferences → Audio Bands** contains a table with one row per source:
 
 | Column | Range | Description |
 |---|---|---|
-| **From** | 10–22000 Hz | The lower edge of a band, which is also the upper edge of the band below it. **Top of Highs**, under the table, is the upper edge of Highs. The edges always stay in order, at least 10 Hz apart. Full covers the whole range from the lower edge of Lows to the top of Highs; Brightness and Change have no edges. |
+| **From** | 10–22000 Hz | The lower edge of a band, which is also the upper edge of the band below it. **Top of Highs**, under the table, is the upper edge of Highs. The edges always stay in order, at least 10 Hz apart. Full hits are detected over the whole range from the lower edge of Lows to the top of Highs, while the Full level is the loudness of the unfiltered signal; Brightness and Change have no edges. |
 | **Hit gap** | 10–2000 ms | The shortest time between two hits of the source. A longer gap suppresses hits that follow too closely, for example the second stroke of a flam or a fast hi-hat pattern. |
-| **Hit level** | 5–100% | The minimum rise, as a share of the strongest rise within two thirds of a second, that counts as a hit. Lower values detect more hits, including quiet notes; higher values retain only the strongest. |
+| **Hit level** | 5–100% | The minimum rise, as a share of the strongest rise within 0.66 seconds either side, that counts as a hit. Lower values detect more hits, including quiet notes; higher values retain only the strongest. |
 
 The defaults are:
 
@@ -146,15 +148,15 @@ The settings belong to the open project and are saved with it. After an edit, th
 - An effect that reacts too often requires a higher **Hit level**; an effect that misses quiet passages requires a lower one.
 - In dense music such as metal, Full hits occur at irregular positions; Lows or Low-mids hits follow the drums more closely.
 
-**Rotation and flow speed.** Under the table, **Pace** (the Full level by default) and **Push** (Full hits) select the sources that accelerate every rotation and flow: Hypnosis, Hypno Rings, the tunnels, mask flow, the gradient cycle and layer spin. As with effect inputs, either can be assigned another source.
+**Rotation and flow speed.** Under the table, **Pace** (the Full level by default) and **Push** (Full hits) select the sources that accelerate every rotation and flow: Hypnosis, Hypno Rings, Checker Tunnel, Pixel Melt, Edge Bleed, Depth Parallax, mask flow, the gradient cycle and layer spin. As with effect inputs, either can be assigned another source.
 
-**Audio inputs.** Every effect lists its audio inputs under **Audio** in its panel: for each, a **source**, its **Level**, **Hit** or **Accent**, and an amount (0–200%). A Level input supplies the level multiplied by the amount. A Hit or Accent input supplies a pulse of the amount that decays after each event (with a time constant of about 0.12 s for most inputs, or the effect's own **Hit Decay** or **Pulse Decay** slider in Bad TV, Hypnosis, Hypno Rings and Checker Tunnel), or a flash on the event's frame only, depending on the input; selecting Level for a pulse input makes the pulse follow the level instead. Event inputs (Datamosh's Trigger, Strip Offset's Step, Pixel Sort's Break, the HUD's Count, ...) take hits or accents only, and can be **Off**.
+**Audio inputs.** Every effect lists its audio inputs under **Audio** in its panel: for each, a **source**, its **Level**, **Hit** or **Accent**, and an amount (0–200%); event inputs have no amount. A Level input supplies the level multiplied by the amount. A Hit or Accent input supplies a pulse of the amount that decays after each event (with a time constant of about 0.12 s for most inputs, or the effect's own **Hit Decay** or **Pulse Decay** slider in Bad TV, Hypnosis, Hypno Rings and Checker Tunnel), or a flash on the event's frame only, depending on the input; selecting Level for a pulse input makes the pulse follow the level instead. Event inputs (Datamosh's Start on, Strip Offset's Step, Pixel Sort's Break, the HUD's Count, ...) take hits or accents only, and can be **Off**.
 
 The tables below name the default audio input of each effect; each can be changed in the effect's **Audio** rows.
 
 ### UV warp effects
 
-These effects distort the sampling coordinates before the image is read. The **Warp Scale** slider at the top of the effects panel is a global frequency multiplier that applies to Wave Warp, Displacement Warp, Perlin Warp, and Polar Warp simultaneously; higher values produce finer distortion.
+These effects distort the sampling coordinates before the image is read. The **Warp Scale** slider at the top of the effects panel is a global frequency multiplier (0.1× to 4×) that applies to Wave Warp, Displacement Warp and Perlin Warp simultaneously; higher values produce finer distortion.
 
 | Example | Effect | Description |
 |---|---|---|
@@ -171,7 +173,7 @@ These effects distort the sampling coordinates before the image is read. The **W
 | <img src="doc/effects/shatter.jpg" width="200" alt="shatter"> | **Shatter** | Cuts the frame into a grid of shards (more shards at higher Intensity) that separate gradually with the Full level and abruptly on hits |
 | <img src="doc/effects/mirror.jpg" width="200" alt="mirror"> | **Mirror** | Reflects the picture across an axis through the centre; the axis turns with Brightness, and each hit blends the reflection in further |
 | <img src="doc/effects/tunnel.jpg" width="200" alt="tunnel"> | **Tunnel** | Zooms toward the centre with the Full level, advances abruptly on hits, and turns with Brightness |
-| <img src="doc/effects/strip-offset.jpg" width="200" alt="strip offset"> | **Strip Offset** | Cuts the frame into horizontal or vertical strips (**Strips**: 4 to 64); on each hit some strips shift sideways, farther with louder lows (**React**) |
+| <img src="doc/effects/strip-offset.jpg" width="200" alt="strip offset"> | **Strip Offset** | Cuts the frame into horizontal or vertical strips (**Strips**: 4 to 64); the strips are offset by Intensity, and on each hit some strips shift sideways; **React** scales the response to the hits and to the Lows level |
 | <img src="doc/effects/depth-parallax.jpg" width="200" alt="depth parallax"> | **Depth Parallax** | A 2.5D camera move over the depth ([Depth effects](#depth-effects)) |
 
 **Fractal warps** displace the picture along the shape of a fractal, so that its outline appears in the image. Each has **Intensity** (how far the picture is displaced), **Feedback** and **Scale** (how much of the fractal fills the frame).
@@ -192,10 +194,10 @@ These effects distort the sampling coordinates before the image is read. The **W
 | <img src="doc/effects/posterize.jpg" width="200" alt="posterize"> | **Posterize** | Quantizes colours to fewer levels as Change rises |
 | <img src="doc/effects/solarize.jpg" width="200" alt="solarize"> | **Solarize** | Inverts pixels above a brightness threshold that the Full level lowers (Sabattier effect) |
 | <img src="doc/effects/duotone.jpg" width="200" alt="duotone"> | **Duotone** | Remaps the image to two complementary hues turned by Brightness, so the palette shifts with the frequency content |
-| <img src="doc/effects/channel-swap.jpg" width="200" alt="channel swap"> | **Channel Swap** | Rotates R→G→B colour channels on Full and Change hits |
+| <img src="doc/effects/channel-swap.jpg" width="200" alt="channel swap"> | **Channel Swap** | Rotates R→G→B colour channels on Full and Change hits, and partially with the Full level |
 | <img src="doc/effects/invert.jpg" width="200" alt="invert"> | **Invert** | Inverts the colours; **Intensity** mixes the inverted picture in |
 | <img src="doc/effects/greyscale.jpg" width="200" alt="greyscale"> | **Greyscale** | Removes the colour; **Contrast** flattens (below 100) or strengthens (above 100) the grey tones |
-| <img src="doc/effects/hypnosis.jpg" width="200" alt="hypnosis"> | **Hypnosis** | A spiral of **Arms**, wound as tightly as **Twist**, rotates over the picture and swirls it; the spiral's contrast rises on each Full hit and its size follows the Lows level. **Bands** sets how dark the spiral is |
+| <img src="doc/effects/hypnosis.jpg" width="200" alt="hypnosis"> | **Hypnosis** | A spiral of **Arms**, wound as tightly as **Twist**, rotates over the picture and swirls it; the spiral's contrast rises on each Full hit, and the Lows level zooms the swirled picture slightly. **Bands** sets how dark the spiral is |
 | <img src="doc/effects/hypno-rings.jpg" width="200" alt="hypno rings"> | **Hypno Rings** | Concentric **Rings**, each turning about its own off-centre axis (**Offset**), intersect as they turn; **Drift** moves the centre over time and **Seed** selects other axes. Full hits expand the rings. **Bands** sets how dark they are |
 | <img src="doc/effects/checker-tunnel.jpg" width="200" alt="checker tunnel"> | **Checker Tunnel** | A checkerboard tunnel moves toward the viewer: **Segments** checks around it, **Depth** rows along it, **Twist** spirals them, **Curve** bends the tunnel and **Fog** darkens its far end. The walls bulge outward on Full hits and expand and contract with the Lows level. **Checks** sets how dark the checks are |
 
@@ -206,7 +208,7 @@ Hypnosis, Hypno Rings and Checker Tunnel also have a **Speed** that the music in
 | Example | Effect | Description |
 |---|---|---|
 | <img src="doc/effects/glow.jpg" width="200" alt="glow"> | **Glow** | Multi-sample bloom driven by the Full level |
-| <img src="doc/effects/edge-glow.jpg" width="200" alt="edge glow"> | **Edge Glow** | Sobel edge detection; edges widen and brighten with the lows and hits |
+| <img src="doc/effects/edge-glow.jpg" width="200" alt="edge glow"> | **Edge Glow** | Edge detection from the brightness gradient; edges widen and brighten with the lows and hits |
 | <img src="doc/effects/emboss.jpg" width="200" alt="emboss"> | **Emboss** | Directional relief highlight driven by highs; angle rotates slowly over time |
 | <img src="doc/effects/erode-dilate.jpg" width="200" alt="erode dilate"> | **Erode / Dilate** | Morphological operation: loud audio dilates (grows) bright regions, quiet audio erodes (shrinks) them |
 | <img src="doc/effects/scanlines.jpg" width="200" alt="scanlines"> | **Scanlines** | Horizontal darkening bands whose darkness follows the lows |
@@ -218,12 +220,12 @@ Hypnosis, Hypno Rings and Checker Tunnel also have a **Speed** that the music in
 | <img src="doc/effects/edge-bleed.jpg" width="200" alt="edge bleed"> | **Edge Bleed** | Edges in the image streak downward; the streaks extend faster with loudness and hits |
 | <img src="doc/effects/depth-fog.jpg" width="200" alt="depth fog"> | **Depth Fog** | Fog that thickens with distance ([Depth effects](#depth-effects)) |
 | <img src="doc/effects/bad-tv.jpg" width="200" alt="bad tv"> | **Bad TV** | Analogue television interference: rolling, tearing lines, snow and colour bleed. **Reactivity** sets how far the Full level drives it (0 constant), **Hit** how much the signal degrades on each Full hit, and **Hit Decay** how long the picture takes to recover |
-| <img src="doc/effects/voronoi.jpg" width="200" alt="voronoi"> | **Voronoi** | Breaks the picture into a mosaic of cells, each filled with the colour at its seed. **Density** sets the number of cells, **Edge** the darkness of the borders between them, and **Motion** how fast the seeds drift and how strongly the music moves them. **Points** places the seeds at random or on features of the picture (**Image (raw)**, or **Image (composite)** for the picture with the effects before it) |
+| <img src="doc/effects/voronoi.jpg" width="200" alt="voronoi"> | **Voronoi** | Breaks the picture into a mosaic of cells, each filled with the colour at its seed. **Density** sets the number of cells, **Edge** the darkness of the borders between them, and **Motion** how fast the seeds drift and how strongly the music moves them. **Points** places the seeds at random or on features of the picture (**Image (raw)**, or **Image (composite)** for the previous output frame, with every effect applied) |
 | <img src="doc/effects/trails.jpg" width="200" alt="trails"> | **Trails** | Blends each frame with the one before, so that moving parts leave trails; the trails decay faster in loud passages ([Effects](#effects)) |
 
-> **Note:** Glitch and Chroma Split share one texture sampling step. When both are enabled, Glitch takes priority because it includes its own channel split.
+> **Note:** Glitch and Chroma Split read the picture themselves instead of the output of the colour effects above them, so each applies only when no enabled colour effect is above it in the Color list. When both are enabled, only the higher of the two applies.
 
-The following effects have too many controls for a table row. Each appears in the Color list and can be dragged into the Warps list. Each applies to everything above it in its list, so its position determines its input.
+The following effects have too many controls for a table row. They start at the end of the Color list, in the order listed here (Depth of Field before Stained Glass), and each can be dragged into the Warps list. Each applies to everything above it in its list, so its position determines its input.
 
 ### Watercolor
 
@@ -248,7 +250,7 @@ Renders the picture as a video stream without keyframes. Every frame is coded th
 - **Trigger** — **Start on** selects the hits that start a mosh, from any band (Lows or Low-mids hits suit dense music such as metal, where Full hits are irregular and Change hits occur in almost every frame). **Probability** is the chance that a hit starts a mosh; a new mosh does not start until the previous one ends. **Also start on** adds further hit sources. **Mosh between clips** replaces the cut between clips on the timeline (or at a shuffle jump) with a mosh; with Start on set to Off, only these moshes occur. **Refresh** restores the clean picture immediately.
 - **Duration** — **Seconds** or **Beats**. In seconds, louder hits last longer, and **Loud parts extend it** prolongs the mosh through loud passages such as a build or a drop. In beats, it lasts for a number of **Beats from** hits, and **End on downbeat** extends it to the first beat of the next bar. **Loudness sets size** sets how much the loudness at the hit makes the mosh longer, stronger and blockier.
 - **Smear** — **Style**: **Melt into next picture** (the old picture is displaced by the new motion and blends into the new picture), **Bloom** (the motion of one frame is repeated, so the displacement accumulates) or **Both** (each mosh uses one of the two; with Also start on, those hits use Bloom and the others Melt into next picture). **Smear strength** sets how far the picture is displaced, **Block size** the size of its blocks, **Bleed-through** how much of the new picture shows through, **Fresh blocks** how often individual blocks of the new picture appear, **Compression** how blocky and blurred the colour becomes, and **Drift** adds motion driven by the music, so that still pictures are also displaced.
-- **Accents** — while a mosh runs, each **Motion Surge** hit (Full hits by default) abruptly changes the direction of the smear, each **Slam** (Lows accents by default, such as the return of the band after a pause) applies the strongest displacement, and each **Block Jitter** hit (Change hits by default) displaces the blocks. The sliders set the strength of each response.
+- **Accents** — while a mosh runs, each **Surge on** hit (Full hits by default) abruptly changes the direction of the smear, each **Slam on** event (Lows accents by default, such as the return of the band after a pause) applies the strongest displacement, and each **Jitter on** hit (Change hits by default) displaces the blocks. The **Motion Surge** slider sets the strength of the surges and slams, and **Block Jitter** that of the jitter.
 - **Recovery** — **Return** sets how the clean picture is restored (and how the next clip appears): **Snap** (all at once, the default), **Melt** (in blobs, colour first), **Pull Apart** (opened outward from a point), **Wipe** (a wipe across a growing smear), **Blocks** (block by block), **Glitch** (a burst of scrambled blocks) or **Random**. **Return time** is the fraction of the mosh spent on the return.
 
 ### Pixel Sort
@@ -258,7 +260,7 @@ Renders the picture as a video stream without keyframes. Every frame is coded th
 Sorts runs of pixels along every row or column, forming smooth gradients while the rest of the picture is unchanged. It applies to everything above it in its list. It requires compute shaders; without them the picture passes through unsorted.
 
 - **Along** — rows or columns.
-- **Sort By** — brightness, hue, saturation or Model Depth. Only runs of pixels whose value lies between **Low** and **High** are sorted.
+- **Sort By** — brightness, hue, saturation or depth (**Depth**, from the Model Depth map). Only runs of pixels whose value lies between **Low** and **High** are sorted.
 - **Order** — ascending or descending.
 - **Length** — the longest run, as a share of the line; longer runs are broken at random.
 - **Music** — how far the Lows level and hits widen the range and lengthen the runs; each hit also places new random breaks in the runs.
@@ -273,22 +275,23 @@ Shows each part of the picture with a different time delay, so moving content is
 - **Delay By** — which parts are delayed: **Rows** (the top shows the current frame and the bottom the frame **Delay** earlier, up to one second), **Columns**, **Radial** (the centre is current), **Brightness** (bright parts are delayed), **Waves** (moving bands; **Waves** sets their number) or **Depth** (distant parts are delayed, from the Model Depth map).
 - **Direction** — reverses which end shows the current frame.
 - **Music** — how much the Lows level and hits deepen the delay.
+- **Amount** — how much of the delayed picture is mixed in.
 
 ### Stained Glass
 
 <img src="doc/effects/stained-glass.jpg" width="320" alt="stained glass">
 
-Renders the picture as a backlit window. A light behind the picture passes through its light areas and is blocked by its dark areas, which act as leading, and the coloured beams continue into smoke in front of the picture. It applies to everything above it in its list. Effects below it change the lit picture, the beams and the smoke; in the Warps list, the warps below it bend the beams. Its initial position is at the end of the Color list. Results are best with pictures of strong contrast; Voronoi with a high **Edge** value adds dark borders that resemble leading to any picture.
+Renders the picture as a backlit window. A light behind the picture passes through its light areas and is blocked by its dark areas, which act as leading, and the coloured beams continue into smoke in front of the picture. It applies to everything above it in its list. Effects below it change the lit picture, the beams and the smoke; in the Warps list, the warps below it bend the beams. Results are best with pictures of strong contrast; Voronoi with a high **Edge** value adds dark borders that resemble leading to any picture.
 
-- **Light** — directional (parallel rays) or spot, with its position, pan, tilt, cone, softness, colour and brightness. **Music** sets how far the loudness and hits drive the brightness.
+- **Light** — **Type** directional (parallel rays) or spot, with its position, distance, pan, tilt, cone, softness, colour and brightness. **Music** sets how far the loudness and hits drive the brightness.
 - **Glass** — **Threshold** is the minimum lightness of an area that transmits light, **Tint** how strongly the picture colours the beams, and **Backlight** how much the picture is lit only from behind.
-- **Smoke** — a simulated gas: hot smoke enters below the frame, rises, curls, cools and dissipates, and casts shadows along the beams. Its colour, density, rise, turbulence, fade and wind can be set, plus an even **Haze**. **Music** sets how strongly the Lows level, the loudness, the Highs level and hits move the smoke.
+- **Smoke** — a simulated gas: hot smoke enters below the frame, rises, curls, cools and dissipates, and casts shadows along the beams. Its colour, density, rise, turbulence, fade, wind and **Ambient** light can be set, plus an even **Haze**; **Detail** sets the resolution of the simulation. **Music** sets how strongly the Lows level, the loudness, the High-mids level and hits move the smoke.
 
 ### Amp Shake
 
 <img src="doc/effects/amp-shake.jpg" width="320" alt="amp shake">
 
-Simulates a camera shaken by the music: the picture displaces with the song's low-frequency waveform, not with a level or hits. The picture is exposed row by row from the top, so a low note bends it into waves instead of only translating it, and each row is blurred along its path. It applies to everything above it in its list. Its initial position is at the end of the Color list, and it requires a loaded song.
+Simulates a camera shaken by the music: the picture displaces with the song's low-frequency waveform, not with a level or hits. The picture is exposed row by row from the top, so a low note bends it into waves instead of only translating it, and each row is blurred along its path. It applies to everything above it in its list. It requires a loaded song.
 
 - **Intensity** — the displacement produced by the loudest notes.
 - **Ripple** — 0 moves the picture as a rigid whole; higher values bend it into more waves of shorter wavelength.
@@ -303,7 +306,8 @@ Simulates a camera shaken by the music: the picture displaces with the song's lo
 A lens blur that grows with the distance from the focus depth, read from the Model Depth map (or Luma Depth; see [Depth effects](#depth-effects)). The blur gathers only the contributions that can reach each pixel, so a sharp foreground keeps its edges against a blurred background, and a blurred foreground spreads over the content behind it. It applies to everything above it in its list.
 
 - **Focus** — the depth in focus. **Pick Focus**, followed by a click on the picture, sets the focus to the depth under the pointer.
-- **Blur** — the aperture, up to 3.5% of the frame height.
+- **Depth** — **Model Depth** or **Luma Depth**.
+- **Blur** — the aperture, up to 3.5% of the frame height (twice that on the side raised by **Near / Far**).
 - **Near / Far** — increase the blur on one side of the focus relative to the other.
 - **Rack** — moves the focus to **Rack To** on each hit, by the amount set by **Music**.
 
@@ -332,22 +336,22 @@ Each mask has a **Shape**:
 - **Luma Key** — the parts of the picture between **Luma Low** and **Luma High** (the sky, the fog, a light source); hits widen the key range.
 - **Luma Depth** — a pseudo-depth for scenes where haze grows with distance (fog, mist, aerial perspective): the brightness smoothed over a wide area (**Softness** widens it), near at **Luma Low** and far at **Luma High**; **Invert** for dark distances. Keying on it restricts an effect to the distance or to the foreground, and as the **Gradient Map** source it colours by depth (**Spread** changes the curve of the ramp). It is an estimate from brightness, not measured depth: a bright object close to the camera is treated as distant.
 - **Model Depth** — depth from the Depth Anything V2 Small model, computed once per clip ([Model Depth](#model-depth)), near at **Luma Low** and far at **Luma High**; **Softness** feathers it. Unlike Luma Depth, it separates a near object, such as a tree trunk, from the fog behind it, and as the **Gradient Map** source it colours by depth. On a clip whose depth has not been computed the mask is empty, and the status bar shows a message.
-- **Image Edges** — the regions near edges in the picture, **Width** wide.
+- **Image Edges** — the edges in the picture; **Width** sets how strong an edge must be.
 - **Frame Edge** — a band around the border of the frame.
 
 **Softness** feathers the edge, and **React** sets how strongly the lows enlarge the shape and how strongly hits enlarge it briefly. **Show** draws one mask over the dimmed picture during setup, or **All** masks at once, each in its own tint (Mask 1 pink, Mask 2 cyan, Mask 3 amber) with a line along its edge.
 
-Every colour effect and warp has a **Mask** row: **Mask** picks the mask it applies inside (**Invert** for outside), **Blend** how it combines with the picture under it (**Normal**, **Screen**, **Add**, **Multiply**, **Difference**, **Overlay**, **Soft Light**) and **Opacity** how much of it shows. Invert with a soft mask produces an inversion with a gradual edge; a masked warp bends only the inside of the mask. Watercolor, Datamosh, Pixel Sort, Slit-Scan, Stained Glass, Amp Shake and Depth of Field have the same row: the effect's result is blended through the mask over its input picture, so with a Model Depth mask Pixel Sort can sort only the background. **3D Effects → Scene over the picture** is the row for the whole 3D scene (objects, splats, particles, branches and fluid together), blended over the picture behind it.
+Every colour effect and warp except Trails has a **Mask** row: **Mask** picks the mask it applies inside (**Invert** for outside), **Blend** how it combines with the picture under it (**Normal**, **Screen**, **Add**, **Multiply**, **Difference**, **Overlay**, **Soft Light**) and **Opacity** how much of it shows. Warps have no **Blend**. Invert with a soft mask produces an inversion with a gradual edge; a masked warp bends only the inside of the mask. Watercolor, Datamosh, Pixel Sort, Slit-Scan, Stained Glass, Amp Shake and Depth of Field have the same row (Amp Shake without **Blend**): the effect's result is blended through the mask over its input picture, so with a Model Depth mask Pixel Sort can sort only the background. **3D Effects → Scene over the picture** is the row for the whole 3D scene (objects, splats, particles, branches and fluid together), blended over the picture behind it.
 
 | Example | Effect | Description |
 |---|---|---|
-| <img src="doc/effects/gradient-map.jpg" width="200" alt="gradient map"> | **Gradient Map** | Recolours the picture through a gradient of up to eight stops: a preset (**Heat Map**, **Infrared**, **Ember**, **Ice**, **Toxic**, **Dusk**) or **Stops** typed as `#rrggbb@position`, comma separated. **Source** selects the position along the gradient by brightness or by distance from a mask edge (**Spread** sets the reach, **Luma** how much the picture's brightness modulates the position). **Cycle** shifts the colours along the gradient with the music; **React** sets how far hits shift them. Duotone is unchanged. |
+| <img src="doc/effects/gradient-map.jpg" width="200" alt="gradient map"> | **Gradient Map** | Recolours the picture through a gradient of up to eight stops: a **Gradient** preset (**Heat Map**, **Infrared**, **Ember**, **Ice**, **Toxic**, **Dusk**) or **Custom**, with **Stops** typed as `#rrggbb@position`, comma separated. **Source** selects the position along the gradient by brightness (**Luminance**) or by distance from the edge of a mask (**Mask 1 Edge** to **Mask 3 Edge**) (**Spread** sets the reach, **Luma** how much the picture's brightness modulates the position). **Cycle** shifts the colours along the gradient with the music; **React** sets how far hits shift them. Duotone is unchanged. |
 | <img src="doc/effects/lut.jpg" width="200" alt="lut"> | **LUT** | Grades the colours through a lookup table, loaded from a `.cube` file or matched to a reference picture ([LUT](#lut)) |
-| <img src="doc/effects/mask-glow.jpg" width="200" alt="mask glow"> | **Mask Glow** | A halo around a mask's edge with a thin chromatic, iridescent rim: **Glow**, **Glow Reach**, **Fringe**, **Glow Hue** and **Glow Sat** in the mask's settings. The lows and hits enlarge it by the mask's **React**. |
+| <img src="doc/effects/mask-glow.jpg" width="200" alt="mask glow"> | **Mask Glow** | A halo around the edge of the selected **Mask** with a thin chromatic, iridescent rim: **Glow**, **Glow Reach**, **Fringe**, **Glow Hue** and **Glow Sat** in the mask's settings. The lows and hits enlarge it by the mask's **React**. |
 
 ### LUT
 
-A LUT (lookup table) is a colour grade stored as a table: for every input colour it gives the output colour. kaos::reactor uses a 3D LUT, a cube of 33 × 33 × 33 entries indexed by red, green and blue, and blends between the entries for the colours in between. Any grade that changes colours independently of where they are in the frame (a film look, teal-and-orange, a bleach bypass, a faded print) can be stored this way and applied to any picture in one step.
+A LUT (lookup table) is a colour grade stored as a table: for every input colour it gives the output colour. kaos::reactor uses a 3D LUT, a cube of entries indexed by red, green and blue (33 × 33 × 33 for a table matched to a reference picture; a loaded `.cube` file keeps its own size, up to 128), and blends between the entries for the colours in between. Any grade that changes colours independently of where they are in the frame (a film look, teal-and-orange, a bleach bypass, a faded print) can be stored this way and applied to any picture in one step.
 
 <img src="doc/effects/lut.jpg" width="320" alt="lut">
 
@@ -387,9 +391,9 @@ Model Depth estimates how far away each part of the picture is with [Depth Anyth
 
 1. **Depth → Download Depth Model** shows the model's licence (Apache-2.0) and downloads it (99 MB) into `~/.cache/kaos-reactor/models/depth-anything-v2-small.onnx` (on Windows `%LOCALAPPDATA%\kaos-reactor\cache\models\`). The file is the onnx-community export of the official weights, pinned to [revision 4472b73](https://huggingface.co/onnx-community/depth-anything-v2-small/tree/4472b7362082ad9968fee890ca0f1e5aca36b93d), and is checked against its sha256 (`afb6a5c2…1a0df10c`). On a machine without network access, download [`onnx/model.onnx`](https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model.onnx) elsewhere and pick it with **Depth → Use a Downloaded Depth Model**. Only the Small model is accepted: Depth Anything V2 Base, Large and Giant are licensed CC-BY-NC-4.0 (non-commercial) and are refused.
 2. **Depth → Compute Model Depth** computes the depth of every clip on the media timeline that has none yet, in the background. While it runs, its window shows the model and the size it sees, the ONNX Runtime version and the device (the GPU by name, or the CPU and its threads, and why not the GPU), each step as it occurs (loading ONNX Runtime and the model, warming up), and the current clip and frame with the remaining time; **Cancel** stops it. When it finishes, the same window summarizes what was computed: the clips, frames and model runs, the total time and the time per frame, the model and the device it ran on, the size of the depth maps, the folder they were saved in, and any clip that failed. **Model runs** sets how often the model runs (every frame, or 15, 10 or 5 times a second; the frames between are blended from the depth either side), **Detail** the size the model sees (364, 518 or 756 pixels on the shorter side; 518 is what it was trained at), and **Smoothing** how much each depth map is blended with the one before, which takes out the frame-to-frame flicker of a single-picture model. The settings are saved in the project.
-3. Pick **Model Depth** as a mask's **Shape**, turn on a [depth effect](#depth-effects), or pick **Depth** as Pixel Sort's **Sort By** or Slit-Scan's **Delay By**. Without a computed depth map these show **Compute Model Depth first** in their panel and have no effect (the depth effects can use **Luma Depth**, the picture's smoothed brightness, instead).
+3. Pick **Model Depth** as a mask's **Shape**, turn on a [depth effect](#depth-effects), or pick **Depth** as Pixel Sort's **Sort By** or Slit-Scan's **Delay By**. Without a computed depth map these have no effect, and the depth effects, Pixel Sort and Slit-Scan show **Compute Model Depth first** in their panel (the depth effects can use **Luma Depth**, the picture's smoothed brightness, instead).
 
-The depth of each clip is a lossless grey video (white far) in `~/.cache/kaos-reactor/depth/`, named after the clip, about 3 MB per second of video. A change to the clip file or a setting causes the depth to be computed again.
+The depth of each clip is stored in `~/.cache/kaos-reactor/depth/`, named after the clip, with white far: a lossless grey video for a video clip (about 3 MB per second), a PNG for an image. A change to the clip file or a setting causes the depth to be computed again.
 
 Times on the 12 s, 854×480 fog forest test clip (360 frames), Normal detail:
 
@@ -413,14 +417,14 @@ Depth Fog and Depth Parallax read the Model Depth map (or, with **Depth: Luma De
 
 ### GPU depth (optional)
 
-kaos-reactor comes with the CPU-only ONNX Runtime. When a GPU-enabled ONNX Runtime and NVIDIA's CUDA libraries are installed, it uses the GPU instead, about 8× faster, without a rebuild; kaos-reactor must be restarted after the installation. It searches, in this order, for
+kaos-reactor comes with the CPU-only ONNX Runtime. When a GPU-enabled ONNX Runtime and NVIDIA's CUDA libraries are installed, it uses the GPU instead, about 8× faster, without a rebuild; kaos-reactor must be restarted after the installation. It searches these locations in this order, except that after the first, every library with GPU support is tried before any CPU-only one:
 
 1. the location set in **Depth → ONNX Runtime** (a directory holding the library, or an unpacked release);
 2. an ONNX Runtime GPU release unpacked in `~/.local/share/kaos-reactor/onnxruntime-gpu/` (on Windows `%LOCALAPPDATA%\kaos-reactor\onnxruntime-gpu\`);
 3. the system's ONNX Runtime (`/usr/lib/libonnxruntime.so.1` and the like);
 4. the CPU-only ONNX Runtime it comes with.
 
-It then attempts CUDA (and on Windows DirectML), and falls back to the CPU on failure. The window shown when Compute Model Depth finishes, and the status bar, report which was used; **Depth → ONNX Runtime** shows which library was loaded. When run from a terminal, kaos-reactor also prints a line such as
+It then attempts CUDA (and on Windows DirectML), and falls back to the CPU on failure. The window shown when Compute Model Depth finishes reports which was used; **Depth → ONNX Runtime** shows which library was loaded. When run from a terminal, kaos-reactor also prints a line such as
 
 ```
 Model Depth runs on CUDA (ONNX Runtime 1.32.0 from /home/me/.local/share/kaos-reactor/onnxruntime-gpu/onnxruntime-linux-x64-gpu_cuda13-1.32.0/lib/libonnxruntime.so.1, user GPU directory)
@@ -478,7 +482,7 @@ The same works on any distribution, without root: NVIDIA's redistributable archi
 
 **Windows, DirectML** (any DirectX 12 GPU, including AMD and Intel). Microsoft publishes the DirectML build of ONNX Runtime as NuGet packages, which are zip files: from [Microsoft.ML.OnnxRuntime.DirectML 1.24.4](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML/1.24.4) take `runtimes\win-x64\native\onnxruntime.dll`, and from [Microsoft.AI.DirectML 1.15.4](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4) take `bin\x64-win\DirectML.dll`, and put both in `%LOCALAPPDATA%\kaos-reactor\onnxruntime-gpu\`. The Windows paths have not been tested yet.
 
-**Building from source.** `meson setup builddir` uses the system's ONNX Runtime headers if present, and otherwise downloads Microsoft's CPU-only release (pinned, with its sha256) and installs its library with kaos-reactor. For development, `-Ddepth_gpu=cuda` also downloads Microsoft's CUDA 13 release as a meson subproject and looks there first; it is never installed or packaged, and it still needs the CUDA and cuDNN libraries above. Release packages are built with `-Ddepth_gpu=none`, and their packaging step fails if any CUDA, cuDNN, TensorRT, DirectML or ONNX Runtime GPU provider library is in the package.
+**Building from source.** `meson setup builddir` uses the system's ONNX Runtime headers if present, and otherwise downloads Microsoft's CPU-only release (pinned, with its sha256) and installs its library with kaos-reactor. For development on Linux, `-Ddepth_gpu=cuda` also downloads Microsoft's CUDA 13 release as a meson subproject and looks there before every location except the one set in **Depth → ONNX Runtime**; it is never installed or packaged, and it still needs the CUDA and cuDNN libraries above. Release packages are built with `-Ddepth_gpu=none`, and their packaging step fails if any CUDA, cuDNN, TensorRT, DirectML or ONNX Runtime GPU provider library is in the package.
 
 ### HUD
 
@@ -487,21 +491,21 @@ A heads-up display drawn over the finished picture, after every effect, and incl
 <img src="doc/effects/hud.jpg" width="320" alt="hud">
 
 - **Text** — the text block edited in the panel, typed out line by line (**Typing**); after the last line it pauses and starts again.
-- **C++ code** — kaos-reactor's own source code, scrolled line by line: passages of 18 to 60 lines from its files, each after a comment naming the file and line, with the indentation preserved and keywords, literals and comments distinguished by the HUD's colours. The sources are embedded in the program when it is built, so installed copies show them too.
+- **C++ code** — kaos-reactor's own source code, scrolled line by line: passages of up to 60 lines (at least 18, unless the file is shorter) from its files, each after a comment naming the file and line, with the indentation preserved and keywords, literals and comments distinguished by the HUD's colours. The sources are embedded in the program when it is built, so installed copies show them too.
 - **Alien glyphs** — an invented script, scrolled line by line: an alphabet of 40 to 80 glyphs drawn from strokes on a small grid at one stroke weight on one baseline, words of one to eight glyphs from a lexicon in which some words and some glyphs come back far more often than others, sentence marks, lines of varied length and paragraphs. It reproduces no existing script or font.
 
 For code and glyphs **Seed** picks the passages, or the alphabet and its words; the same seed gives the same text in the preview and in every export. Both are typed continuously at the **Typing** speed, and each hit adds a burst of characters set by **Music**. The choice and the seed are saved with the project; projects without them show the text block.
 
-**Readouts** adds a time code, bars for the loudness and the low, mid and high bands, and the hit count. **Marks** draws "+" marks in the corners, or a grid of them (**Grid**); **Frame** draws corner brackets; **Lines** draws rules beside and under the text. **Flicker** sets how often the HUD dims or disappears for a frame, and **Music** how strongly hits brighten it and displace lines of text sideways. **Text Size**, **Text X/Y** and **Opacity** set its size, position and opacity. The text is set in Liberation Mono, bundled under the SIL Open Font License (`third_party/fonts`).
+**Readouts** adds a time code, bars for the five bands and the Full level, and the hit count. **Marks** draws "+" marks in the corners, or a grid of them (**Grid**); **Frame** draws corner brackets; **Lines** draws rules beside and under the text. **Flicker** sets how often the HUD dims or disappears for a frame, and **Music** how strongly hits brighten it and displace lines of text sideways. **Text Size**, **Text X/Y** and **Opacity** set its size, position and opacity. The text is set in Liberation Mono, bundled under the SIL Open Font License (`third_party/fonts`).
 
 ### 3D scenes
 
 The right panel's 3D sections add a 3D scene in front of the picture, drawn with the effects and included in exports. **Edit → Preferences → Graphics** chooses rasterized or ray-traced shading ([Preferences](#preferences)).
 
-- **3D ASSETS** — **Load Asset...** (or **File → Open 3D Asset...**, or drag and drop) adds models (`.gltf`, `.glb`, `.obj`) and [Gaussian splat scenes](#gaussian-splats) (`.ply`, `.splat`, `.spz`). **Load Particle Effect...** adds a particle effect, and the **Environment** entry holds the **Sky** (sun elevation, azimuth and intensity), the **Clouds & Fog** and the **Floor**. Each asset has Position, Rotation and Scale, an eye icon to hide it, and **Remove**.
+- **3D ASSETS** — **Load Asset...** (or **File → Open 3D Asset...**, or drag and drop onto the asset list) adds models (`.gltf`, `.glb`, `.obj`) and [Gaussian splat scenes](#gaussian-splats) (`.ply`, `.splat`, `.spz`); **Load Primitive...** adds a basic shape. **Load Particle Effect...** adds a particle effect, and **Load Environment...** adds the **Environment** entry, which holds the **Sky** (sun elevation, azimuth and intensity, turbidity, exposure, zenith and horizon colours), the **Clouds & Fog** and the **Floor**. Models and splat scenes have Position, Rotation and Scale, particle effects Position and Rotation; every asset has an eye icon to hide it, and **Remove**. Models also have **SHADING** (smooth or flat normals) and **MATERIAL** (colour, metallic, roughness).
 - **Particle effects** — 29 kinds of music-driven GPU particles; see [Particle effects](#particle-effects).
-- **LIGHTS** — two directional lights, each with a direction (**Elevation** and **Azimuth**), a colour and an **Intensity**.
-- **3D EFFECTS** — audio-driven changes to the scene: **Pulse** enlarges the models on each hit, **Displacement** displaces their surfaces outward according to the spectrum, **Camera Shake** displaces the camera abruptly on hits, **Emissive** makes the models glow on hits, **Roughness** makes the surfaces glossy with the Highs level, and **Fill Light** brightens the second directional light. **Scene over the picture** is the scene's Mask row ([Masks](#masks-gradient-map-and-blending)).
+- **LIGHTS** — two directional lights, each with a direction (**Elevation** and **Azimuth**), a colour and an **Intensity**, and an **Ambient Light** with a colour and an **Intensity**.
+- **3D EFFECTS** — audio-driven changes to the scene: **Pulse** enlarges the models on each hit, **Displacement** displaces their surfaces outward according to the spectrum, **Camera Shake** displaces the camera abruptly on hits, in a direction set by Brightness and Change, **Emissive** makes the models glow on hits, and **Roughness** makes the surfaces glossy with the Highs level. **Fill Light** brightens the second directional light by a constant amount, independent of the audio, and the **Clouds** audio input drives the cloud coverage and density. **Scene over the picture** is the scene's Mask row ([Masks](#masks-gradient-map-and-blending)).
 
 ### Particle effects
 
@@ -550,7 +554,7 @@ Each particle follows the equations of a chaotic system from a random starting p
 | Example | Particle effect | Description |
 |---|---|---|
 | <img src="doc/particles/fire.jpg" width="200" alt="fire"> | **Fire** | A narrow cone of particles rises from the emitter; each particle changes from **COLOR A** to **COLOR B** as it ages. Swell raises the flame, Loudness adds turbulence and each hit sends a burst upward. |
-| <img src="doc/particles/smoke.jpg" width="200" alt="smoke"> | **Smoke** | A plume rises above the emitter and spreads; each particle grows as it rises, and each hit pushes the plume outward. |
+| <img src="doc/particles/smoke.jpg" width="200" alt="smoke"> | **Smoke** | A plume rises above the emitter and spreads; each particle grows as it rises and changes from **COLOR A** to **COLOR B** as it ages, and each hit pushes the plume outward. |
 | <img src="doc/particles/rain.jpg" width="200" alt="rain"> | **Rain** | Streaks fall from an 8 × 8 unit area 3 units above the emitter, under gravity and a crosswind that changes slowly; each hit is a gust and Loudness makes the rain heavier. |
 | <img src="doc/particles/snow.jpg" width="200" alt="snow"> | **Snow** | Flakes fall slowly from a 10 × 10 unit area 3 units above the emitter, each on its own spiral path; each hit is a gust and Swell makes the snowfall heavier. |
 | <img src="doc/particles/lightning.jpg" width="200" alt="lightning"> | **Lightning** | Groups of 32 particles form bolts, aimed downward with a random spread and jagged along their length. The bolts change several times a second, and more often on hits. |
@@ -575,7 +579,7 @@ Each particle follows the equations of a chaotic system from a random starting p
 
 <img src="doc/particles/branches.jpg" width="320" alt="branches">
 
-**Branches** grows a tree of light points (shown in the 3D render modes). The branch tips advance incrementally, avoid occupied space, split and terminate; no branch follows a predefined path. The music sets the growth rate and the splitting frequency, and hits displace the branches outward.
+**Branches** grows a tree of light points (shown in the 3D render modes). The branch tips advance incrementally, avoid occupied space, split and terminate; no branch follows a predefined path. The music sets the growth rate and the splitting frequency; hits sprout new shoots, force splits and strengthen a smooth displacement of the branches.
 
 - **Growth**, **Branching** — the speed of the tips and their tendency to split.
 - **History** — seconds a branch stays before it fades.
@@ -597,24 +601,25 @@ Each particle follows the equations of a chaotic system from a random starting p
 
 `.spz` files are stored y-up, so they load without the upside-down turn that `.ply` and `.splat` files get. Reading `.spz` uses the system [zlib](https://zlib.net/) (zlib licence) for versions 1–3 and [Zstandard](https://facebook.github.io/zstd/) (`libzstd`, used under its BSD licence option) for version 4, both found by meson.
 
-Each scene is centred at its midpoint and scaled to a few units across when it loads, and turned upright (most captures are stored upside down); the Position, Rotation and Scale sliders then place it. Below them, **SPLAT MUSIC** sets the response of the scene to the song. All controls are off by default, so the scene appears as captured:
+Each scene is centred on the median position of its splats and scaled so that the median distance from that centre is 1.5 units when it loads, and turned upright (most captures are stored upside down); the Position, Rotation and Scale sliders then place it. Below them, **SPLAT MUSIC** sets the response of the scene to the song. All controls are off by default, so the scene appears as captured:
 
 - **Scale Pulse** — the splats enlarge with the lows and on hits.
 - **Opacity** — overall opacity. **Opacity React** lowers the opacity in quiet passages and raises it in loud ones.
 - **Breathing** — the spectrum displaces the scene outward in concentric shells: low notes move the middle, high notes the edges.
-- **Scatter** — hits displace the splats outward; they return between hits.
+- **Scatter** — hits displace each splat in its own random direction; they return between hits.
 - **Color Shift** — the hue follows the brightness of the sound, and hits brighten it briefly.
 
 Scenes, their settings and the 3D camera are saved with the project. A scene of 2 million splats adds about 6 ms per 1080p frame on an RTX 5060 Ti.
 
 ### Cinematic Zoom
 
-A camera-movement effect that runs independently of the audio-reactive effects and the manual pan/zoom controls. It is animated over the length of the clip and does not respond to the audio.
+A camera-movement effect that runs independently of the audio-reactive effects and the manual pan/zoom controls. It is animated over the length of the song and does not respond to the audio.
 
-The **Cinematic Zoom** checkbox shows two controls:
+The **Cinematic Zoom** checkbox shows three controls:
 
-- **Frame picker** — a grid showing the export frame aspect ratio. Clicking or dragging inside it places a crosshair at the target center point. At the start of the clip the view is as set with the mouse; by the end it has zoomed and panned smoothly so that the selected point is centered.
-- **Zoom slider** — sets the magnification added by the final frame. 0 = pan only (no zoom), 50 = 1.5× zoom, 100 = 2.0× zoom.
+- **Frame picker** — a grid showing the export frame aspect ratio. Clicking or dragging inside it places a crosshair at the target point. At the start of the song the view is as set with the mouse; the view then zooms in steadily toward the target point, which keeps its position in the frame, and reaches the full zoom at the end.
+- **Zoom** — the magnification at the end: 0 = no zoom (no movement), 50 = 1.5×, 100 = 2.0×.
+- **Reverse** — starts at the full zoom and zooms out over the song.
 
 The cinematic transform is applied before the interactive pan/zoom, so the two systems remain fully independent and can be used together.
 
@@ -631,16 +636,16 @@ The cinematic transform is applied before the interactive pan/zoom, so the two s
 
 ## Export
 
-The resolution, frame rate, quality, and audio bitrate are set in the right panel before export. Export is available from **File → Export Video…** and produces an H.264 MP4 with AAC audio via ffmpeg.
+The resolution, frame rate, quality, and audio bitrate are set in the right panel before export. Export is available from **File → Export Video...** and produces an H.264 MP4 with AAC audio, encoded with the FFmpeg libraries.
 
 | Setting | Options |
 |---|---|
-| Resolution | 720p · 1080p · 2K · 4K · Square 1080 · Portrait 1080 · Vertical 1080×1920 |
+| Resolution | 720p (1280×720) · 1080p (1920×1080) · 2K (2560×1440) · 4K (3840×2160) · Square (1080×1080) · Portrait 4:5 (1080×1350) · Vertical 9:16 (1080×1920) |
 | Frame rate | 24 · 30 · 60 fps |
 | Quality | High (CRF 18) · Medium (CRF 23) · Low (CRF 28) |
 | Audio bitrate | 192k · 128k · 96k |
 
-Effects fade in and out over the first and last 0.5 seconds of the export to mask spectral features produced by zero-padded FFT windows at the audio boundaries.
+Wave Warp, Displacement Warp, Perlin Warp, Zoom Pulse, Hue Shift, Glitch and Glow fade in over the first 0.5 seconds and out over the last 0.5 seconds of playback and of the export, to mask the spectral features produced by zero-padded FFT windows at the start and end of the song. The other effects do not fade.
 
 ---
 
@@ -649,8 +654,8 @@ Effects fade in and out over the first and last 0.5 seconds of the export to mas
 ### Arch Linux
 
 ```bash
-sudo pacman -S meson ninja qt6-base vulkan-headers vulkan-icd-loader \
-               shaderc libsndfile fftw ffmpeg zlib zstd
+sudo pacman -S meson ninja qt6-base qt6-multimedia qt6-shadertools vulkan-headers \
+               vulkan-icd-loader libsndfile fftw ffmpeg nlohmann-json zlib zstd
 ```
 
 For NVIDIA GPUs, also install `nvidia-utils`. If the driver was updated recently, reboot before running — a kernel/userspace version mismatch causes Vulkan to silently find no physical device (`nvidia-smi` will report the mismatch).
@@ -665,15 +670,20 @@ aqt install-qt linux desktop 6.9.3 -m qtmultimedia qtshadertools
 export PATH="$HOME/Qt/6.9.3/gcc_64/bin:$PATH"
 export CMAKE_PREFIX_PATH="$HOME/Qt/6.9.3/gcc_64"
 
-sudo apt install meson ninja-build libvulkan-dev libsndfile1-dev libfftw3-dev ffmpeg zlib1g-dev libzstd-dev
+sudo apt install meson ninja-build libvulkan-dev libsndfile1-dev libfftw3-dev \
+                 libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
+                 nlohmann-json3-dev zlib1g-dev libzstd-dev libxcb-cursor0
 ```
 
 ### Fedora
 
 ```bash
-sudo dnf install meson ninja-build qt6-qtbase-devel vulkan-headers \
-                 vulkan-loader-devel libsndfile-devel fftw-devel ffmpeg zlib-devel libzstd-devel
+sudo dnf install meson ninja-build qt6-qtbase-devel qt6-qtbase-private-devel \
+                 qt6-qtmultimedia-devel qt6-qtshadertools-devel vulkan-headers vulkan-loader-devel \
+                 libsndfile-devel fftw-devel ffmpeg-devel json-devel zlib-devel libzstd-devel
 ```
+
+`ffmpeg-devel` comes from the [RPM Fusion](https://rpmfusion.org/Configuration) free repository. Export encodes with x264, which Fedora's own `ffmpeg-free` does not include. `qt6-qtbase-private-devel` provides the Qt RHI headers.
 
 ---
 
@@ -728,6 +738,7 @@ The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them in
 | `--audio`, `--image`, `--video` *path* | Load a song, picture or video at startup |
 | `--project` *path* | Open a project |
 | `--asset` *path* | Load a 3D asset or Gaussian splat scene |
+| `--onnxruntime` *path* | ONNX Runtime library, or a directory holding one, for Model Depth in this run (instead of **Depth → ONNX Runtime**) |
 | `--export` *path.mp4* | Export once everything has loaded, then quit |
 | `--orbit` *degrees* | While exporting, turn the 3D camera about its target this many degrees per second |
 | `--raster` | Rasterized instead of ray-traced shading |
@@ -739,10 +750,11 @@ The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them in
 
 | Type | Formats |
 |---|---|
-| Audio | WAV · FLAC · MP3 · OGG · AIFF |
+| Audio | WAV · FLAC · MP3 · OGG · AIFF, or the audio track of a video file |
 | Image | PNG · JPEG · BMP · TIFF |
+| Video | MP4 · MKV · AVI · MOV · WebM · WMV (decoded with the FFmpeg libraries) |
 | 3D | glTF · GLB · OBJ · Gaussian splats: PLY (plain or compressed) · SPLAT · SPZ |
-| Export | MP4 (H.264 + AAC, via ffmpeg) |
+| Export | MP4 (H.264 + AAC) |
 
 ---
 
