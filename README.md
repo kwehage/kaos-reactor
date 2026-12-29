@@ -17,6 +17,9 @@ requests can be submitted on the [GitHub issues page](https://github.com/kwehage
 ## Table of Contents
 
 - [How it works](#how-it-works)
+- [Timeline and media](#timeline-and-media)
+  - [Trimming, fades and clip audio](#trimming-fades-and-clip-audio)
+  - [Shuffle](#shuffle)
 - [Effects](#effects)
   - [Audio bands](#audio-bands)
   - [UV warp effects](#uv-warp-effects)
@@ -37,11 +40,11 @@ requests can be submitted on the [GitHub issues page](https://github.com/kwehage
   - [GPU depth (optional)](#gpu-depth-optional)
   - [HUD](#hud)
   - [3D scenes](#3d-scenes)
-  - [Branches (particle effect)](#branches-particle-effect)
+  - [Particle effects](#particle-effects)
   - [Gaussian Splats](#gaussian-splats)
   - [Cinematic Zoom](#cinematic-zoom)
-- [Export](#export)
 - [Preferences](#preferences)
+- [Export](#export)
 - [Prerequisites](#prerequisites)
   - [Arch Linux](#arch-linux)
   - [Ubuntu / Debian (24.04+)](#ubuntu--debian-2404)
@@ -51,8 +54,6 @@ requests can be submitted on the [GitHub issues page](https://github.com/kwehage
   - [Windows](#windows)
 - [Build](#build)
 - [Run](#run)
-  - [Trimming, fades and clip audio](#trimming-fades-and-clip-audio)
-  - [Shuffle](#shuffle)
 - [Supported formats](#supported-formats)
 - [License](#license)
 
@@ -63,6 +64,31 @@ requests can be submitted on the [GitHub issues page](https://github.com/kwehage
 kaos::reactor analyzes the audio offline before playback begins. It runs a 2048-point FFT at 60 fps hops and measures eight sources per frame: five frequency bands (**Lows**, **Low-mids**, **Mids**, **High-mids**, **Highs**), the **Full** spectrum, its **Brightness** (spectral centroid) and its **Change** (spectral flux). Each source has a level and two kinds of events, detected by the same method for every source: **hits** (rapid rises of the source) and **accents** (hits far stronger than the surrounding hits, such as the return of the band after a pause). Each audio input of each effect selects a source and its level, hits or accents (see [Audio bands](#audio-bands)); the values are packed into a GPU uniform buffer each frame and drive the shaders that apply the effects in real time to the source image.
 
 The timeline scrubber previews any point of the synchronized output before export. Export pipes raw RGBA frames to ffmpeg via stdin, muxing the original audio into the final MP4.
+
+---
+
+## Timeline and media
+
+**File → Open Audio** and **File → Open Image** (or **Open Video**), or drag and drop onto the preview, load the song and the pictures. Each picture or video is added to **IMAGES / VIDEO** in the right panel and placed as a clip on the media timeline below the preview. Clips are moved by dragging, and their duration is changed by dragging their edges; right-clicking a clip sets an exact length. The timeline scrubber previews any point of the output before export.
+
+### Trimming, fades and clip audio
+
+Selecting an image or video under **IMAGES / VIDEO** in the right panel shows its settings. They apply to every clip of it on the timeline, and are saved with the project.
+
+- **Trim Start** and **Trim End** cut footage off the beginning and end of a video (also in shuffle mode). When the timeline is built from clip audio, the clips after it shift accordingly.
+- **Fade In / Out** fade the picture from and to black, and the clip's own audio with it.
+- **Use Clip Audio** plays the video's own audio wherever it sits on the timeline. Enabled for several videos, it plays them in sequence. It replaces a loaded song, and the timeline becomes as long as its clips; loading a song switches back.
+- **Add to End of Timeline** places the image or video after the last clip.
+
+### Shuffle
+
+**SHUFFLE → Enable shuffle** suspends the media timeline and jumps between the staged images and videos with the music: on each **Switch On** hit, or after a time without one. **Random** selects a random item; otherwise the items play in the order listed, looping.
+
+- **Sensitivity** — the smallest change in the music that triggers a jump (at 0, hits never trigger a jump).
+- **Min Time** — the longest time an item is shown without a hit (at 100, only hits cause a jump).
+- **Start Offset** — where a video starts: at 100 anywhere in it, at 0 from its beginning. A video that reaches its end before the next jump moves on to the next item.
+- **Speed Rand** — a random playback speed for each clip, from 0.25× to 4×; **Speed Link** ties the speed to the loudness of the music.
+- **Glitch** — brief inserts of a random moment elsewhere in the same video; **Glitch Len** caps their length (40 ms to 1 s) and **Glitch Link** ties how often they occur to the loudness of the music.
 
 ---
 
@@ -473,13 +499,83 @@ For code and glyphs **Seed** picks the passages, or the alphabet and its words; 
 The right panel's 3D sections add a 3D scene in front of the picture, drawn with the effects and included in exports. **Edit → Preferences → Graphics** chooses rasterized or ray-traced shading ([Preferences](#preferences)).
 
 - **3D ASSETS** — **Load Asset...** (or **File → Open 3D Asset...**, or drag and drop) adds models (`.gltf`, `.glb`, `.obj`) and [Gaussian splat scenes](#gaussian-splats) (`.ply`, `.splat`, `.spz`). **Load Particle Effect...** adds a particle effect, and the **Environment** entry holds the **Sky** (sun elevation, azimuth and intensity), the **Clouds & Fog** and the **Floor**. Each asset has Position, Rotation and Scale, an eye icon to hide it, and **Remove**.
-- **Particle effects** — 29 kinds, each a field of GPU particles driven by the music: **Dust**, **Plasma**, **Gravity Wells**, **Nebula**, **Cloud/Fog**, **Fire**, **Smoke**, **Rain**, **Snow**, **Lightning**, **Plasma Arc**, **Wormhole**, **Black Hole**, **Ice Plumes**, **Galaxy**, **Aurora**, **Electron**, **Solar Plasma**, **Wave Surface**, **Magnetic Dipole**, **Liquid**, [Branches](#branches-particle-effect), and particles that follow the strange attractors **Lorenz**, **Rössler**, **Aizawa**, **Thomas**, **Halvorsen**, **Dadras** and **Chen-Lee**. Each sets its spawn rate, lifetime, speed and size; the music sets their turbulence and drift (Full level), field strength and spawn rate (Lows level), bursts (Full hits) and fine ripples (Highs level).
+- **Particle effects** — 29 kinds of music-driven GPU particles; see [Particle effects](#particle-effects).
 - **LIGHTS** — two directional lights, each with a direction (**Elevation** and **Azimuth**), a colour and an **Intensity**.
 - **3D EFFECTS** — audio-driven changes to the scene: **Pulse** enlarges the models on each hit, **Displacement** displaces their surfaces outward according to the spectrum, **Camera Shake** displaces the camera abruptly on hits, **Emissive** makes the models glow on hits, **Roughness** makes the surfaces glossy with the Highs level, and **Fill Light** brightens the second directional light. **Scene over the picture** is the scene's Mask row ([Masks](#masks-gradient-map-and-blending)).
 
-### Branches (particle effect)
+### Particle effects
 
-**3D ASSETS → Load Particle Effect → Branches** grows a tree of light points (shown in the 3D render modes). The branch tips advance incrementally, avoid occupied space, split and terminate; no branch follows a predefined path. The music sets the growth rate and the splitting frequency, and hits displace the branches outward.
+**3D ASSETS → Load Particle Effect...** adds a particle effect: a field of GPU particles in the 3D scene, driven by the music. Up to 10 particle effects can be added. Each kind starts with settings under which its shape is visible from the default camera; the pictures below show those starting settings (with **Load Particle Effect** and nothing else changed) after 3 seconds, over a black picture.
+
+Every particle effect has the same controls, though not every kind uses each of them:
+
+- **Spawn Rate**, **Lifetime Min/Max**, **Speed Min/Max**, **Size Min/Max** — particles emitted per second, how long each lasts, its initial speed and its size.
+- **Spread** — the half-angle of the emission cone, in radians.
+- **Field Str.**, **Attractor Sc.**, **Field Scale** — the strength, size and spatial scale of the field that moves the particles; the description of each kind below says what they set where it differs.
+- **Stretch** — 0 draws round points; higher values draw streaks along the direction of motion.
+- **Audio React** — how strongly the music drives the effect.
+- **COLOR A**, **COLOR B** — each particle takes a colour between the two (or, where the description says so, changes from one to the other).
+- **POSITION**, **ROTATION** (**Pitch**, **Yaw**, **Roll**) — where the emitter is and the direction it emits in.
+
+Four audio inputs drive every particle effect ([Audio bands](#audio-bands)): **Loudness** (Full level, turbulence and drift), **Swell** (Lows level, field strength and spawn rate), **Pulse** (Full hits, bursts on each hit) and **Shimmer** (Highs level, fine ripples and detail).
+
+#### Flows and fields
+
+| Example | Particle effect | Description |
+|---|---|---|
+| <img src="doc/particles/dust.jpg" width="200" alt="dust"> | **Dust** | Particles leave the emitter in a cone (**Spread**) along the emitter direction (**Rotation**) and drift; Loudness adds random turbulence. |
+| <img src="doc/particles/plasma.jpg" width="200" alt="plasma"> | **Plasma** | Particles follow an animated sinusoidal flow field from the emitter and form a ribbon that bends as the field changes; **Field Scale** sets the spatial frequency of the field. |
+| <img src="doc/particles/gravity-wells.jpg" width="200" alt="gravity wells"> | **Gravity Wells** | Three attracting points orbit the emitter and pull the particles into orbits around them; each hit reverses the attraction briefly and scatters the particles. **Field Scale** sets the orbit radius. |
+| <img src="doc/particles/wave-surface.jpg" width="200" alt="wave surface"> | **Wave Surface** | Particles cover a 20 × 20 unit surface whose height is a sum of sine waves: Swell raises the long waves, Shimmer the short ripples, and each hit lifts the whole surface. |
+| <img src="doc/particles/magnetic-dipole.jpg" width="200" alt="magnetic dipole"> | **Magnetic Dipole** | Particles start on a sphere and follow the field lines of a magnetic dipole, which converge at the two poles. |
+| <img src="doc/particles/nebula.jpg" width="200" alt="nebula"> | **Nebula** | A spherical cloud whose particles follow a divergence-free curl-noise field; each hit pushes the particles outward. **Field Scale** sets the size of the cloud (larger values make it smaller). |
+| <img src="doc/particles/cloud-fog.jpg" width="200" alt="cloud fog"> | **Cloud/Fog** | A cloud denser at its centre, with slow turbulence and an upward drift; each hit lifts it. **Attractor Sc.** sets its height (lower values flatten it into a layer) and **Field Scale** its size (larger values make it smaller). |
+
+#### Strange attractors
+
+Each particle follows the equations of a chaotic system from a random starting point and settles onto the attractor of the system. **Field Str.** sets how fast the particles move along it and **Attractor Sc.** its size; particles that leave the attractor are removed.
+
+| Example | Particle effect | Description |
+|---|---|---|
+| <img src="doc/particles/lorenz.jpg" width="200" alt="lorenz"> | **Lorenz** | The Lorenz system (σ = 10, ρ = 28, β = 8/3): two lobes around two unstable fixed points. |
+| <img src="doc/particles/rossler.jpg" width="200" alt="rossler"> | **Rössler** | The Rössler system (a = 0.2, b = 0.2, c = 5.7): a single spiral band that folds back on itself. |
+| <img src="doc/particles/aizawa.jpg" width="200" alt="aizawa"> | **Aizawa** | The Aizawa system (a = 0.95, b = 0.7, c = 0.6, d = 3.5, e = 0.25, f = 0.1): a sphere-like surface with a tube along its axis. |
+| <img src="doc/particles/thomas.jpg" width="200" alt="thomas"> | **Thomas** | Thomas' cyclically symmetric attractor (b = 0.19): a lattice of loops symmetric about the diagonal. |
+| <img src="doc/particles/halvorsen.jpg" width="200" alt="halvorsen"> | **Halvorsen** | The Halvorsen system (a = 1.89): three interlocking lobes, symmetric under the cyclic exchange of the coordinates. |
+| <img src="doc/particles/dadras.jpg" width="200" alt="dadras"> | **Dadras** | The Dadras system (p = 3, q = 2.7, r = 1.7, c = 2, e = 9): two scroll-shaped lobes joined at the centre. |
+| <img src="doc/particles/chen-lee.jpg" width="200" alt="chen lee"> | **Chen-Lee** | The Chen-Lee system (a = 5, b = −10, c = −0.38): a flattened attractor with two lobes about its axis. |
+
+#### Fire, weather and electricity
+
+| Example | Particle effect | Description |
+|---|---|---|
+| <img src="doc/particles/fire.jpg" width="200" alt="fire"> | **Fire** | A narrow cone of particles rises from the emitter; each particle changes from **COLOR A** to **COLOR B** as it ages. Swell raises the flame, Loudness adds turbulence and each hit sends a burst upward. |
+| <img src="doc/particles/smoke.jpg" width="200" alt="smoke"> | **Smoke** | A plume rises above the emitter and spreads; each particle grows as it rises, and each hit pushes the plume outward. |
+| <img src="doc/particles/rain.jpg" width="200" alt="rain"> | **Rain** | Streaks fall from an 8 × 8 unit area 3 units above the emitter, under gravity and a crosswind that changes slowly; each hit is a gust and Loudness makes the rain heavier. |
+| <img src="doc/particles/snow.jpg" width="200" alt="snow"> | **Snow** | Flakes fall slowly from a 10 × 10 unit area 3 units above the emitter, each on its own spiral path; each hit is a gust and Swell makes the snowfall heavier. |
+| <img src="doc/particles/lightning.jpg" width="200" alt="lightning"> | **Lightning** | Groups of 32 particles form bolts, aimed downward with a random spread and jagged along their length. The bolts change several times a second, and more often on hits. |
+| <img src="doc/particles/plasma-arc.jpg" width="200" alt="plasma arc"> | **Plasma Arc** | Channels of 64 particles form arcs between the emitter and a point along the emitter direction; each channel bows outward and crackles, more strongly on hits. |
+| <img src="doc/particles/aurora.jpg" width="200" alt="aurora"> | **Aurora** | Vertical curtains of 64 × 16 particles that fold, sway and ripple; their upper edge is ragged and rises on hits. The lower edge has **COLOR A** and the top **COLOR B**. |
+
+#### Space and liquid
+
+**Attractor Sc.** sets the size of the disk, galaxy or sphere; the Liquid tank has a fixed size.
+
+| Example | Particle effect | Description |
+|---|---|---|
+| <img src="doc/particles/wormhole.jpg" width="200" alt="wormhole"> | **Wormhole** | A disk of particles orbits a central throat and spirals into it, faster near the centre; two jets leave the throat along its axis. Swell speeds the inflow. |
+| <img src="doc/particles/black-hole.jpg" width="200" alt="black hole"> | **Black Hole** | A thick accretion disk orbits a dark centre and spirals inward; particles that cross the event horizon disappear. A bright ring marks the photon sphere, and each hit sends a radial wave through the disk. |
+| <img src="doc/particles/galaxy.jpg" width="200" alt="galaxy"> | **Galaxy** | A spiral galaxy: a central bulge and logarithmic spiral arms that rotate slowly. Each hit brightens the bulge and sends a wave through the disk; Shimmer makes the stars twinkle. |
+| <img src="doc/particles/ice-plumes.jpg" width="200" alt="ice plumes"> | **Ice Plumes** | Jets of 16 particles rise from points on a sphere, each with its own rhythm, and all rise together on a hit. |
+| <img src="doc/particles/electron.jpg" width="200" alt="electron"> | **Electron** | Loops of 48 particles, each a curved arc between two points on a sphere, which drift slowly over the surface. |
+| <img src="doc/particles/solar-plasma.jpg" width="200" alt="solar plasma"> | **Solar Plasma** | Active points on a sphere, joined by arcs along the surface, with plumes that erupt outward on hits and shed particles that fall back. |
+| <img src="doc/particles/liquid.jpg" width="200" alt="liquid"> | **Liquid** | A simulated liquid (position-based fluid) in a fixed tank: two bodies of liquid, one in **COLOR A** and one in **COLOR B**, float in the middle of the tank and mix slowly; each hit splashes them upward. |
+
+#### Branches
+
+<img src="doc/particles/branches.jpg" width="320" alt="branches">
+
+**Branches** grows a tree of light points (shown in the 3D render modes). The branch tips advance incrementally, avoid occupied space, split and terminate; no branch follows a predefined path. The music sets the growth rate and the splitting frequency, and hits displace the branches outward.
 
 - **Growth**, **Branching** — the speed of the tips and their tendency to split.
 - **History** — seconds a branch stays before it fades.
@@ -623,8 +719,6 @@ The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them in
 ./builddir/kaos_reactor
 ```
 
-Load audio and an image via **File → Open Audio / Open Image**, or drag and drop files directly onto the preview. Use the timeline scrubber to preview the sync, then export when ready.
-
 | Option | Description |
 |---|---|
 | `--audio`, `--image`, `--video` *path* | Load a song, picture or video at startup |
@@ -634,27 +728,6 @@ Load audio and an image via **File → Open Audio / Open Image**, or drag and dr
 | `--orbit` *degrees* | While exporting, turn the 3D camera about its target this many degrees per second |
 | `--raster` | Rasterized instead of ray-traced shading |
 | `--profile` | Print the GPU time of the 3D frame (and of the splat sort) every 120 frames |
-
-### Trimming, fades and clip audio
-
-Selecting an image or video under **IMAGES / VIDEO** in the right panel shows its settings. They apply to every clip of it on the timeline, and are saved with the project.
-
-- **Trim Start** and **Trim End** cut footage off the beginning and end of a video (also in shuffle mode). When the timeline is built from clip audio, the clips after it shift accordingly.
-- **Fade In / Out** fade the picture from and to black, and the clip's own audio with it.
-- **Use Clip Audio** plays the video's own audio wherever it sits on the timeline. Enabled for several videos, it plays them in sequence. It replaces a loaded song, and the timeline becomes as long as its clips; loading a song switches back.
-- **Add to End of Timeline** places the image or video after the last clip.
-
-Clips on the media timeline are moved by dragging, and their duration is changed by dragging their edges. Right-clicking a clip sets an exact length.
-
-### Shuffle
-
-**SHUFFLE → Enable shuffle** suspends the media timeline and jumps between the staged images and videos with the music: on each **Switch On** hit, or after a time without one. **Random** selects a random item; otherwise the items play in the order listed, looping.
-
-- **Sensitivity** — the smallest change in the music that triggers a jump (at 0, hits never trigger a jump).
-- **Min Time** — the longest time an item is shown without a hit (at 100, only hits cause a jump).
-- **Start Offset** — where a video starts: at 100 anywhere in it, at 0 from its beginning. A video that reaches its end before the next jump moves on to the next item.
-- **Speed Rand** — a random playback speed for each clip, from 0.25× to 4×; **Speed Link** ties the speed to the loudness of the music.
-- **Glitch** — brief inserts of a random moment elsewhere in the same video; **Glitch Len** caps their length (40 ms to 1 s) and **Glitch Link** ties how often they occur to the loudness of the music.
 
 ---
 

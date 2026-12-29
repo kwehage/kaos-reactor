@@ -4243,6 +4243,13 @@ void PreviewWidget::render_raytrace(QRhiCommandBuffer* cb,
                 if (branches) grow_branches(ei, c, restart, ptl_batch);
                 ptl_batch->updateDynamicBuffer(particle_compute_ubos_[ei], 0,
                                                sizeof(ParticleComputeUBO), &c);
+                if (fluid && fluid_billboard_ubo_) {
+                    FluidBillboardUBO fbu{};
+                    std::copy(c.color_a, c.color_a + 4, fbu.color_a);
+                    std::copy(c.color_b, c.color_b + 4, fbu.color_b);
+                    ptl_batch->updateDynamicBuffer(fluid_billboard_ubo_, 0,
+                                                   sizeof(FluidBillboardUBO), &fbu);
+                }
                 ParticleRenderUBO pru{};
                 std::copy(vd, vd + 16, pru.view);
                 std::copy(pd, pd + 16, pru.proj);
