@@ -1,5 +1,5 @@
 project('kaos-reactor', 'cpp',
-  version : '0.0.5',
+  version : '0.0.6',
   license : 'GPL-3.0-or-later',
   meson_version : '>=1.1',
   default_options : ['cpp_std=c++20', 'warning_level=2'])
