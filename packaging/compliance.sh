@@ -315,6 +315,18 @@ fetch() {  # url dest
   curl -fsSL --retry 3 -o "$2" "$1"
 }
 
+# The exact source version from Launchpad, which keeps every version ever
+# published: the runner image can carry a library version that the archive
+# index has since replaced with a newer update.
+launchpad_source() {  # source=version dir
+  local src=${1%%=*} ver=${1#*=} url=https://launchpad.net/ubuntu/+archive/primary/+files
+  local dsc="${src}_${ver#*:}.dsc" f
+  fetch "$url/$dsc" "$2/$dsc" || return 1
+  for f in $(awk '/^Files:/{on=1;next} /^[^ ]/{on=0} on{print $3}' "$2/$dsc"); do
+    fetch "$url/$f" "$2/$f" || return 1
+  done
+}
+
 if [ -n "$sources" ]; then
   mkdir -p "$sources"
   sources=$(cd "$sources" && pwd)
@@ -323,7 +335,8 @@ if [ -n "$sources" ]; then
     dpkg0)
       mkdir -p "$sources/debian"
       tail -n +2 "$manifest" | awk -F'\t' '$2=="dpkg"{print $5"="$6}' | sort -u | while read -r sv; do
-        (cd "$sources/debian" && apt-get source --download-only "$sv" >&2) || die "apt-get source $sv failed"
+        (cd "$sources/debian" && apt-get source --download-only "$sv" >&2) ||
+          launchpad_source "$sv" "$sources/debian" || die "no source package for $sv"
       done ;;
     pacman0)
       mkdir -p "$sources/msys2"
