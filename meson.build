@@ -343,7 +343,7 @@ reactor_cc = [
   'reorderable_effect_list.cc', 'video_encoder.cc', 'waveform_widget.cc',
   'media_timeline_widget.cc', 'cinematic_target_widget.cc', 'image_offset_widget.cc',
   'camera_controller.cc', 'scene_3d.cc', 'scene_loader.cc', 'splat_cloud.cc',
-  'gaussian_splats.cc', 'hud_text.cc',
+  'gaussian_splats.cc', 'hud_text.cc', 'app_scene.cc',
 ]
 reactor_h = [
   'app.h', 'audio_analysis.h', 'audio_analyzer.h', 'audio_bands.h', 'audio_pick.h', 'lut_match.h', 'audio_file.h', 'audio_frame_data.h',
@@ -359,7 +359,9 @@ reactor_h = [
 ]
 sources = []
 foreach f : reactor_cc
-  sources += files('kaos/reactor' / f)
+  if f != 'main.cc'
+    sources += files('kaos/reactor' / f)
+  endif
 endforeach
 
 # The HUD's "C++ code" text types out these files: every source and header,
@@ -399,16 +401,34 @@ moc_files = qt6.preprocess(
   dependencies    : qt6_dep,
 )
 
-executable('kaos-reactor',
+reactor_deps = [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep, zlib_dep, zstd_dep,
+                avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep,
+                ort_deps, dependency('dl', required : host_machine.system() != 'windows')]
+
+# Everything but main(), shared by the program and the tests. Linked whole, so the
+# Qt resources (shaders, font, sources) register themselves.
+reactor_lib = static_library('kaos-reactor-core',
   sources,
   moc_files,
   shader_res,
   font_res,
   source_res,
-  dependencies    : [qt6_dep, sndfile_dep, fftw3f_dep, nlohmann_json_dep, zlib_dep, zstd_dep,
-                     avcodec_dep, avformat_dep, avutil_dep, swscale_dep, swresample_dep,
-                     ort_deps, dependency('dl', required : host_machine.system() != 'windows')],
+  dependencies    : reactor_deps,
+  cpp_args        : ort_args,
+  include_directories : [inc, rhi_inc, third_party_inc],
+)
+
+executable('kaos-reactor',
+  files('kaos/reactor/main.cc'),
+  link_whole      : reactor_lib,
+  dependencies    : reactor_deps,
   cpp_args        : ort_args,
   include_directories : [inc, rhi_inc, third_party_inc],
   install         : true,
 )
+
+# ── Tests (gtest, in test/) ───────────────────────────────────────────────────
+gtest_dep = dependency('gtest', main : false, required : get_option('tests'))
+if gtest_dep.found()
+  subdir('test')
+endif

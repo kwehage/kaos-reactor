@@ -21,7 +21,10 @@ struct HudSetup {
     bool    enabled{false};
     int     source{kHudSourceText};  // HudSource: where the typed text comes from
     QString text;            // kHudSourceText: typed out line by line
-    int     seed{1};         // kHudSourceCode, kHudSourceGlyphs: which passages, which script
+    int     seed{1};         // kHudSourceCode, kHudSourceGlyphs, kHudSourceFile: which passages, which script
+    QString file_path;       // kHudSourceFile: the text file, as saved in the project
+    QString file_text;       // kHudSourceFile: its contents, read when it is loaded
+    int     file_revision{0};  // bumped each time a file is read
     bool    marks{true};     // "+" marks
     bool    frame{true};     // corner brackets
     bool    lines{true};     // rules beside and under the text
@@ -36,7 +39,7 @@ struct HudMusic {
 };
 
 // A heads-up display over the picture: monospace text that types itself out (the
-// panel's text, kaos-reactor's own C++ source, or an invented script),
+// panel's text, kaos-reactor's own C++ source, a loaded text file, or an invented script),
 // readouts of the time and the music, "+" marks, rules and frame corners, with
 // flicker that the Pulse hits strengthen. Drawn with QPainter in Liberation Mono (bundled,
 // SIL Open Font License). Everything follows from the song time, so the preview and
@@ -49,7 +52,7 @@ public:
                          const HudMusic& music, double t);
 
 private:
-    // Code or glyphs, scrolling like a terminal: draws the last lines typed from
+    // Code, a text file or glyphs, scrolling like a terminal: draws the last lines typed from
     // (x0, y) and returns the y of the line after them; *cursor_x, *cursor_y are
     // where the cursor goes.
     float draw_stream(QPainter& g, const QFontMetricsF& fm, const HudSetup& setup,
@@ -71,8 +74,11 @@ private:
     QString params_key_;
     std::unique_ptr<HudCodeStream>  code_;
     std::unique_ptr<HudGlyphStream> glyphs_;
+    std::unique_ptr<HudFileStream>  file_;
     int                             code_seed_{0};
     int                             glyph_seed_{0};
+    int                             file_seed_{0};
+    int                             file_revision_{-1};
 };
 
 } // namespace kaos::reactor

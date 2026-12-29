@@ -4,3 +4,7 @@
 # install a GPU runtime themselves (README, GPU depth).
 option('depth_gpu', type : 'combo', choices : ['none', 'cuda'], value : 'none',
        description : 'Development only: use the CUDA build of ONNX Runtime from a subproject')
+
+# The gtest suite in test/ (meson test -C builddir). auto: built when gtest is found.
+option('tests', type : 'feature', value : 'auto',
+       description : 'Build the gtest suite')

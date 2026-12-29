@@ -63,6 +63,7 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QStringDecoder>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -816,6 +817,7 @@ void App::build_layout() {
                     : QString::number(int(v * disp_scale));
             };
             edit->setText(fmt_val(def_v));
+            slider_text_[slider] = [edit, fmt_val](int v) { edit->setText(fmt_val(v)); };
             auto* auto_cb = new QCheckBox("Auto");
             auto_cb->setStyleSheet(auto_style);
             auto_cb->setFixedWidth(40);
@@ -948,7 +950,10 @@ void App::build_layout() {
             connect(media_browser_, &QListWidget::itemSelectionChanged, this, [this]() {
                 QListWidgetItem* item = media_browser_->currentItem();
                 media_remove_btn_->setEnabled(item != nullptr);
-                if (!item) return;
+                if (!item) {
+                    update_clip_settings();
+                    return;
+                }
                 const QString path     = item->data(Qt::UserRole).toString();
                 const bool    is_video = item->data(Qt::UserRole + 1).toBool();
                 pan_zoom_edit_path_ = path;
@@ -1295,11 +1300,14 @@ void App::build_layout() {
             });
             rl->addWidget(sw, 1);
             vl->addWidget(row);
+            env_sync_.push_back([sw, &r, &g, &b, set_swatch_color]() { set_swatch_color(sw, r, g, b); });
         };
 
+        // `init` is the env_params_ field the slider sets: a loaded project shows
+        // its value through env_sync_ without the slider's rounding writing back.
         auto make_env_slider = [&](QWidget* /*parent*/, QVBoxLayout* vl,
                                    const QString& label, float lo, float hi,
-                                   float init, std::function<void(float)> on_change) {
+                                   float& init, std::function<void(float)> on_change) {
             auto* row = new QWidget;
             auto* rl  = new QHBoxLayout(row);
             rl->setContentsMargins(0, 0, 0, 0);
@@ -1311,6 +1319,10 @@ void App::build_layout() {
             vl->addWidget(row);
             connect(sl, &QSlider::valueChanged, this, [=](int v) {
                 on_change(lo + float(v) / 100.f * (hi - lo));
+            });
+            env_sync_.push_back([sl, &init, lo, hi]() {
+                const QSignalBlocker block(sl);
+                sl->setValue(int(std::lround((init - lo) / (hi - lo) * 100.f)));
             });
         };
 
@@ -1367,6 +1379,10 @@ void App::build_layout() {
         connect(cld_enabled_cb, &QCheckBox::toggled, this, [this, push_env](bool v) {
             env_params_.clouds.enabled = v; push_env();
         });
+        env_sync_.push_back([this, cld_enabled_cb]() {
+            const QSignalBlocker block(cld_enabled_cb);
+            cld_enabled_cb->setChecked(env_params_.clouds.enabled);
+        });
 
         make_env_slider(cld_group, cld_vl, "Coverage",   0.f, 1.f,
                         env_params_.clouds.coverage, [this, push_env](float v) {
@@ -1409,6 +1425,10 @@ void App::build_layout() {
         flo_vl->addWidget(flo_enabled_cb);
         connect(flo_enabled_cb, &QCheckBox::toggled, this, [this, push_env](bool v) {
             env_params_.floor.enabled = v; push_env();
+        });
+        env_sync_.push_back([this, flo_enabled_cb]() {
+            const QSignalBlocker block(flo_enabled_cb);
+            flo_enabled_cb->setChecked(env_params_.floor.enabled);
         });
 
         make_env_slider(flo_group, flo_vl, "Y Position", -50.f, 50.f,
@@ -1477,6 +1497,8 @@ void App::build_layout() {
                 preview_widget_->set_object_transform(t);
                 auto splat = splat_assets_.find(selected_object_id_);
                 if (splat != splat_assets_.end()) splat->second.transform = t;
+                auto mesh = mesh_assets_.find(selected_object_id_);
+                if (mesh != mesh_assets_.end()) mesh->second.transform = t;
             };
 
             auto push_material = [this]() {
@@ -1490,6 +1512,12 @@ void App::build_layout() {
                 mat.roughness = live_mat_roughness_;
                 if (idx < int(mesh_materials_.size()))
                     mesh_materials_[idx] = mat;
+                // Kept per object, so selecting another one and back keeps the edit.
+                auto mesh = mesh_assets_.find(selected_object_id_);
+                if (mesh != mesh_assets_.end()) {
+                    mesh->second.materials = mesh_materials_;
+                    object_materials_[selected_object_id_] = mesh_materials_;
+                }
                 preview_widget_->set_mesh_material(idx, mat);
             };
 
@@ -1598,6 +1626,8 @@ void App::build_layout() {
                         this, [this](int idx) {
                     if (selected_object_id_ < 0) return;
                     preview_widget_->set_mesh_flat_shading(selected_object_id_, idx == 1);
+                    auto mesh = mesh_assets_.find(selected_object_id_);
+                    if (mesh != mesh_assets_.end()) mesh->second.flat = idx == 1;
                 });
                 rl->addWidget(mesh_shading_combo_, 1);
                 mesh_vl->addWidget(row);
@@ -1678,9 +1708,7 @@ void App::build_layout() {
                     [this, set_swatch_color](int idx) {
                 if (idx < 0 || idx >= int(mesh_materials_.size())) return;
                 const Material3D& m = mesh_materials_[idx];
-                auto set_block = [](QSlider* s, int v) {
-                    s->blockSignals(true); s->setValue(v); s->blockSignals(false);
-                };
+                auto set_block = [this](QSlider* s, int v) { set_slider_quietly(s, v); };
                 set_block(sl_mat_metallic_,  int(m.metallic   * 100.f));
                 set_block(sl_mat_roughness_, int(m.roughness  * 100.f));
                 live_mat_r_ = m.albedo.x();
@@ -1797,6 +1825,9 @@ void App::build_layout() {
                 // Mesh or primitive: remove just this object from the scene.
                 const int obj_id = item->data(Qt::UserRole + 3).toInt();
                 preview_widget_->remove_scene_object(obj_id);
+                mesh_assets_.erase(obj_id);
+                object_materials_.erase(obj_id);
+                object_mesh_names_.erase(obj_id);
                 if (selected_object_id_ == obj_id) selected_object_id_ = -1;
 
                 // Check if this is the last mesh-type item.
@@ -1892,12 +1923,7 @@ void App::build_layout() {
                                     mesh_list_->setCurrentRow(0);
                                 } else if (!mesh_materials_.empty()) {
                                     const Material3D& m = mesh_materials_[0];
-                                    auto set_block = [](QSlider* s, int v) {
-                                        if (!s) return;
-                                        s->blockSignals(true);
-                                        s->setValue(v);
-                                        s->blockSignals(false);
-                                    };
+                                    auto set_block = [this](QSlider* s, int v) { if (s) set_slider_quietly(s, v); };
                                     set_block(sl_mat_metallic_,
                                               int(m.metallic  * 100.f));
                                     set_block(sl_mat_roughness_,
@@ -1921,12 +1947,8 @@ void App::build_layout() {
                         } else if (mesh_list_) {
                             mesh_list_->setVisible(false);
                         }
-                        // Reset shading combo when switching assets.
-                        if (mesh_shading_combo_) {
-                            mesh_shading_combo_->blockSignals(true);
-                            mesh_shading_combo_->setCurrentIndex(0);
-                            mesh_shading_combo_->blockSignals(false);
-                        }
+                        // The transform and shading of this object.
+                        show_mesh_settings(obj_id);
                         asset_detail_->setVisible(true);
                         asset_detail_->parentWidget()->adjustSize();
                     }
@@ -1986,80 +2008,10 @@ void App::build_layout() {
             connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
             connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
             if (dlg.exec() != QDialog::Accepted) return;
-            const int prim_type = list->currentRow(); // 0 = sphere, 1 = cube
-
-            Scene3D s;
-            s.meshes = {prim_type == 1 ? make_cube() : make_sphere()};
-
-            if (!has_custom_scene_) {
-                has_custom_scene_ = true;
-                preview_widget_->clear_all_objects();
-            }
-            const int object_id = next_object_id_++;
-            selected_object_id_ = object_id;
-
-            // Reset transform sliders to defaults.
-            if (sl_pos_x_) {
-                for (QSlider* sl : {sl_pos_x_, sl_pos_y_, sl_pos_z_,
-                                    sl_pitch_, sl_yaw_, sl_roll_})
-                    sl->setValue(0);
-                sl_obj_scale_->setValue(100);
-            }
-
-            // Seed mesh_materials_ with the primitive's default material so
-            // push_material() can write into mesh_materials_[0] correctly.
-            mesh_materials_.clear();
-            mesh_materials_.push_back(s.meshes[0].material);
-            if (mesh_list_) {
-                mesh_list_->clear();
-                mesh_list_->setVisible(false);
-            }
-
-            preview_widget_->add_scene_object(s, object_id);
-            preview_widget_->set_selected_object(object_id);
-
-            const QString icon  = (prim_type == 1) ? "■" : "●";
-            const QString icon_style = (prim_type == 1)
-                ? "color: #fc8; font-size: 11px;"
-                : "color: #afa; font-size: 11px;";
-            const QString label = (prim_type == 1) ? "Cube" : "Sphere";
-            auto* item = new QListWidgetItem();
-            item->setData(Qt::UserRole,     kAssetPrim);
-            item->setData(Qt::UserRole + 1, label);
-            item->setData(Qt::UserRole + 2, true);
-            item->setData(Qt::UserRole + 3, object_id);
-            auto* iw = make_asset_eye_item(icon, icon_style, label, item, [this, item](bool vis) {
-                preview_widget_->set_object_visible(
-                    item->data(Qt::UserRole + 3).toInt(), vis);
-            });
-            asset_browser_->addItem(item);
-            asset_browser_->setItemWidget(item, iw);
-            item->setSizeHint(iw->sizeHint());
-            asset_browser_->setCurrentItem(item);
+            add_primitive(list->currentRow());   // 0 = sphere, 1 = cube
         });
 
-        connect(load_env_btn_, &QPushButton::clicked, this, [this]() {
-            env_params_.active = true;
-            env_active_ = true;
-            preview_widget_->set_environment(env_params_);
-            load_env_btn_->setEnabled(false);
-
-            auto* item = new QListWidgetItem();
-            item->setData(Qt::UserRole,     kAssetEnvironment);
-            item->setData(Qt::UserRole + 2, true);
-            auto* iw = make_asset_eye_item("☁", "color: #adf; font-size: 11px;",
-                                           "Environment", item,
-                                           [this](bool vis) {
-                env_params_.active = vis;
-                env_active_ = vis;
-                if (vis) preview_widget_->set_environment(env_params_);
-                else     preview_widget_->clear_environment();
-            });
-            asset_browser_->addItem(item);
-            asset_browser_->setItemWidget(item, iw);
-            item->setSizeHint(iw->sizeHint());
-            asset_browser_->setCurrentItem(item);
-        });
+        connect(load_env_btn_, &QPushButton::clicked, this, &App::add_environment_entry);
 
         // ── LIGHTS ──────────────────────────────────────────────────────────
         auto* lights_bl = make_section(sl, "LIGHTS", false);
@@ -2334,6 +2286,7 @@ void App::build_layout() {
                 auto [s, _] = add_auto_row(dl, "Intensity", 0, 100, 3,
                     "Ambient: Intensity",
                     [this, push_ambient](float v) { live_ambient_int_ = v; push_ambient(); });
+                sl_ambient_int_ = s;
                 connect(s, &QSlider::valueChanged, this, [this, s, push_ambient](int) {
                     live_ambient_int_ = s->value() / 100.f; push_ambient();
                 });
@@ -2361,13 +2314,9 @@ void App::build_layout() {
                     float az_rad =  std::atan2(lc.direction.x(), lc.direction.z());
                     int el_deg = int(std::round(el_rad * 180.f / kPi));
                     int az_deg = int(std::round(az_rad * 180.f / kPi));
-                    for (QSlider* s : {sl_light_az_, sl_light_el_, sl_light_int_})
-                        s->blockSignals(true);
-                    sl_light_az_->setValue(az_deg);
-                    sl_light_el_->setValue(el_deg);
-                    sl_light_int_->setValue(int(lc.intensity * 100.f));
-                    for (QSlider* s : {sl_light_az_, sl_light_el_, sl_light_int_})
-                        s->blockSignals(false);
+                    set_slider_quietly(sl_light_az_, az_deg);
+                    set_slider_quietly(sl_light_el_, el_deg);
+                    set_slider_quietly(sl_light_int_, int(std::lround(lc.intensity * 100.f)));
                     // Update color swatch to this light's current color.
                     if (light_color_swatch_)
                         set_swatch_color(light_color_swatch_,
@@ -2399,6 +2348,7 @@ void App::build_layout() {
                     preview_widget_->set_effect_3d_params(effect_3d_params_);
                 });
             effect_3d_params_.*field = 0.f;
+            fx3d_sliders_.push_back({lane_lbl, slider});
             connect(slider, &QSlider::valueChanged, this, [this, slider, field](int) {
                 effect_3d_params_.*field = slider->value() / 100.f;
                 preview_widget_->set_effect_3d_params(effect_3d_params_);
@@ -4153,14 +4103,16 @@ void App::build_layout() {
             source_label->setFixedWidth(72);
             source_label->setStyleSheet("color: #aaa; font-size: 11px;");
             hud_source_combo_ = new QComboBox();
-            hud_source_combo_->addItems({"Text", "C++ code", "Alien glyphs"});
+            hud_source_combo_->addItems({"Text", "C++ code", "Alien glyphs", "Text file"});
             hud_source_combo_->setStyleSheet("QComboBox { color:#ccc; font-size:11px; }");
             hud_source_combo_->setToolTip(
                 "Text: the text below, typed out and repeated.\n"
                 "C++ code: kaos-reactor's own source, passages from its files scrolling like a "
                 "terminal.\n"
                 "Alien glyphs: an invented script, scrolling like a terminal.\n"
-                "Code and glyphs type on without end; Typing sets the speed and Music adds a "
+                "Text file: passages from random places in a text file, scrolling like a "
+                "terminal.\n"
+                "Code, glyphs and text files type on without end; Typing sets the speed and Music adds a "
                 "burst on every hit.");
             hud_seed_spin_ = new QSpinBox();
             hud_seed_spin_->setRange(1, 9999);
@@ -4168,7 +4120,8 @@ void App::build_layout() {
             hud_seed_spin_->setPrefix("Seed ");
             hud_seed_spin_->setStyleSheet("QSpinBox { color:#ccc; font-size:11px; }");
             hud_seed_spin_->setToolTip("C++ code: which files and passages, in what order.\n"
-                                       "Alien glyphs: the alphabet, its words and its lines.");
+                                       "Alien glyphs: the alphabet, its words and its lines.\n"
+                                       "Text file: which passages, in what order.");
             hud_seed_spin_->setVisible(false);
             source_row->addWidget(source_label);
             source_row->addWidget(hud_source_combo_, 1);
@@ -4184,6 +4137,28 @@ void App::build_layout() {
                 "font-size:10px; }");
             hud_text_edit_->setToolTip("The text block, typed out line by line.");
             rows_l->addWidget(hud_text_edit_);
+            hud_file_row_ = new QWidget();
+            auto* file_l  = new QHBoxLayout(hud_file_row_);
+            file_l->setContentsMargins(0, 0, 0, 0);
+            auto* file_btn = new QPushButton("Load Text File...");
+            file_btn->setStyleSheet("QPushButton { color:#ccc; font-size:11px; }");
+            file_btn->setToolTip("A text file whose passages the HUD types, from random places "
+                                 "picked by the Seed. Long lines are wrapped.");
+            hud_file_label_ = new QLabel("No file");
+            hud_file_label_->setStyleSheet("color: #888; font-size: 10px;");
+            hud_file_label_->setMinimumWidth(0);
+            hud_file_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+            file_l->addWidget(file_btn);
+            file_l->addWidget(hud_file_label_, 1);
+            hud_file_row_->setVisible(false);
+            rows_l->addWidget(hud_file_row_);
+            connect(file_btn, &QPushButton::clicked, this, [this, push]() {
+                const QString path = QFileDialog::getOpenFileName(
+                    this, "Load Text File", {}, "Text Files (*.txt *.md *.text);;All Files (*)",
+                    nullptr, QFileDialog::DontUseNativeDialog);
+                if (!path.isEmpty() && load_hud_text_file(path)) push();
+            });
+
             connect(hud_text_edit_, &QPlainTextEdit::textChanged, this, [this, push]() {
                 hud_setup_.text = hud_text_edit_->toPlainText();
                 push();
@@ -4192,6 +4167,7 @@ void App::build_layout() {
                 hud_setup_.source = std::clamp(i, 0, int(kHudSourceCount) - 1);
                 hud_text_edit_->setVisible(hud_setup_.source == kHudSourceText);
                 hud_seed_spin_->setVisible(hud_setup_.source != kHudSourceText);
+                hud_file_row_->setVisible(hud_setup_.source == kHudSourceFile);
                 push();
             });
             connect(hud_seed_spin_, &QSpinBox::valueChanged, this, [this, push](int v) {
@@ -5568,7 +5544,9 @@ void App::build_layout() {
     frustum_slider->setFixedWidth(100);
     frustum_slider->setStyleSheet(slider_style);
 
+    frustum_slider_ = frustum_slider;
     auto* fov_slider = new QSlider(Qt::Horizontal);
+    fov_slider_ = fov_slider;
     fov_slider->setRange(10, 120);      // degrees
     fov_slider->setValue(45);           // default 45° (matches camera 1 default)
     fov_slider->setFixedWidth(100);
@@ -6454,6 +6432,32 @@ void App::set_effect_phases(EffectParams& p, float t_seconds) const {
     p.par_phase  = 2.f * float(M_PI) * spin_at(t_seconds, par_spin_);
 }
 
+bool App::load_hud_text_file(const QString& path) {
+    // A cap well above any book, so a wrong pick (a video, a disk image) is refused.
+    constexpr qint64 kMaxBytes = 32ll * 1024 * 1024;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        statusBar()->showMessage("HUD: cannot open " + path + ": " + f.errorString());
+        return false;
+    }
+    if (f.size() > kMaxBytes) {
+        statusBar()->showMessage(QString("HUD: %1 is larger than %2 MB")
+                                     .arg(path).arg(kMaxBytes / (1024 * 1024)));
+        return false;
+    }
+    const QByteArray bytes = f.readAll();
+    QStringDecoder utf8(QStringDecoder::Utf8);
+    QString text = utf8(bytes);
+    if (utf8.hasError()) text = QString::fromLatin1(bytes);
+    hud_setup_.file_path = path;
+    hud_setup_.file_text = text;
+    ++hud_setup_.file_revision;
+    hud_file_label_->setText(QFileInfo(path).fileName());
+    hud_file_label_->setToolTip(path);
+    statusBar()->showMessage("HUD: loaded " + path);
+    return true;
+}
+
 QString App::DefaultHudText() {
     return "SOURCE   CAM_01 / LUMA\n"
            "ROUTE    PORTAL > FIELD\n"
@@ -6634,7 +6638,13 @@ void App::update_clip_settings() {
     add_to_end_btn_->setEnabled(item != nullptr);
     fade_in_spin_->setEnabled(item != nullptr);
     fade_out_spin_->setEnabled(item != nullptr);
-    if (!item) return;
+    if (!item) {
+        // Nothing selected: show no clip's fades.
+        const QSignalBlocker block[] = {QSignalBlocker(fade_in_spin_), QSignalBlocker(fade_out_spin_)};
+        fade_in_spin_->setValue(0.0);
+        fade_out_spin_->setValue(0.0);
+        return;
+    }
 
     const QString      path = item->data(Qt::UserRole).toString();
     const ClipSettings s    = clip_settings(path);
@@ -7585,6 +7595,12 @@ void App::do_save_project(const QString& path) {
     root["image_path"] = image_path_;
     root["video_path"] = video_path_;
     root["warp_scale"] = warp_scale_slider_->value();
+    root["export"] = QJsonObject{
+        {"resolution",    export_resolution_combo_->currentIndex()},
+        {"fps",           export_fps_group_->checkedId()},
+        {"crf",           export_quality_group_->checkedId()},
+        {"audio_kbps",    export_audio_group_->checkedId()},
+    };
 
     // Media library (staging box) + placed timeline clips.
     QJsonArray media_library;
@@ -7775,6 +7791,7 @@ void App::do_save_project(const QString& path) {
         root["splats"] = splats;
         const Camera3D& cam = preview_widget_->camera_3d();
         const QQuaternion& q = cam.orientation;
+        root["scene_3d"] = scene_to_json();
         root["camera_3d"] = QJsonObject{
             {"target", QJsonArray{cam.target.x(), cam.target.y(), cam.target.z()}},
             {"distance", cam.distance},
@@ -7903,6 +7920,7 @@ void App::do_save_project(const QString& path) {
             {"source",   QString(kHudSourceKeys[hud_source_combo_->currentIndex()])},
             {"seed",     hud_seed_spin_->value()},
             {"text",     hud_text_edit_->toPlainText()},
+            {"file",     hud_setup_.file_path},
             {"marks",    hud_marks_cb_->isChecked()},
             {"frame",    hud_frame_cb_->isChecked()},
             {"lines",    hud_lines_cb_->isChecked()},
@@ -8190,6 +8208,17 @@ void App::do_load_project(const QString& path) {
         depth_shown_.clear();
         const QJsonObject hud = root["hud_setup"].toObject();
         hud_text_edit_->setPlainText(hud["text"].toString(DefaultHudText()));
+        hud_setup_.file_path.clear();
+        hud_setup_.file_text.clear();
+        ++hud_setup_.file_revision;
+        hud_file_label_->setText("No file");
+        hud_file_label_->setToolTip({});
+        const QString hud_file = hud["file"].toString();
+        if (!hud_file.isEmpty() && !load_hud_text_file(hud_file)) {
+            hud_setup_.file_path = hud_file;   // kept, so saving does not lose it
+            hud_file_label_->setText("Missing: " + QFileInfo(hud_file).fileName());
+            hud_file_label_->setToolTip(hud_file);
+        }
         const QString hud_source = hud["source"].toString(kHudSourceKeys[kHudSourceText]);
         int source_index = kHudSourceText;
         for (int i = 0; i < kHudSourceCount; ++i)
@@ -8201,6 +8230,8 @@ void App::do_load_project(const QString& path) {
         hud_lines_cb_->setChecked(hud["lines"].toBool(true));
         hud_readouts_cb_->setChecked(hud["readouts"].toBool(true));
         hud_cb_->setChecked(hud["enabled"].toBool(false));
+        ++hud_setup_.revision;   // the file may have changed without any control changing
+        preview_widget_->set_hud(hud_setup_);
     }
 
     if (root.contains("shuffle")) {
@@ -8425,6 +8456,19 @@ void App::do_load_project(const QString& path) {
         a.fx.color_shift   = float(m["color_shift"].toDouble());
         load_splat_asset(a);
     }
+    scene_from_json(root["scene_3d"].toObject(), path);
+    {
+        const QJsonObject ex = root["export"].toObject();
+        const int res = ex["resolution"].toInt(2);
+        if (res >= 0 && res < export_resolution_combo_->count())
+            export_resolution_combo_->setCurrentIndex(res);
+        const auto check = [](QButtonGroup* g, int id) {
+            if (QAbstractButton* b = g->button(id)) b->setChecked(true);
+        };
+        check(export_fps_group_, ex["fps"].toInt(30));
+        check(export_quality_group_, ex["crf"].toInt(23));
+        check(export_audio_group_, ex["audio_kbps"].toInt(192));
+    }
     if (root.contains("camera_3d")) {
         const QJsonObject c = root["camera_3d"].toObject();
         Camera3D cam = preview_widget_->camera_3d();
@@ -8460,10 +8504,25 @@ void App::load_3d_asset(const QString& path) {
         load_splat_asset(default_splat_asset(path));
         return;
     }
-    if (scene_watcher_->isRunning()) {
-        statusBar()->showMessage("Scene load already in progress...");
-        return;
+    MeshAsset a;
+    a.path = path;
+    mesh_queue_.push_back(a);
+    if (!scene_watcher_->isRunning()) start_next_mesh_load();
+}
+
+void App::start_next_mesh_load() {
+    // Primitives in the queue are added when their turn comes, so a project's
+    // objects come back in their order.
+    while (!mesh_queue_.empty() && mesh_queue_.front().primitive >= 0) {
+        MeshAsset a = mesh_queue_.front();
+        mesh_queue_.erase(mesh_queue_.begin());
+        const int id = add_primitive(a.primitive);
+        if (a.materials.size() != mesh_assets_[id].materials.size())
+            a.materials = mesh_assets_[id].materials;
+        apply_mesh_asset(id, a);
     }
+    if (mesh_queue_.empty()) return;
+    const QString path = mesh_queue_.front().path;
     statusBar()->showMessage("Loading 3D asset: " + QFileInfo(path).fileName() + "...");
     auto future = QtConcurrent::run([p = path]() -> Scene3D {
         return SceneLoader::load(p);
@@ -8473,8 +8532,18 @@ void App::load_3d_asset(const QString& path) {
 
 void App::on_scene_loaded() {
     Scene3D scene = scene_watcher_->result();
+    MeshAsset saved;
+    if (!mesh_queue_.empty()) {
+        saved = mesh_queue_.front();
+        mesh_queue_.erase(mesh_queue_.begin());
+    }
+    // The next one loads while this one is set up.
+    QTimer::singleShot(0, this, [this]() {
+        if (!scene_watcher_->isRunning()) start_next_mesh_load();
+    });
+    if (saved.discard) return;
     if (scene.meshes.empty()) {
-        statusBar()->showMessage("Failed to load 3D asset.");
+        statusBar()->showMessage("Failed to load 3D asset: " + saved.path);
         return;
     }
     if (!has_custom_scene_) {
@@ -8533,10 +8602,7 @@ void App::on_scene_loaded() {
         } else if (!mesh_materials_.empty()) {
             // Single-mesh: currentRowChanged never fires, so seed sliders directly.
             const Material3D& m = mesh_materials_[0];
-            auto set_block = [](QSlider* s, int v) {
-                if (!s) return;
-                s->blockSignals(true); s->setValue(v); s->blockSignals(false);
-            };
+            auto set_block = [this](QSlider* s, int v) { if (s) set_slider_quietly(s, v); };
             set_block(sl_mat_metallic_,  int(m.metallic  * 100.f));
             set_block(sl_mat_roughness_, int(m.roughness * 100.f));
             live_mat_r_ = m.albedo.x();
@@ -8554,6 +8620,10 @@ void App::on_scene_loaded() {
 
     preview_widget_->add_scene_object(scene, object_id);
     preview_widget_->set_selected_object(object_id);
+    // A project's settings for the object, or the loaded materials and defaults.
+    saved.path = scene.source_path;
+    if (saved.materials.size() != mesh_materials_.size()) saved.materials = mesh_materials_;
+    apply_mesh_asset(object_id, saved);
     statusBar()->showMessage("Loaded: " + name);
 }
 
@@ -8675,10 +8745,12 @@ QWidget* App::make_asset_eye_item(const QString& icon_txt, const QString& icon_s
     type_lbl->setFixedWidth(14);
     auto* name_lbl = new QLabel(name_txt);
     name_lbl->setStyleSheet("color: #ccc; font-size: 11px;");
-    auto* eye_btn = new QPushButton("◉");
+    // Starts as the entry is: a project may add it hidden.
+    const bool shown = item->data(Qt::UserRole + 2).toBool();
+    auto* eye_btn = new QPushButton(shown ? "◉" : "○");
     eye_btn->setFlat(true);
     eye_btn->setFixedSize(20, 20);
-    eye_btn->setStyleSheet(kEyeOnStyle);
+    eye_btn->setStyleSheet(shown ? kEyeOnStyle : kEyeOffStyle);
     eye_btn->setToolTip("Toggle visibility");
     connect(eye_btn, &QPushButton::clicked, this, [item, eye_btn, on_toggle]() {
         const bool was = item->data(Qt::UserRole + 2).toBool();
@@ -8692,6 +8764,15 @@ QWidget* App::make_asset_eye_item(const QString& icon_txt, const QString& icon_s
     il->addWidget(name_lbl, 1);
     il->addWidget(eye_btn);
     return iw;
+}
+
+void App::set_slider_quietly(QSlider* slider, int value) {
+    {
+        const QSignalBlocker block(slider);
+        slider->setValue(value);
+    }
+    auto it = slider_text_.find(slider);
+    if (it != slider_text_.end()) it->second(slider->value());
 }
 
 void App::push_particle_effects() {
