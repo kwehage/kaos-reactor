@@ -45,6 +45,7 @@ requests can be submitted on the [GitHub issues page](https://github.com/kwehage
   - [Cinematic Zoom](#cinematic-zoom)
 - [Preferences](#preferences)
 - [Export](#export)
+- [Projects](#projects)
 - [Prerequisites](#prerequisites)
   - [Arch Linux](#arch-linux)
   - [Ubuntu / Debian (24.04+)](#ubuntu--debian-2404)
@@ -370,7 +371,7 @@ The **LUT** effect (in the Color list of **2D EFFECTS**) applies a LUT to the pi
 4. **Match** sets how far the colours move toward the reference, and **Re-match** repeats the match against the current frame, for example after the playhead is moved to a more representative frame.
 5. **Save .cube…** writes the table as a `.cube` file, so the same grade can be loaded in another program or another project.
 
-The project keeps the `.cube` path, or the matched table and a small copy of the reference picture.
+The project keeps the `.cube` path, or the matched table, a small copy of the reference picture and its location. A reference picked before any picture is on the media lane is matched when the project is opened.
 
 ### Layers
 
@@ -493,8 +494,9 @@ A heads-up display drawn over the finished picture, after every effect, and incl
 - **Text** — the text block edited in the panel, typed out line by line (**Typing**); after the last line it pauses and starts again.
 - **C++ code** — kaos-reactor's own source code, scrolled line by line: passages of up to 60 lines (at least 18, unless the file is shorter) from its files, each after a comment naming the file and line, with the indentation preserved and keywords, literals and comments distinguished by the HUD's colours. The sources are embedded in the program when it is built, so installed copies show them too.
 - **Alien glyphs** — an invented script, scrolled line by line: an alphabet of 40 to 80 glyphs drawn from strokes on a small grid at one stroke weight on one baseline, words of one to eight glyphs from a lexicon in which some words and some glyphs come back far more often than others, sentence marks, lines of varied length and paragraphs. It reproduces no existing script or font.
+- **Text file** — a text file chosen with **Load Text File...**, shown as passages of 4 to 24 lines from random places in it, each starting at the beginning of a paragraph where one is near and separated by a blank line. Lines longer than 64 characters are wrapped at a word boundary. The file is read as UTF-8, or as Latin-1 when it is not valid UTF-8, and may be up to 32 MB.
 
-For code and glyphs **Seed** picks the passages, or the alphabet and its words; the same seed gives the same text in the preview and in every export. Both are typed continuously at the **Typing** speed, and each hit adds a burst of characters set by **Music**. The choice and the seed are saved with the project; projects without them show the text block.
+For code, glyphs and text files **Seed** picks the passages, or the alphabet and its words; the same seed gives the same text in the preview and in every export. All three are typed continuously at the **Typing** speed, and each hit adds a burst of characters set by **Music**. The choice, the seed and the location of the text file are saved with the project; the file is read again when the project is opened.
 
 **Readouts** adds a time code, bars for the five bands and the Full level, and the hit count. **Marks** draws "+" marks in the corners, or a grid of them (**Grid**); **Frame** draws corner brackets; **Lines** draws rules beside and under the text. **Flicker** sets how often the HUD dims or disappears for a frame, and **Music** how strongly hits brighten it and displace lines of text sideways. **Text Size**, **Text X/Y** and **Opacity** set its size, position and opacity. The text is set in Liberation Mono, bundled under the SIL Open Font License (`third_party/fonts`).
 
@@ -649,6 +651,14 @@ Wave Warp, Displacement Warp, Perlin Warp, Zoom Pulse, Hue Shift, Glitch and Glo
 
 ---
 
+## Projects
+
+**File → Save Project** and **Save Project As...** write the project to a JSON file, and **Open Project...** reads it back. A project keeps every setting of the right panel and the timeline: the clips and their trims and fades, shuffle, the order and settings of every effect with its audio inputs, masks and automation lanes, the audio bands, the layers, Model Depth settings, the HUD, the 3D assets with their transforms, shading, materials and visibility, the environment, the lights, the 3D effects, the particle effects, the splat scenes, the 3D camera and its field of view, and the export settings.
+
+External files are kept by their location, not copied: the song, the pictures and videos, the layer clips, the LUT's `.cube` file and reference picture, the 3D models and splat scenes, and the HUD's text file. A file that has moved is reported in the status bar when the project is opened. The Model Depth maps are found again in the cache by the clip and the depth settings. Settings of the application, such as **Edit → Preferences → Graphics** and **Depth → ONNX Runtime**, are not part of a project.
+
+---
+
 ## Prerequisites
 
 ### Arch Linux
@@ -722,6 +732,14 @@ cd kaos-reactor
 meson setup builddir
 meson compile -C builddir
 ```
+
+When [GoogleTest](https://github.com/google/googletest) is installed (`gtest` on Arch, `libgtest-dev` on Ubuntu, `gtest-devel` on Fedora), the build also compiles the tests in `test/`, which run with:
+
+```bash
+meson test -C builddir
+```
+
+The project test opens a window offscreen, gives it a song, pictures, a LUT reference, 3D assets, particle effects, layer clips and a HUD text file, sets every control to a value other than its default, saves the project, opens it in a second window and checks that every control has the same value and that every external file is named in the project. `-Dtests=disabled` leaves the tests out.
 
 The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them into the binary as Qt resources. The resulting binary is self-contained and can be copied or installed anywhere without separate shader files.
 
