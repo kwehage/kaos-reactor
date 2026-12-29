@@ -17,6 +17,9 @@ requests can be submitted on the [GitHub issues page](https://github.com/kwehage
 ## Table of Contents
 
 - [How it works](#how-it-works)
+- [Timeline and media](#timeline-and-media)
+  - [Trimming, fades and clip audio](#trimming-fades-and-clip-audio)
+  - [Shuffle](#shuffle)
 - [Effects](#effects)
   - [Audio bands](#audio-bands)
   - [UV warp effects](#uv-warp-effects)
@@ -40,8 +43,8 @@ requests can be submitted on the [GitHub issues page](https://github.com/kwehage
   - [Branches (particle effect)](#branches-particle-effect)
   - [Gaussian Splats](#gaussian-splats)
   - [Cinematic Zoom](#cinematic-zoom)
-- [Export](#export)
 - [Preferences](#preferences)
+- [Export](#export)
 - [Prerequisites](#prerequisites)
   - [Arch Linux](#arch-linux)
   - [Ubuntu / Debian (24.04+)](#ubuntu--debian-2404)
@@ -51,8 +54,6 @@ requests can be submitted on the [GitHub issues page](https://github.com/kwehage
   - [Windows](#windows)
 - [Build](#build)
 - [Run](#run)
-  - [Trimming, fades and clip audio](#trimming-fades-and-clip-audio)
-  - [Shuffle](#shuffle)
 - [Supported formats](#supported-formats)
 - [License](#license)
 
@@ -63,6 +64,31 @@ requests can be submitted on the [GitHub issues page](https://github.com/kwehage
 kaos::reactor analyzes the audio offline before playback begins. It runs a 2048-point FFT at 60 fps hops and measures eight sources per frame: five frequency bands (**Lows**, **Low-mids**, **Mids**, **High-mids**, **Highs**), the **Full** spectrum, its **Brightness** (spectral centroid) and its **Change** (spectral flux). Each source has a level and two kinds of events, detected by the same method for every source: **hits** (rapid rises of the source) and **accents** (hits far stronger than the surrounding hits, such as the return of the band after a pause). Each audio input of each effect selects a source and its level, hits or accents (see [Audio bands](#audio-bands)); the values are packed into a GPU uniform buffer each frame and drive the shaders that apply the effects in real time to the source image.
 
 The timeline scrubber previews any point of the synchronized output before export. Export pipes raw RGBA frames to ffmpeg via stdin, muxing the original audio into the final MP4.
+
+---
+
+## Timeline and media
+
+**File → Open Audio** and **File → Open Image** (or **Open Video**), or drag and drop onto the preview, load the song and the pictures. Each picture or video is added to **IMAGES / VIDEO** in the right panel and placed as a clip on the media timeline below the preview. Clips are moved by dragging, and their duration is changed by dragging their edges; right-clicking a clip sets an exact length. The timeline scrubber previews any point of the output before export.
+
+### Trimming, fades and clip audio
+
+Selecting an image or video under **IMAGES / VIDEO** in the right panel shows its settings. They apply to every clip of it on the timeline, and are saved with the project.
+
+- **Trim Start** and **Trim End** cut footage off the beginning and end of a video (also in shuffle mode). When the timeline is built from clip audio, the clips after it shift accordingly.
+- **Fade In / Out** fade the picture from and to black, and the clip's own audio with it.
+- **Use Clip Audio** plays the video's own audio wherever it sits on the timeline. Enabled for several videos, it plays them in sequence. It replaces a loaded song, and the timeline becomes as long as its clips; loading a song switches back.
+- **Add to End of Timeline** places the image or video after the last clip.
+
+### Shuffle
+
+**SHUFFLE → Enable shuffle** suspends the media timeline and jumps between the staged images and videos with the music: on each **Switch On** hit, or after a time without one. **Random** selects a random item; otherwise the items play in the order listed, looping.
+
+- **Sensitivity** — the smallest change in the music that triggers a jump (at 0, hits never trigger a jump).
+- **Min Time** — the longest time an item is shown without a hit (at 100, only hits cause a jump).
+- **Start Offset** — where a video starts: at 100 anywhere in it, at 0 from its beginning. A video that reaches its end before the next jump moves on to the next item.
+- **Speed Rand** — a random playback speed for each clip, from 0.25× to 4×; **Speed Link** ties the speed to the loudness of the music.
+- **Glitch** — brief inserts of a random moment elsewhere in the same video; **Glitch Len** caps their length (40 ms to 1 s) and **Glitch Link** ties how often they occur to the loudness of the music.
 
 ---
 
@@ -623,8 +649,6 @@ The build compiles GLSL shaders to Qt shader bundles (`.qsb`) and embeds them in
 ./builddir/kaos_reactor
 ```
 
-Load audio and an image via **File → Open Audio / Open Image**, or drag and drop files directly onto the preview. Use the timeline scrubber to preview the sync, then export when ready.
-
 | Option | Description |
 |---|---|
 | `--audio`, `--image`, `--video` *path* | Load a song, picture or video at startup |
@@ -634,27 +658,6 @@ Load audio and an image via **File → Open Audio / Open Image**, or drag and dr
 | `--orbit` *degrees* | While exporting, turn the 3D camera about its target this many degrees per second |
 | `--raster` | Rasterized instead of ray-traced shading |
 | `--profile` | Print the GPU time of the 3D frame (and of the splat sort) every 120 frames |
-
-### Trimming, fades and clip audio
-
-Selecting an image or video under **IMAGES / VIDEO** in the right panel shows its settings. They apply to every clip of it on the timeline, and are saved with the project.
-
-- **Trim Start** and **Trim End** cut footage off the beginning and end of a video (also in shuffle mode). When the timeline is built from clip audio, the clips after it shift accordingly.
-- **Fade In / Out** fade the picture from and to black, and the clip's own audio with it.
-- **Use Clip Audio** plays the video's own audio wherever it sits on the timeline. Enabled for several videos, it plays them in sequence. It replaces a loaded song, and the timeline becomes as long as its clips; loading a song switches back.
-- **Add to End of Timeline** places the image or video after the last clip.
-
-Clips on the media timeline are moved by dragging, and their duration is changed by dragging their edges. Right-clicking a clip sets an exact length.
-
-### Shuffle
-
-**SHUFFLE → Enable shuffle** suspends the media timeline and jumps between the staged images and videos with the music: on each **Switch On** hit, or after a time without one. **Random** selects a random item; otherwise the items play in the order listed, looping.
-
-- **Sensitivity** — the smallest change in the music that triggers a jump (at 0, hits never trigger a jump).
-- **Min Time** — the longest time an item is shown without a hit (at 100, only hits cause a jump).
-- **Start Offset** — where a video starts: at 100 anywhere in it, at 0 from its beginning. A video that reaches its end before the next jump moves on to the next item.
-- **Speed Rand** — a random playback speed for each clip, from 0.25× to 4×; **Speed Link** ties the speed to the loudness of the music.
-- **Glitch** — brief inserts of a random moment elsewhere in the same video; **Glitch Len** caps their length (40 ms to 1 s) and **Glitch Link** ties how often they occur to the loudness of the music.
 
 ---
 
